@@ -326,6 +326,7 @@ async function mergePrev(i, node) {
 
 function markFor(u) {
   if (u.edited) return { text: "已校对", title: `原识别：${u.asr || ""}` };
+  if (u.llm_tidy) return { text: "AI 整理", title: u.asr ? `原话：${u.asr}\n（去掉了语气词、停顿和重复，加了标点并断句；不对就直接改回去）` : "由上一句拆分出来的（AI 整理时按标点断开）" };
   if (u.llm_fixed) return { text: "AI 核对", title: `原识别：${u.asr || ""}\n理由：${u.llm_fixed.reason || ""}\n不对的话直接改回去，它会记住不再这样改` };
   if (u.auto_fixed) return { text: "已自动修正", title: `原识别：${u.asr || ""}（按你之前的修改自动改的）` };
   return null;
@@ -590,6 +591,27 @@ async function stepHistory(kind) {
     $("#v-title").textContent = S.cur.title;
     rerenderUtterances([]);
     toast(`${kind === "undo" ? "已撤销" : "已重做"}：${res.label}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// 用大模型整理口语：去掉语气词、停顿和重复，加标点并断句
+async function llmTidy() {
+  if (!confirm("用大模型整理口语：\n\n· 去掉语气词（嗯、呃、那个……）、停顿和思考时的重复\n· 加上标点，并按标点把长句断开\n· 只删不改：程序会检查，多写、改字的结果不采用\n· 只有语气词的短句会被整句删掉\n· 会改变断句；你亲手改过文字的句子不会碰\n· 断开后每句的起止时间按字数比例估算\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
+  const active = document.activeElement;
+  if (active && active.isContentEditable) active.blur();
+  await S.pending;
+  try {
+    const res = await busy($("#btn-tidy"), "整理中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-tidy`, {}));
+    S.cur = res.data;
+    rerenderUtterances([]);
+    $("#reid-title").textContent = "整理口语的结果";
+    const box = $("#reid-body");
+    box.replaceChildren();
+    const st = res.stats;
+    box.append(el("p", { text: st.changed || st.removed ? `整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句。` : "没有需要整理的地方。" }));
+    for (const x of res.examples.slice(0, 30)) box.append(el("div", { class: "recent", text: `${x.before}\n→ ${x.after}` }));
+    if (res.examples.length) box.append(el("p", { class: "small muted", text: "改过的句子标「AI 整理」。不对的就改回去；不放心可以点右上角“撤销”整批退回。" }));
+    $("#dlg-reid").showModal();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -905,6 +927,7 @@ const SETTINGS_UI = [
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
   ["llm_api_key", "secret", "大模型 API key", ""],
+  ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删不改）；需要上面的大模型已配置"],
   ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
   ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
@@ -979,6 +1002,8 @@ function renderLearn(L) {
   box.append(el("div", { class: "add-rule" }, w, r,
     el("button", { class: "ghost", onclick: () => ruleAction({ action: "add", wrong: w.value, right: r.value }) }, "手动添加")));
 
+  if (L.deleted && L.deleted.length) box.append(el("h3", { text: "你常删掉的词（整理口语时当作语气词参考）" }),
+    el("div", { class: "chips" }, L.deleted.map(([w, n]) => el("span", { class: "chip", text: `${w} ×${n}` }))));
   box.append(el("h3", { text: "术语和英文缩写（转写时提示给模型；大模型核对时按它们举一反三）" }));
   const term = el("input", { type: "text", placeholder: "术语，如 DSG" });
   const heard = el("input", { type: "text", placeholder: "曾被听成什么（可选），如 迪斯G" });
@@ -998,6 +1023,7 @@ function renderLearn(L) {
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
         : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
         : ev.type === "sentence_identify" ? `按声纹识别其余句子：参照 ${ev.references} 句，改了 ${ev.changed} 句`
+        : ev.type === "llm_tidy" ? `整理口语：${ev.changed} 句，多断出 ${ev.split} 句，删掉 ${ev.removed} 句`
         : ev.type === "llm_proofread" ? `大模型核对：改了 ${ev.changed} 句`
         : ev.type === "llm_fix_rejected" ? `否决大模型的改法：${cut(ev.corrected)} → ${cut(ev.original)}`
         : ev.type === "undo" ? `撤销：${ev.label}`
@@ -1039,6 +1065,7 @@ function init() {
   $("#btn-reid").addEventListener("click", reidentify);
   $("#btn-rest").addEventListener("click", openRest);
   $("#btn-proof").addEventListener("click", llmProofread);
+  $("#btn-tidy").addEventListener("click", llmTidy);
   $("#rest-go").addEventListener("click", identifyRest);
   $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));

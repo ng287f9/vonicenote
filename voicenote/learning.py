@@ -48,7 +48,7 @@ def _dir(cfg) -> Path:
 
 
 def _empty_glossary() -> dict:
-    return {"rules": [], "terms": {}, "variants": {}, "rejected": [], "people": {},
+    return {"rules": [], "terms": {}, "variants": {}, "rejected": [], "deleted": {}, "people": {},
             "stats": {"text_edit": 0, "speaker_rename": 0, "speaker_reassign": 0}}
 
 
@@ -123,6 +123,22 @@ def mine_pairs(before: str, after: str) -> list:
     return pairs
 
 
+def mine_deleted(before: str, after: str) -> list:
+    """用户删掉的词（“嗯”“那个”“就是”这类口头语）：只取 1–2 个词、很短的纯删除"""
+    a, b = _tokens(before), _tokens(after)
+    out = []
+    for op, i1, i2, _, _ in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if op != "delete" or i2 - i1 > 4:
+            continue
+        seg = a[i1:i2]
+        if not all(_WORDLIKE.match(t) for t in seg):
+            continue
+        w = _join(seg)
+        if 1 <= len(w) <= 6 and w not in out:
+            out.append(w)
+    return out
+
+
 def _valid_wrong(w: str) -> bool:
     """哪些“错词”可以安全地全局替换"""
     if CJK.search(w):
@@ -150,12 +166,13 @@ def acronyms(text: str) -> list:
 
 def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str) -> dict:
     """记录一次文字修改并更新词表。
-    返回 {"pairs": 提炼出的词条 [{"wrong","right",…}], "acronyms": 新出现的英文缩写 [str]}"""
+    返回 {"pairs": 提炼出的词条 [{"wrong","right",…}], "acronyms": 新出现的英文缩写 [str], "deleted": 被你删掉的词 [str]}"""
     pairs = mine_pairs(before, after)
+    deleted = mine_deleted(before, after)
     new_acr = [a for a in acronyms(after) if a not in acronyms(before)]
     with _LOCK:
         log_event(cfg, "text_edit", transcript=transcript_id, index=index, speaker=speaker,
-                  before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs], acronyms=new_acr)
+                  before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs], acronyms=new_acr, deleted=deleted)
         g = _load(cfg)
         g["stats"]["text_edit"] = g["stats"].get("text_edit", 0) + 1
         now = _now()
@@ -186,16 +203,18 @@ def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: s
         for a in new_acr:
             if a not in counted:
                 g["terms"][a] = g["terms"].get(a, 0) + 1
+        for w in deleted:
+            g["deleted"][w] = g["deleted"].get(w, 0) + 1
         _save(cfg, g)
-    return {"pairs": pairs, "acronyms": new_acr}
+    return {"pairs": pairs, "acronyms": new_acr, "deleted": deleted}
 
 
-def adjust_pairs(cfg, pairs, delta: int, acronyms=()) -> None:
+def adjust_pairs(cfg, pairs, delta: int, acronyms=(), deleted=()) -> None:
     """撤销（delta=-1）或重做（+1）一次文字修改时，把它对词条、术语的影响减掉 / 加回来。
     pairs 也可以是 {"pairs": […], "acronyms": […]}（新格式）"""
     if isinstance(pairs, dict):
-        pairs, acronyms = pairs.get("pairs", []), pairs.get("acronyms", [])
-    if not pairs and not acronyms:
+        pairs, acronyms, deleted = pairs.get("pairs", []), pairs.get("acronyms", []), pairs.get("deleted", [])
+    if not pairs and not acronyms and not deleted:
         return
     with _LOCK:
         g = _load(cfg)
@@ -217,6 +236,10 @@ def adjust_pairs(cfg, pairs, delta: int, acronyms=()) -> None:
                 if g["terms"][core] <= 0:
                     del g["terms"][core]
                     g["variants"].pop(core, None)
+        for w in deleted:
+            g["deleted"][w] = g["deleted"].get(w, 0) + delta
+            if g["deleted"][w] <= 0:
+                del g["deleted"][w]
         for a in acronyms:
             if a in g["terms"] or delta > 0:
                 g["terms"][a] = g["terms"].get(a, 0) + delta
@@ -339,6 +362,13 @@ def _recent_examples(cfg, limit=25) -> list:
     return list(reversed(out))
 
 
+def tidy_hints(cfg, limit=30) -> list:
+    """你经常删掉的词（出现 2 次以上），整理口语时提示给大模型"""
+    with _LOCK:
+        g = _load(cfg)
+    return [w for w, n in sorted(g.get("deleted", {}).items(), key=lambda kv: -kv[1]) if n >= 2][:limit]
+
+
 def proofread_context(cfg, max_chars=6000) -> dict:
     """给大模型核对转写用的“学习记录”：术语（含曾被听成什么样）、已生效的词条、最近的修改例子、被否决的改法。
     都没有时返回空 dict。总长度受 max_chars 限制，优先保留出现次数多的术语和最近的例子。"""
@@ -381,6 +411,7 @@ def snapshot(cfg) -> dict:
         "rules": [{**r, "active": (r["wrong"], r["right"]) in active} for r in rules],
         "terms": [[t, n, g["variants"].get(t, [])] for t, n in sorted(g["terms"].items(), key=lambda kv: -kv[1])[:60]],
         "people": sorted(g["people"].items(), key=lambda kv: -kv[1])[:50],
+        "deleted": [[w, n] for w, n in sorted(g.get("deleted", {}).items(), key=lambda kv: -kv[1])[:30]],
         "stats": g["stats"],
         "min_count": int(cfg.get("auto_apply_min_count", 2)),
         "recent": list(reversed(recent)),

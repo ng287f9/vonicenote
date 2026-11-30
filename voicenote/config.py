@@ -36,6 +36,7 @@ DEFAULTS = {
     "notes_language": "zh",        # 摘要 / 教练的默认语言：zh | en
     "sentence_match_threshold": 0.5,  # 逐句判断说话人：相似度至少多高才改
     "sentence_match_margin": 0.05,    # 逐句判断说话人：最像的和第二像的至少差多少
+    "llm_tidy": True,              # 转写后，用大模型去掉语气词、停顿和重复，加标点并断句
     "llm_proofread": True,         # 转写后，用大模型按你以前的修改记录核对一遍（需要配置大模型，且已有学习记录）
     "smooth_fragments": True,     # 转写后把少数几个词单独成句的碎片并回去
     "auto_apply_min_count": 2,     # 同一处改动出现几次后，自动应用到新的转写稿

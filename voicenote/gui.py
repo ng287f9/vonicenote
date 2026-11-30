@@ -35,7 +35,7 @@ SETTINGS = {
     "watch_dir": ("text", None), "backend": ("choice", BACKENDS), "language": ("text", None),
     "self_name": ("text", None), "notes_language": ("choice", tuple(notes.LANGS)),
     "llm_provider": ("choice", ("anthropic", "openai")), "llm_model": ("text", None),
-    "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None),
+    "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None), "llm_tidy": ("bool", None),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
 }
 
@@ -341,6 +341,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         self._json(store.identify_rest(C.load_config(), tid, body.get("upto")))
 
+    def h_llm_tidy(self, q, tid):
+        self._body_json()
+        self._json(store.llm_tidy(C.load_config(), tid))
+
     def h_llm_proofread(self, q, tid):
         self._body_json()
         self._json(store.llm_proofread(C.load_config(), tid))
@@ -448,6 +452,7 @@ ROUTES = [
     ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete)", Handler.h_structure),
     ("POST", r"/api/transcripts/([^/]+)/reidentify", Handler.h_reidentify),
     ("POST", r"/api/transcripts/([^/]+)/identify-rest", Handler.h_identify_rest),
+    ("POST", r"/api/transcripts/([^/]+)/llm-tidy", Handler.h_llm_tidy),
     ("POST", r"/api/transcripts/([^/]+)/llm-proofread", Handler.h_llm_proofread),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),

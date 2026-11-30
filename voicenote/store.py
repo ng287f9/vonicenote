@@ -339,6 +339,41 @@ def delete_utterance(cfg, tid: str, index: int) -> dict:
     return {"data": get(cfg, tid), "index": min(index, len(data["utterances"]))}
 
 
+def reidentify(cfg, tid: str) -> dict:
+    """用现在校对好的句子重新提取声纹、重新识别说话人。文字、时间、断句、谁说了哪一句都不变；
+    已经确认的名字不动，只刷新它们在声纹库里的声纹。整步可以撤销。"""
+    try:
+        from . import pipeline
+    except ImportError:
+        raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        try:
+            plan = pipeline.reidentify_current(d, data, cfg, progress=lambda m: None)
+        except FileNotFoundError as e:
+            raise ValueError(str(e)) from None
+        except ImportError:
+            raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+        before = H.snapshot(data)
+        key = str(d.resolve())
+        db_before = _db_capture(cfg, [(key, s) for s in data["speakers"]])
+        npz = d / "embeddings.npz"
+        npz_before = npz.read_bytes() if npz.exists() else None
+        try:
+            data["speakers"], data["embedding_model"] = plan["speakers"], plan["model"]
+            pipeline.apply_reidentification(d, plan, cfg)
+            _commit(d, data, "重新识别声纹", before, db=db_before)
+        except Exception:
+            _db_apply(cfg, db_before)   # 中途出错：声纹库和声纹文件放回原样
+            if npz_before is not None:
+                npz.write_bytes(npz_before)
+            raise
+        learning.log_event(cfg, "reidentify", transcript=d.name, changes=plan["changes"])
+    return {"data": get(cfg, tid), "changes": plan["changes"], "warnings": plan["warnings"]}
+
+
 def _step(cfg, tid: str, src: str, dst: str) -> dict:
     """撤销（src=undo, dst=redo）或重做（src=redo, dst=undo）"""
     with _LOCK:

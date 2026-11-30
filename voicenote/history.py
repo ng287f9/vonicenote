@@ -12,7 +12,7 @@ from pathlib import Path
 from .transcript import write_atomic
 
 MAX = 30
-SNAP_KEYS = ("utterances", "speakers", "title")
+SNAP_KEYS = ("utterances", "speakers", "title", "embedding_model")
 
 
 def snapshot(data: dict) -> dict:

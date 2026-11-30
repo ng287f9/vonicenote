@@ -79,6 +79,7 @@
         <div class="undo-group">
           <button id="btn-undo" class="toggle" type="button" disabled>↶ 撤销</button>
           <button id="btn-redo" class="toggle" type="button" disabled>↷ 重做</button>
+          <button id="btn-reid" class="toggle" type="button" title="用现在校对好的句子重新识别说话人，文字和断句都不变">重新识别声纹</button>
         </div>
         <div class="toggles">
           <button id="tg-utts" class="toggle" type="button" title="收起 / 展开转录校对"></button>
@@ -145,6 +146,14 @@
       <button value="cancel" class="ghost">取消</button>
       <button id="settings-save" class="primary" value="ok">保存</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-reid">
+  <form method="dialog">
+    <h2>重新识别声纹</h2>
+    <div id="reid-body"></div>
+    <div class="dlg-actions"><button class="primary" value="close">知道了</button></div>
   </form>
 </dialog>
 

@@ -329,6 +329,8 @@ class Handler(BaseHTTPRequestHandler):
             res = store.merge_with_previous(cfg, tid, int(idx))
         elif op == "delete":
             res = store.delete_utterance(cfg, tid, int(idx))
+        elif op == "proofread":
+            res = store.mark_proofread(cfg, tid, int(idx))
         else:
             res = store.split_utterance(cfg, tid, int(idx), body.get("left"), body.get("right"))
         self._json(res)
@@ -341,13 +343,9 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         self._json(store.identify_rest(C.load_config(), tid, body.get("upto")))
 
-    def h_llm_tidy(self, q, tid):
+    def h_llm_review(self, q, tid):
         self._body_json()
-        self._json(store.llm_tidy(C.load_config(), tid))
-
-    def h_llm_proofread(self, q, tid):
-        self._body_json()
-        self._json(store.llm_proofread(C.load_config(), tid))
+        self._json(store.llm_review(C.load_config(), tid))
 
     def h_undo(self, q, tid, op):
         self._body_json()
@@ -449,11 +447,10 @@ ROUTES = [
     ("PATCH", r"/api/transcripts/([^/]+)/speaker", Handler.h_speaker),
     ("PATCH", r"/api/transcripts/([^/]+)/utterance/(\d+)", Handler.h_utterance),
     ("POST", r"/api/transcripts/([^/]+)/(summary|coach)", Handler.h_generate),
-    ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete)", Handler.h_structure),
+    ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete|proofread)", Handler.h_structure),
     ("POST", r"/api/transcripts/([^/]+)/reidentify", Handler.h_reidentify),
     ("POST", r"/api/transcripts/([^/]+)/identify-rest", Handler.h_identify_rest),
-    ("POST", r"/api/transcripts/([^/]+)/llm-tidy", Handler.h_llm_tidy),
-    ("POST", r"/api/transcripts/([^/]+)/llm-proofread", Handler.h_llm_proofread),
+    ("POST", r"/api/transcripts/([^/]+)/llm-review", Handler.h_llm_review),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),

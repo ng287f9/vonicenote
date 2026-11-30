@@ -114,13 +114,13 @@ def _split_times(u: dict, pieces: list) -> list:
 
 def apply(utts: list, plans: list, mark=True) -> tuple:
     """把整理结果写进句子，返回 (新的句子列表, 统计)。
-    句子在整理期间被改过（id 或文字对不上）、或你亲手改过的，不覆盖。
+    句子在整理期间被改过（id 或文字对不上）的，不覆盖；你亲手校对过的句子也在整理范围内。
     统计：changed 改了几句、split 多出几句、removed 整句删掉几句。"""
     by_index = {p["index"]: p for p in plans}
     out, stats = [], {"changed": 0, "split": 0, "removed": 0}
     for i, u in enumerate(utts):
         p = by_index.get(i)
-        if p is None or u.get("id") != p["id"] or u["text"] != p["before"] or u.get("edited"):
+        if p is None or u.get("id") != p["id"] or u["text"] != p["before"]:
             out.append(u)
             continue
         pieces = p["sentences"]
@@ -131,7 +131,7 @@ def apply(utts: list, plans: list, mark=True) -> tuple:
         times = _split_times(u, pieces)
         for k, (piece, (a, b)) in enumerate(zip(pieces, times)):
             nu = dict(u) if k == 0 else {key: val for key, val in u.items()
-                                         if key in ("speaker", "spk_locked")}
+                                         if key in ("speaker", "spk_locked", "proofread", "edited")}
             nu.update(text=piece, start=a, end=b)
             if k > 0:
                 nu.pop("id", None)

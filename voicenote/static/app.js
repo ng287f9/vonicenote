@@ -324,12 +324,20 @@ async function mergePrev(i, node) {
   } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
 }
 
-function markFor(u) {
-  if (u.edited) return { text: "已校对", title: `原识别：${u.asr || ""}` };
-  if (u.llm_tidy) return { text: "AI 整理", title: u.asr ? `原话：${u.asr}\n（去掉了语气词、停顿和重复，加了标点并断句；不对就直接改回去）` : "由上一句拆分出来的（AI 整理时按标点断开）" };
-  if (u.llm_fixed) return { text: "AI 核对", title: `原识别：${u.asr || ""}\n理由：${u.llm_fixed.reason || ""}\n不对的话直接改回去，它会记住不再这样改` };
-  if (u.auto_fixed) return { text: "已自动修正", title: `原识别：${u.asr || ""}（按你之前的修改自动改的）` };
-  return null;
+// 一句话可以同时有几个标签：已校对（人工点过 / 改过）、AI 核对（大模型核对或整理过）、已自动修正（按你以前的修改自动改的）
+function markNodes(u) {
+  const out = [];
+  if (u.proofread || u.edited) out.push(el("span", { class: "tag human", title: u.asr ? `原识别：${u.asr}` : "人工看过这一句", text: "已校对" }));
+  if (u.llm_fixed || u.llm_tidy) {
+    const lines = [];
+    if (u.asr) lines.push(`原识别：${u.asr}`);
+    if (u.llm_fixed) lines.push(`核对：${u.llm_fixed.reason || "按学习记录修正"}`);
+    if (u.llm_tidy) lines.push(u.asr ? "整理：去掉了语气词、停顿和重复，加了标点并断句" : "由上一句拆分出来的（AI 整理时按标点断开）");
+    lines.push("不对的话直接改回去，它会记住不再这样改");
+    out.push(el("span", { class: "tag ai", title: lines.join("\n"), text: "AI 核对" }));
+  }
+  if (u.auto_fixed) out.push(el("span", { class: "tag rule", title: `原识别：${u.asr || ""}（按你之前的修改自动改的）`, text: "已自动修正" }));
+  return out;
 }
 
 function smarkNode(u) {
@@ -340,9 +348,11 @@ function smarkNode(u) {
 
 function utterRow(u, i) {
   const s = S.cur.speakers[u.speaker] || { display: u.speaker };
-  const mk = markFor(u);
   const txt = el("div", { class: "txt", contenteditable: "true", spellcheck: "false", "data-i": i, text: u.text });
-  txt.addEventListener("focus", () => { txt.dataset.orig = txt.textContent; });
+  txt.addEventListener("focus", () => {
+    txt.dataset.orig = txt.textContent;
+    markProofread(i);   // 人工点了这句文字：不管改不改，都算校对过
+  });
   txt.addEventListener("keydown", ev => {
     if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); splitAt(i, txt); }
     else if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); txt.blur(); }
@@ -355,12 +365,13 @@ function utterRow(u, i) {
   });
   txt.addEventListener("blur", () => { if (!txt.dataset.skip) S.pending = saveText(i, txt); });
   const row = el("div", { class: "utt", id: `u${i}` },
+    el("span", { class: "no", title: "第几句（删除、合并、拆分之后会自动重新编号）", text: String(i + 1) }),
     el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
     el("span", { class: "ts", text: fmtDur(u.start) }),
     smarkNode(u),
     txt,
-    el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }),
+    el("span", { class: "mark" }, ...markNodes(u)),
     el("span", { class: "row-actions" }, ...[
       el("button", { class: "mini", title: "并入上一句（合成一句）", disabled: i === 0, onclick: () => mergePrev(i, txt) }, "⤴"),
       el("button", { class: "mini", title: "在光标处拆成两句（Ctrl+Enter）", onclick: () => splitAt(i, txt) }, "✂"),
@@ -373,11 +384,15 @@ function utterRow(u, i) {
 
 function updateMark(i) {
   const row = $(`#u${i}`);
-  if (!row) return;
-  const mk = markFor(S.cur.utterances[i]);
-  const m = $(".mark", row);
-  m.textContent = mk ? mk.text : "";
-  m.title = mk ? mk.title : "";
+  if (row) $(".mark", row).replaceChildren(...markNodes(S.cur.utterances[i]));
+}
+
+function markProofread(i) {
+  const u = S.cur.utterances[i];
+  if (!u || u.proofread || u.edited) return;
+  u.proofread = true;
+  updateMark(i);
+  api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/proofread`, {}).catch(() => { /* 只是个标记，失败了下次点还会再记 */ });
 }
 
 async function saveText(i, node) {
@@ -594,43 +609,31 @@ async function stepHistory(kind) {
   } catch (e) { toast(e.message, true); }
 }
 
-// 用大模型整理口语：去掉语气词、停顿和重复，加标点并断句
-async function llmTidy() {
-  if (!confirm("用大模型整理口语：\n\n· 去掉语气词（嗯、呃、那个……）、停顿和思考时的重复\n· 加上标点，并按标点把长句断开\n· 只删不改：程序会检查，多写、改字的结果不采用\n· 只有语气词的短句会被整句删掉\n· 会改变断句；你亲手改过文字的句子不会碰\n· 断开后每句的起止时间按字数比例估算\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
+// AI 核对：先按学习记录核对术语和缩写，再整理口语（去语气词、停顿和重复，加标点并断句）。人工校对过的句子也在范围内
+async function llmReview() {
+  if (!confirm("AI 核对会依次做两件事（做完再由你人工校对）：\n\n1. 整理口语：去掉语气词（嗯、呃、那个……）、停顿和思考时的重复，加标点，并按标点把长句断开\n2. 按你以前的修改记录（术语、英文缩写、改过的例子）核对识别错误\n\n· 两步都只做很小的改动，程序会检查：整理只删不改，改字的结果不采用\n· 你人工校对过的句子也会参与\n· 会改变断句；断开后每句的起止时间按字数比例估算\n· 改过的句子标“AI 核对”，不对就改回去，它会记住\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
   try {
-    const res = await busy($("#btn-tidy"), "整理中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-tidy`, {}));
+    const res = await busy($("#btn-review"), "AI 核对中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-review`, {}));
     S.cur = res.data;
     rerenderUtterances([]);
-    $("#reid-title").textContent = "整理口语的结果";
+    $("#reid-title").textContent = "AI 核对的结果";
     const box = $("#reid-body");
     box.replaceChildren();
     const st = res.stats;
-    box.append(el("p", { text: st.changed || st.removed ? `整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句。` : "没有需要整理的地方。" }));
-    for (const x of res.examples.slice(0, 30)) box.append(el("div", { class: "recent", text: `${x.before}\n→ ${x.after}` }));
-    if (res.examples.length) box.append(el("p", { class: "small muted", text: "改过的句子标「AI 整理」。不对的就改回去；不放心可以点右上角“撤销”整批退回。" }));
-    $("#dlg-reid").showModal();
-  } catch (e) { toast(e.message, true); }
-}
-
-// 用大模型，按学习记录核对这份转写稿
-async function llmProofread() {
-  if (!confirm("用大模型按你以前的修改记录（术语、英文缩写、改过的例子）核对这份转写稿。\n\n· 只修正识别错误，改动很小\n· 你亲手改过的句子不会碰\n· 改过的句子会标“AI 核对”，不对就改回去，它会记住\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
-  const active = document.activeElement;
-  if (active && active.isContentEditable) active.blur();
-  await S.pending;
-  try {
-    const res = await busy($("#btn-proof"), "核对中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-proofread`, {}));
-    S.cur = res.data;
-    rerenderUtterances(res.changes.map(c => c.index));
-    $("#reid-title").textContent = "大模型核对结果";
-    const box = $("#reid-body");
-    box.replaceChildren();
-    if (!res.changes.length) box.append(el("p", { class: "muted", text: "没有发现需要修正的地方。" }));
-    for (const c of res.changes) box.append(el("div", { class: "recent", text: `第 ${c.index + 1} 句：${c.before} → ${c.after}${c.reason ? `（${c.reason}）` : ""}` }));
-    if (res.changes.length) box.append(el("p", { class: "small muted", text: "不对的就直接改回去，它会记住不再这样改。不放心可以点右上角“撤销”整批退回。" }));
+    box.append(el("p", { text: `整理口语：整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句；核对术语和缩写：改了 ${res.fixes.length} 句。` }));
+    if (res.examples.length) {
+      box.append(el("h3", { text: "整理口语" }));
+      for (const x of res.examples.slice(0, 30)) box.append(el("div", { class: "recent", text: `${x.before}\n→ ${x.after}` }));
+    }
+    if (res.fixes.length) {
+      box.append(el("h3", { text: "核对（术语、缩写）" }));
+      for (const c of res.fixes.slice(0, 30)) box.append(el("div", { class: "recent", text: `${c.before}\n→ ${c.after}${c.reason ? `（${c.reason}）` : ""}` }));
+    }
+    if (!res.fixes.length && !res.examples.length) box.append(el("p", { class: "muted", text: "没有发现需要改的地方。" }));
+    else box.append(el("p", { class: "small muted", text: "改过的句子标「AI 核对」。不对的就改回去，它会记住；不放心可以点右上角“撤销”整批退回。" }));
     $("#dlg-reid").showModal();
   } catch (e) { toast(e.message, true); }
 }
@@ -1023,6 +1026,7 @@ function renderLearn(L) {
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
         : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
         : ev.type === "sentence_identify" ? `按声纹识别其余句子：参照 ${ev.references} 句，改了 ${ev.changed} 句`
+        : ev.type === "llm_review" ? `AI 核对：整理 ${ev.changed} 句，多断出 ${ev.split} 句，删掉 ${ev.removed} 句；核对 ${ev.fixed} 句`
         : ev.type === "llm_tidy" ? `整理口语：${ev.changed} 句，多断出 ${ev.split} 句，删掉 ${ev.removed} 句`
         : ev.type === "llm_proofread" ? `大模型核对：改了 ${ev.changed} 句`
         : ev.type === "llm_fix_rejected" ? `否决大模型的改法：${cut(ev.corrected)} → ${cut(ev.original)}`
@@ -1064,8 +1068,7 @@ function init() {
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
   $("#btn-reid").addEventListener("click", reidentify);
   $("#btn-rest").addEventListener("click", openRest);
-  $("#btn-proof").addEventListener("click", llmProofread);
-  $("#btn-tidy").addEventListener("click", llmTidy);
+  $("#btn-review").addEventListener("click", llmReview);
   $("#rest-go").addEventListener("click", identifyRest);
   $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));

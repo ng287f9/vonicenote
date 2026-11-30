@@ -185,24 +185,42 @@ def name_key(name: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(name or ""))).casefold()
 
 
+def merge_speakers(data: dict, old: str, keep: str) -> None:
+    """把说话人 old 的全部发言并给 keep，并删掉 old（并掉之后无法再分开）"""
+    for u in data["utterances"]:
+        if u["speaker"] == old:
+            u["speaker"] = keep
+    if data["speakers"][old].get("confirmed"):
+        data["speakers"][keep]["confirmed"] = True
+    del data["speakers"][old]
+
+
+def find_same_name(data: dict, spk: str, name: str):
+    """本稿里除 spk 之外，是否还有叫这个名字的说话人（编号最小的那位）"""
+    key = name_key(name)
+    if not key:
+        return None
+    return next((s for s in sorted(data["speakers"], key=speaker_order)
+                 if s != spk and name_key(display_name(data, s)) == key), None)
+
+
 def merge_same_name_speakers(data: dict) -> dict:
-    """同一个名字的几位说话人其实是一个人：并成编号最小的那位。返回 {被并掉的: 留下的}，没有则为空。"""
-    keep, moved = {}, {}
+    """同名的说话人其实是一个人：并成编号最小的那位。返回 {被并掉的: 留下的}，没有则为空。
+
+    只处理“全都已经人工确认”的同名组（旧版本或命令行留下的重复）。
+    只要组里有一位只是自动识别的，就不动，免得把标错的人悄悄吞掉——是否合并要由人来决定。"""
+    groups = {}
     for spk in sorted(data["speakers"], key=speaker_order):
         key = name_key(data["speakers"][spk].get("name"))
-        if not key:
-            continue
-        if key in keep:
-            moved[spk] = keep[key]
-        else:
-            keep[key] = spk
-    for old, new in moved.items():
-        for u in data["utterances"]:
-            if u["speaker"] == old:
-                u["speaker"] = new
-        if data["speakers"][old].get("confirmed"):
-            data["speakers"][new]["confirmed"] = True
-        del data["speakers"][old]
+        if key:
+            groups.setdefault(key, []).append(spk)
+    moved = {}
+    for members in groups.values():
+        if len(members) > 1 and all(data["speakers"][m].get("confirmed") for m in members):
+            for old in members[1:]:
+                moved[old] = members[0]
+    for old, keep in moved.items():
+        merge_speakers(data, old, keep)
     return moved
 
 

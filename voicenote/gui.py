@@ -197,6 +197,8 @@ class Handler(BaseHTTPRequestHandler):
             pass  # 浏览器中途取消（比如拖动播放进度条），不是错误
         except store.NotFound as e:
             self._safe_error(404, str(e))
+        except store.MergeConflict as e:
+            self._json({"error": str(e), "conflict": e.info}, 409)
         except llm.LLMNotConfigured as e:
             self._safe_error(400, str(e))
         except llm.LLMError as e:
@@ -302,7 +304,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_speaker(self, q, tid):
         body = self._body_json()
-        res = store.rename_speaker(C.load_config(), tid, str(body.get("speaker", "")), body.get("name"))
+        res = store.rename_speaker(C.load_config(), tid, str(body.get("speaker", "")), body.get("name"),
+                                   merge=body.get("merge") is True)
         self._json(res)
 
     def h_utterance(self, q, tid, idx):

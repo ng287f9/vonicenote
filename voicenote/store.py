@@ -19,6 +19,14 @@ class NotFound(KeyError):
     pass
 
 
+class MergeConflict(Exception):
+    """改名的新名字已经是本稿里另一位说话人：合并后无法再分开，所以要用户确认"""
+
+    def __init__(self, info: dict):
+        self.info = info
+        super().__init__(f"本稿里已有「{info['name']}」（{'已确认' if info['confirmed'] else '自动识别'}）")
+
+
 def resolve_dir(cfg, tid: str) -> Path:
     """把界面传来的转写稿 id 解析成目录；id 只允许普通文件名字符，防止路径穿越"""
     if not tid or not _ID_OK.match(tid) or tid.startswith("."):
@@ -125,8 +133,11 @@ def _clean_name(name) -> str:
 
 
 # ---------------------------------------------------------------- 修改
-def rename_speaker(cfg, tid: str, spk: str, new_name: str) -> dict:
-    """把整个说话人（这个人的所有发言）改名。新名字如果已经是本稿里另一位说话人，就合并成一个人。"""
+def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) -> dict:
+    """把整个说话人（这个人的所有发言）改名。
+
+    新名字如果已经是本稿里另一位说话人，默认不动，抛出 MergeConflict 让用户确认：
+    合并后两个人的发言再也分不开，声纹也会存到同一个名字下。merge=True 表示用户已确认合并。"""
     new_name = _clean_name(new_name)
     with _LOCK:
         d = resolve_dir(cfg, tid)
@@ -134,13 +145,23 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str) -> dict:
         T.ensure_ids(data)
         if spk not in data["speakers"]:
             raise NotFound(f"没有说话人 {spk}")
+        other = T.find_same_name(data, spk, new_name)
+        if other and not merge:   # 先检查，再存声纹：没确认之前不动声纹库
+            meta = data["speakers"][other]
+            raise MergeConflict({"speaker": other, "name": T.display_name(data, other),
+                                 "confirmed": bool(meta.get("confirmed")), "current": T.display_name(data, spk)})
+        if other:
+            new_name = T.display_name(data, other)   # 合并时沿用已有的写法（大小写、空格），声纹库里也不会多出一个“新”的人
         old_name = T.display_name(data, spk)
         stored = save_voiceprint(cfg, d, data, spk, new_name)
         m = data["speakers"][spk]
         m.clear()
         m.update(name=new_name, confirmed=True)
-        moved = T.merge_same_name_speakers(data)   # 新名字和本稿里另一位相同：并成一个人
-        merged = (moved.get(spk) or next(iter(moved.values()))) if moved else None
+        merged = None
+        if other:
+            keep, old = sorted((spk, other), key=T.speaker_order)
+            T.merge_speakers(data, old, keep)
+            merged = keep
         _bump(data)
         T.save(d, data)
         learning.learn_speaker(cfg, "speaker_rename", transcript=d.name, speaker=spk, **{"from": old_name},

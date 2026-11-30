@@ -24,7 +24,9 @@ class FakeEmb:
         name = {3: "Glenn", 5: "Priya", 7: "Mehmet", 9: "Klaus"}[f]
         v = VOICES[name] + rng.normal(scale=0.6, size=256)
         return v / np.linalg.norm(v)
-pipeline._EMBEDDER = FakeEmb()
+pipeline._EMBEDDER.clear()  # 新键控缓存：直接清空，get_embedder 会命中 FakeEmb 分支
+_real_get_embedder = pipeline.get_embedder
+pipeline.get_embedder = lambda cfg: FakeEmb()  # 测试始终用假声纹
 
 FREQ = {"Glenn": 300, "Priya": 500, "Mehmet": 700, "Klaus": 900}
 def make_audio(path, script):

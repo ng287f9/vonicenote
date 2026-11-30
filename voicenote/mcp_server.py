@@ -4,7 +4,7 @@ import contextlib
 import sys
 from pathlib import Path
 
-try:  # mcp 2.x
+try:  # mcp 2.x（实测安装的 2.3.0 走此分支；FastMCP 已改名 MCPServer）
     from mcp.server.mcpserver import MCPServer as _Server
 except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server
@@ -31,12 +31,13 @@ def _quiet():
 
 def _dir(cfg, transcript_id: str) -> Path:
     root = Path(cfg["output_dir"])
+    # 按 transcript.json 的 mtime 排序（与 CLI _dirs 一致，不再依赖目录名字典序）
     ds = sorted((p for p in root.iterdir() if (p / "transcript.json").exists()),
-                key=lambda p: p.name) if root.exists() else []
+                key=lambda p: (p / "transcript.json").stat().st_mtime, reverse=True) if root.exists() else []
     if not ds:
         raise ValueError("还没有任何转写结果，请先调用 sync_new_recordings")
     if transcript_id in ("", "last", None):
-        return ds[-1]
+        return ds[0]
     hit = [d for d in ds if d.name == transcript_id] or [d for d in ds if transcript_id in d.name]
     if len(hit) != 1:
         raise ValueError(f"找不到唯一的转写稿：{transcript_id}")
@@ -48,10 +49,13 @@ def sync_new_recordings(backend: str = "", language: str = "", limit: int = 5) -
     """处理语音备忘录里尚未处理的新录音（转写 + 区分说话人 + 声纹识别）。
     backend: local / assemblyai / deepgram，留空用配置默认值；language: auto / en / zh。
     处理较慢（每小时录音数分钟），limit 控制本次最多处理几条。"""
-    from .sync import sync
+    from .sync import SyncError, sync
     cfg = _cfg()
-    with _quiet():
-        r = sync(cfg, backend=backend or None, language=language or None, limit=limit)
+    try:
+        with _quiet():
+            r = sync(cfg, backend=backend or None, language=language or None, limit=limit)
+    except SyncError as e:  # 不让环境错误杀死 MCP 服务进程
+        return {"processed": [], "failed": [], "still_syncing": [], "error": str(e)}
     r["processed"] = [Path(p).name for p in r["processed"]]
     return r
 

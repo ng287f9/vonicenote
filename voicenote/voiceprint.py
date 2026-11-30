@@ -80,7 +80,7 @@ def score(cluster_vecs: np.ndarray, profile_vecs: np.ndarray, k: int = 5) -> flo
 
 
 def identify(clusters: dict, profiles: dict, threshold: float):
-    """返回 (matched, best)：matched = {spk: (name, score)}（一对一分配），best = 每个说话人最像的人"""
+    """返回 (matched, best)：matched = {spk: (name, score)}（一对一最优分配），best = 每个说话人最像的人"""
     cands, best = [], {}
     for spk, cv in clusters.items():
         for name, pv in profiles.items():
@@ -88,16 +88,33 @@ def identify(clusters: dict, profiles: dict, threshold: float):
             cands.append((sc, spk, name))
             if spk not in best or sc > best[spk][1]:
                 best[spk] = (name, sc)
-    cands.sort(reverse=True)
-    matched, used_s, used_n = {}, set(), set()
-    for sc, spk, name in cands:
-        if sc < threshold:
-            break
-        if spk in used_s or name in used_n:
-            continue
-        matched[spk] = (name, sc)
-        used_s.add(spk)
-        used_n.add(name)
+    # 一对一最优分配（匈牙利算法），避免贪心在"甲对两人都高"时挤掉乙的匹配
+    matched = {}
+    spks = list(clusters)
+    names = list(profiles)
+    if spks and names:
+        try:
+            from scipy.optimize import linear_sum_assignment
+            mat = np.zeros((len(spks), len(names)))
+            for a, spk in enumerate(spks):
+                for b, name in enumerate(names):
+                    mat[a, b] = -score(clusters[spk], profiles[name])  # 求最小化
+            rows, cols = linear_sum_assignment(mat)
+            for a, b in zip(rows, cols):
+                sc = score(clusters[spks[a]], profiles[names[b]])
+                if sc >= threshold:
+                    matched[spks[a]] = (names[b], sc)
+        except ImportError:  # scipy 不可用时退回贪心
+            cands.sort(reverse=True)
+            used_s, used_n = set(), set()
+            for sc, spk, name in cands:
+                if sc < threshold:
+                    break
+                if spk in used_s or name in used_n:
+                    continue
+                matched[spk] = (name, sc)
+                used_s.add(spk)
+                used_n.add(name)
     return matched, best
 
 
@@ -161,6 +178,8 @@ class VoiceDB:
 
     # -- people
     def person_id(self, name: str, create=True):
+        from .speech import sanitize_name
+        name = sanitize_name(name)
         r = self.con.execute("SELECT id FROM people WHERE name=?", (name,)).fetchone()
         if r:
             return r[0]
@@ -176,12 +195,16 @@ class VoiceDB:
             "FROM people p LEFT JOIN embeddings e ON e.person_id=p.id GROUP BY p.id ORDER BY p.name").fetchall()
 
     def rename(self, old, new):
+        if old == new:  # 防呆：自合并会因 CASCADE 清空全部声纹
+            return
         if self.person_id(new, create=False):
             return self.merge(old, new)
         self.con.execute("UPDATE people SET name=? WHERE name=?", (new, old))
         self.con.commit()
 
     def merge(self, src, dst):
+        if src == dst:  # 防呆：同上
+            return
         sid, did = self.person_id(src, create=False), self.person_id(dst)
         if sid is None:
             raise KeyError(src)

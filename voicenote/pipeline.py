@@ -11,15 +11,15 @@ from .audio import SR, load_wav, to_wav
 from .backends import transcribe_assemblyai, transcribe_deepgram, transcribe_local
 from .voiceprint import VoiceDB, identify
 
-_EMBEDDER = None
+_EMBEDDER = {}  # (model, device) -> Embedder（P2-7：配置变化时正确失效）
 
 
 def get_embedder(cfg):
-    global _EMBEDDER
-    if _EMBEDDER is None:
+    key = (cfg["embedding_model"], cfg.get("device", "cpu"))
+    if key not in _EMBEDDER:
         from .voiceprint import Embedder
-        _EMBEDDER = Embedder(cfg)
-    return _EMBEDDER
+        _EMBEDDER[key] = Embedder(cfg)
+    return _EMBEDDER[key]
 
 
 def out_dir_for(src: Path, cfg) -> Path:

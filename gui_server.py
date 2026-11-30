@@ -21,8 +21,21 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-TRANSCRIPTS_DIR = Path.home() / "VoiceNotes" / "transcripts"
-INSIGHTS_DIR = Path.home() / "VoiceNotes" / "insights"
+def _load_dirs():
+    """从 ~/.voicenote/config.json 读取输出目录（P2-6：尊重用户自定义 output_dir）。"""
+    cfg_path = Path.home() / ".voicenote" / "config.json"
+    out_dir = Path.home() / "VoiceNotes"
+    if cfg_path.exists():
+        try:
+            cfg = json.loads(cfg_path.read_text())
+            out_dir = Path(cfg.get("output_dir", out_dir)).expanduser()
+        except Exception:
+            pass
+    return out_dir, out_dir.parent / "insights"
+
+
+TRANSCRIPTS_DIR, INSIGHTS_DIR = _load_dirs()
+PORT = 8778
 
 PALETTE = ["#4f8ef7", "#f76e4f", "#4fbf7f", "#b04ff7", "#f7c34f", "#4fd7f7",
            "#f74f9e", "#8ef74f", "#a04ff7", "#f79e4f"]
@@ -288,39 +301,59 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         from urllib.parse import unquote, urlparse, parse_qs
-        parsed = urlparse(self.path)
-        path = unquote(parsed.path)
-        query = parse_qs(parsed.query)
-        if path == "/" or path == "/index.html":
-            self._send(200, render_index().encode())
-            return
-        m = re.match(r"^/audio/([^/]+)/clip$", path)
-        if m:
-            tid = m.group(1)
-            i = int(query.get("i", ["0"])[0])
-            data = list_transcripts()
-            t = next((x for x in data if x["id"] == tid), None)
-            if not t or i >= len(t["utterances"]):
-                self._send(404, b"not found", "text/plain")
+        try:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            query = parse_qs(parsed.query)
+            # DNS rebinding 防护：只接受本机 Host 头
+            if self.headers.get("Host") not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+                self._send(403, b"forbidden host", "text/plain")
                 return
-            u = t["utterances"][i]
-            wav = (TRANSCRIPTS_DIR / tid / "speakers" /
-                   (t["speakers"].get(u["speaker"], {}).get("name") or u["speaker"]) /
-                   "all.wav")
-            if wav.exists():
-                self._serve_file(wav)
-            else:
-                self._send(404, b"no audio segment for this speaker", "text/plain")
-            return
-        m = re.match(r"^/insight/([^/]+)/([^/]+)$", path)
-        if m:
-            f = INSIGHTS_DIR / m.group(1) / m.group(2)
-            if f.exists():
-                self._send(200, f.read_bytes(), "text/plain; charset=utf-8")
-            else:
-                self._send(404, b"not found", "text/plain")
-            return
-        self._send(404, b"not found", "text/plain")
+            if path == "/" or path == "/index.html":
+                self._send(200, render_index().encode())
+                return
+            m = re.match(r"^/audio/([^/]+)/clip$", path)
+            if m:
+                tid = m.group(1)
+                try:
+                    i = int(query.get("i", ["0"])[0])
+                except ValueError:
+                    self._send(400, b"bad index", "text/plain")
+                    return
+                data = list_transcripts()
+                t = next((x for x in data if x["id"] == tid), None)
+                if not t or not (0 <= i < len(t["utterances"])):
+                    self._send(404, b"not found", "text/plain")
+                    return
+                u = t["utterances"][i]
+                name = t["speakers"].get(u["speaker"], {}).get("name") or u["speaker"]
+                if not re.fullmatch(r"[\w\u4e00-\u9fff\-. ]+", name):  # 姓名 sanitize，防路径注入
+                    self._send(404, b"bad speaker name", "text/plain")
+                    return
+                wav = TRANSCRIPTS_DIR / tid / "speakers" / name / "all.wav"
+                if wav.is_file():
+                    self._serve_file(wav)
+                else:
+                    self._send(404, b"no audio segment for this speaker", "text/plain")
+                return
+            m = re.match(r"^/insight/([^/]+)/([^/]+)$", path)
+            if m:
+                tid, fname = m.group(1), m.group(2)
+                if not re.fullmatch(r"[\w\-. ]+", tid) or not re.fullmatch(r"[\w\-. ]+", fname):
+                    self._send(400, b"bad id", "text/plain")
+                    return
+                f = INSIGHTS_DIR / tid / fname
+                if f.is_file() and INSIGHTS_DIR.resolve() in f.resolve().parents:
+                    self._send(200, f.read_bytes(), "text/plain; charset=utf-8")
+                else:
+                    self._send(404, b"not found", "text/plain")
+                return
+            self._send(404, b"not found", "text/plain")
+        except Exception as e:  # 兜底：handler 崩溃会让连接无响应
+            try:
+                self._send(500, f"internal error: {e}".encode(), "text/plain")
+            except Exception:
+                pass
 
     def _serve_file(self, p: Path):
         ctype = mimetypes.guess_type(str(p))[0] or "application/octet-stream"
@@ -339,7 +372,8 @@ class Server(socketserver.ThreadingTCPServer):
 
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8778
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
+    PORT = port
     with Server(("127.0.0.1", port), Handler) as srv:
         url = f"http://127.0.0.1:{port}"
         print(f"VoiceNote GUI: {url}")

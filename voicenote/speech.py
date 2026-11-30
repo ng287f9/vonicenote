@@ -36,12 +36,18 @@ def _write_wav(path: Path, samples: np.ndarray):
         w.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
 
 
+def sanitize_name(name: str) -> str:
+    """姓名只保留 安全字符（字母数字/下标/中文/空格/点/横线），其余换下划线，防路径注入"""
+    import re
+    return re.sub(r"[^\w\u4e00-\u9fff\-. ]+", "_", name).strip() or "unknown"
+
+
 def export_speaker_audio(out_dir: Path, data: dict, name: str, min_dur=1.0) -> dict:
     """把某人的所有发言导出为单独的 wav 片段 + 一个合并文件，供发音评测或回听使用"""
     spks = set(speakers_named(data, name))
     if not spks:
         raise ValueError(f"这段录音里没有被标记为 {name} 的说话人，请先用 voicenote label 标记")
-    target = Path(out_dir) / "speakers" / name
+    target = Path(out_dir) / "speakers" / sanitize_name(name)
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "a.wav"

@@ -45,12 +45,16 @@ def transcribe_assemblyai(src: Path, cfg: dict, language: str, num_speakers=None
     job = _http("POST", f"{base}/transcript", {**h, "content-type": "application/json"},
                 json.dumps(body).encode("utf-8"))
     print("  … 等待转写结果")
+    max_wait = float(cfg.get("assemblyai_max_wait", 1800))  # P2-2：总超时，默认 30 分钟
+    deadline = time.monotonic() + max_wait
     while True:
         res = _http("GET", f"{base}/transcript/{job['id']}", h)
         if res["status"] == "completed":
             break
         if res["status"] == "error":
             raise RuntimeError(f"AssemblyAI 错误：{res.get('error')}")
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"AssemblyAI 轮询超过 {max_wait:.0f}s 未完成，放弃等待")
         time.sleep(3)
     utts = [{"speaker": u["speaker"], "start": u["start"] / 1000, "end": u["end"] / 1000, "text": u["text"]}
             for u in res.get("utterances") or []]
@@ -86,11 +90,18 @@ def transcribe_deepgram(src: Path, cfg: dict, language: str, num_speakers=None):
 
 
 # ---------------------------------------------------------------- 本地
+_PIPE_CACHE = {}  # (diarization_model, hf_token, device) -> pipeline（P2-1：批处理不重复加载）
+_WHISPER_CACHE = {}  # (model, compute_type) -> WhisperModel
+
+
 def load_diarization_pipeline(cfg):
     import torch
     from pyannote.audio import Pipeline
 
     name, tok = cfg["diarization_model"], cfg.get("hf_token") or None
+    key = (name, tok, cfg.get("device", "cpu"))
+    if key in _PIPE_CACHE:
+        return _PIPE_CACHE[key]
     try:
         p = Pipeline.from_pretrained(name, token=tok)
     except TypeError:
@@ -98,6 +109,7 @@ def load_diarization_pipeline(cfg):
     if p is None:
         raise RuntimeError(f"无法加载 {name}：请在 Hugging Face 上接受该模型条款，并在配置中填写 hf_token")
     p.to(torch.device(cfg.get("device", "cpu")))
+    _PIPE_CACHE[key] = p
     return p
 
 
@@ -147,7 +159,12 @@ def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
     from faster_whisper import WhisperModel
 
     print(f"  · 本地转写（{cfg['whisper_model']}）…")
-    model = WhisperModel(cfg["whisper_model"], device="cpu", compute_type=cfg["whisper_compute_type"])
+    wkey = (cfg["whisper_model"], cfg["whisper_compute_type"])
+    global _WHISPER_CACHE
+    model = _WHISPER_CACHE.get(wkey)
+    if model is None:
+        model = WhisperModel(cfg["whisper_model"], device="cpu", compute_type=cfg["whisper_compute_type"])
+        _WHISPER_CACHE[wkey] = model
     kw = dict(language=None if language == "auto" else language, word_timestamps=True,
               vad_filter=True, beam_size=5)
     try:  # faster-whisper ≥1.1：逐段识别语言，适合中英混说

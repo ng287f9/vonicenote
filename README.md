@@ -110,3 +110,23 @@ python3 gui_server.py [端口]   # 默认 8778，自动打开浏览器
 **PyAV 19 与 faster-whisper 1.2.1 不兼容**：av 19 移除了 `metadata_errors` 参数，导致转写报错
 `TypeError: open() got an unexpected keyword argument 'metadata_errors'`。
 修复：在 venv 里固定 `pip install "av==14.2.0"`（install.sh 已加入该约束）。
+
+## 代码审查修复（2026-11-30）
+
+依据 glm-5.4 代码审查报告修复，全部经回归测试（`ALL TESTS PASSED (part 2)`）与针对性实证验证：
+
+- **P0-1** `people rename X X` 自合并不再级联清空声纹（`rename`/`merge` 加同参防呆 + CLI 提示）
+- **P0-2** `sync.py` 环境错误改抛 `SyncError`（RuntimeError 子类），MCP 层捕获返回错误字典，不再穿透 `SystemExit` 杀死 MCP 服务进程；CLI 层统一转友好提示
+- **P0-3 + P1-1** GUI `do_GET` 整体兜底 try/except（返回 500 而非无响应断连）；`/insight` 严格 `is_file()` + 字符白名单；`clip?i=` 负数/非数字校验
+- **P1-2** sync 状态改为真实的 size 变更检测（iCloud 占位文件替换成正式文件后能重新处理）
+- **P1-3** 说话人识别改匈牙利最优分配（`scipy.optimize.linear_sum_assignment`），修复贪心漏配；scipy 不可用时回退贪心
+- **P1-4** `people` 子命令参数校验，`rename X X` 直接提示无需操作
+- **P1-5** 姓名统一 sanitize（`sanitize_name`）后才入路径/入库，堵住 MCP `label_speaker` 的路径注入面
+- **P2-1** pyannote 管道与 Whisper 模型同进程缓存，批处理不再重复加载数十秒
+- **P2-2** AssemblyAI 轮询加总超时（默认 30 分钟，可配 `assemblyai_max_wait`）
+- **P2-3** MCP `last` 按 transcript.json mtime 排序（与 CLI 一致）；注明 mcp 2.x import 分支为实测路径
+- **P2-6** GUI 读取 config 的 `output_dir`（不再硬编码）；Host 头校验防 DNS rebinding
+- **P2-7** embedder 按 `(embedding_model, device)` 键控缓存，热改配置立即生效
+- pyproject 增加 `scipy` 依赖、`mcp` 上限约束（`<3`）
+
+未处理（低优先级）：P2-4 GUI 全量索引（当前库小）、P2-5 out_dir 复用、P3 各项。

@@ -123,7 +123,11 @@ def cmd_reidentify(cfg, a):
 def cmd_people(cfg, a):
     db = VoiceDB(cfg["db_path"])
     if a.action in ("rename", "merge"):
+        if len(a.args) != 2:
+            raise SystemExit(f"用法：voicenote people {a.action} 旧名 新名")
         old, new = a.args[0], a.args[1]
+        if old == new:
+            raise SystemExit("ℹ️ 新旧名字相同，无需操作")
         db.rename(old, new) if a.action == "rename" else db.merge(old, new)
         for d in _dirs(cfg, None, all_=True):  # 同步修改已有转写稿里的名字
             data = T.load(d)
@@ -133,6 +137,8 @@ def cmd_people(cfg, a):
             if hit:
                 T.save(d, data)
     elif a.action == "delete":
+        if len(a.args) != 1:
+            raise SystemExit("用法：voicenote people delete 姓名")
         db.delete(a.args[0])
     rows = db.people()
     print(f"声纹库（阈值 {db.threshold(cfg):.3f}）：")
@@ -156,14 +162,17 @@ def cmd_calibrate(cfg, a):
 
 
 def cmd_sync(cfg, a):
-    from .sync import pending, sync
-    if a.dry_run:
-        todo, syncing = pending(cfg, a.include_existing)
-        print(f"待处理 {len(todo)} 条：" + "".join(f"\n  {p.name}" for p in todo))
-        if syncing:
-            print(f"仍在同步 {len(syncing)} 条（稍后再运行）")
-        return
-    r = sync(cfg, backend=a.backend, language=a.language, include_existing=a.include_existing, limit=a.limit)
+    from .sync import SyncError, pending, sync
+    try:
+        if a.dry_run:
+            todo, syncing = pending(cfg, a.include_existing)
+            print(f"待处理 {len(todo)} 条：" + "".join(f"\n  {p.name}" for p in todo))
+            if syncing:
+                print(f"仍在同步 {len(syncing)} 条（稍后再运行）")
+            return
+        r = sync(cfg, backend=a.backend, language=a.language, include_existing=a.include_existing, limit=a.limit)
+    except SyncError as e:
+        raise SystemExit(f"ℹ️ {e}")
     print(f"\n完成 {len(r['processed'])} 条，失败 {len(r['failed'])} 条，仍在同步 {len(r['still_syncing'])} 条")
     if r["processed"] and a.label:
         for d in r["processed"]:

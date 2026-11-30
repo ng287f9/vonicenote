@@ -193,3 +193,8 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .add-rule input { flex: 1; }
 #learn-body h3 { font-size: 13px; margin: 14px 0 6px; }
 .recent { font-size: 12px; color: var(--dim); margin: 2px 0; }
+
+/* 发言人是否已校对 / 按声纹判定 */
+.smark { font-size: 11px; color: var(--ok); padding-top: 3px; min-width: 34px; flex-shrink: 0; }
+.smark.auto { color: var(--warn); }
+.undo-group { flex-wrap: wrap; justify-content: flex-end; }

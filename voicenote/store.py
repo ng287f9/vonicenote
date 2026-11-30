@@ -212,7 +212,12 @@ def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
         old_spk = u["speaker"]
         old_name = T.display_name(data, old_spk)
         spk = _find_speaker(data, new_name)
-        if spk == old_spk:
+        if spk == old_spk:   # 选了原来的说话人 = “这一句的发言人是对的”：标为已校对，作为声纹参照
+            if not u.get("spk_locked"):
+                before = H.snapshot(data)
+                u["spk_locked"] = True
+                u.pop("spk_auto", None)
+                _commit(d, data, f"确认第 {index + 1} 句的发言人是「{old_name}」", before)
             return {"data": get(cfg, tid)}
         if spk is None and sum(1 for x in data["utterances"] if x["speaker"] == old_spk) == 1:
             # 这位说话人只有这一句话：直接给他起名，比“新建一个再删掉旧的”更合理，声纹也跟着走
@@ -222,6 +227,8 @@ def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
             spk = _next_speaker_id(data)
             data["speakers"][spk] = {"name": new_name, "confirmed": True}
         u["speaker"] = spk
+        u["spk_locked"] = True      # 手工指定的，视为已校对
+        u.pop("spk_auto", None)
         if not any(x["speaker"] == old_spk for x in data["utterances"]):
             del data["speakers"][old_spk]  # 原说话人已经没有发言了
         _commit(d, data, f"第 {index + 1} 句的说话人改为「{new_name}」", before)
@@ -310,6 +317,8 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
         cut = min(max(cut, u["start"]), u["end"])
         new_id = max(x["id"] for x in data["utterances"]) + 1
         second = {"id": new_id, "speaker": u["speaker"], "start": cut, "end": u["end"], "text": right}
+        if u.get("spk_locked"):
+            second["spk_locked"] = True
         u["end"], u["text"] = cut, left
         squash = lambda t: re.sub(r"\s+", "", t)
         if squash(left + right) != squash(before):   # 拆分时顺手改了字
@@ -337,6 +346,57 @@ def delete_utterance(cfg, tid: str, index: int) -> dict:
         _commit(d, data, f"删除第 {index + 1} 句：{u['text'][:12]}", before)
         learning.log_event(cfg, "utterance_delete", transcript=d.name, id=u["id"], speaker=u["speaker"], text=u["text"][:200])
     return {"data": get(cfg, tid), "index": min(index, len(data["utterances"]))}
+
+
+def identify_rest(cfg, tid: str, upto: int) -> dict:
+    """手工校对好前 upto 句的发言人之后，用这些句子的声纹，判断其余句子是谁说的。
+
+    只改“谁说的”：文字、时间、断句都不变。前 upto 句，以及以前手工指定过发言人的句子，都作为参照（标为已校对）；
+    其余句子里，当前说话人有参照的，逐句和各位说话人的参照声纹比较，够像、且明显比第二名像才改，拿不准的不动。
+    整步可以撤销。"""
+    from . import sentence_id
+    if not isinstance(upto, int) or isinstance(upto, bool) or upto < 0:
+        raise ValueError("请填写已校对到第几句")
+    try:
+        from . import pipeline
+    except ImportError:
+        raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        utts = data["utterances"]
+        upto = min(upto, len(utts))
+        locked = {i for i, u in enumerate(utts) if u.get("spk_locked")} | set(range(upto))
+        if len({utts[i]["speaker"] for i in locked}) < 2:
+            raise ValueError("已校对的句子里只有一位说话人，没法区分谁是谁。请把校对的范围再往后放一些，直到至少包含两位说话人。")
+        try:
+            res = pipeline.sentence_scores(d, data, cfg, locked, progress=lambda m: None)
+        except FileNotFoundError as e:
+            raise ValueError(str(e)) from None
+        except ImportError:
+            raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+        verdict = sentence_id.plan(utts, res["scores"], res["short"],
+                                   float(cfg.get("sentence_match_threshold", sentence_id.DEFAULT_THRESHOLD)),
+                                   float(cfg.get("sentence_match_margin", sentence_id.DEFAULT_MARGIN)))
+        before = H.snapshot(data)
+        for i in locked:
+            utts[i]["spk_locked"] = True
+            utts[i].pop("spk_auto", None)
+        names = lambda spk: T.display_name(data, spk)
+        changes = []
+        for c in verdict["changes"]:
+            u = utts[c["index"]]
+            changes.append({**c, "from_name": names(c["from"]), "to_name": names(c["to"]), "text": u["text"][:40]})
+            u["speaker"] = c["to"]
+            u["spk_auto"] = {"score": c["score"], "from": c["from"]}
+        _drop_empty_speakers(data)
+        _commit(d, data, f"按已校对的 {len(locked)} 句识别其余句子的发言人（改了 {len(changes)} 句）", before)
+        learning.log_event(cfg, "sentence_identify", transcript=d.name, references=len(locked), changed=len(changes))
+    return {"data": get(cfg, tid), "changes": changes, "references": len(locked),
+            "refs_by_speaker": {names(k): v for k, v in res["refs"].items()},
+            "same": verdict["same"], "uncertain": len(verdict["uncertain"]),
+            "short": len(res["short"] - locked), "checked": len(res["scores"])}
 
 
 def reidentify(cfg, tid: str) -> dict:

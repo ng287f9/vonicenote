@@ -332,6 +332,10 @@ class Handler(BaseHTTPRequestHandler):
         self._body_json()
         self._json(store.reidentify(C.load_config(), tid))
 
+    def h_identify_rest(self, q, tid):
+        body = self._body_json()
+        self._json(store.identify_rest(C.load_config(), tid, body.get("upto")))
+
     def h_undo(self, q, tid, op):
         self._body_json()
         cfg = C.load_config()
@@ -434,6 +438,7 @@ ROUTES = [
     ("POST", r"/api/transcripts/([^/]+)/(summary|coach)", Handler.h_generate),
     ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete)", Handler.h_structure),
     ("POST", r"/api/transcripts/([^/]+)/reidentify", Handler.h_reidentify),
+    ("POST", r"/api/transcripts/([^/]+)/identify-rest", Handler.h_identify_rest),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),

@@ -61,6 +61,56 @@ def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg, clusters=N
     return data
 
 
+def _audio_source(out_dir: Path, data: dict) -> Path:
+    src = next((c for c in (Path(data.get("source", "")), Path(out_dir) / data.get("audio", "audio.m4a")) if c.is_file()), None)
+    if src is None:
+        raise FileNotFoundError("找不到这条录音的音频（原文件和播放副本都已经不在了），没法提取声纹")
+    return src
+
+
+def sentence_scores(out_dir: Path, data: dict, cfg, locked: set, progress=print) -> dict:
+    """逐句算声纹，并和“已校对的句子”各自的声纹比较。
+
+    locked: 已校对发言人的句子序号。它们按各自的说话人（当前标注）组成参照；
+    目标句 = 其余句子里，当前说话人至少有一句参照的（没有参照的人，比如后来才出现的第三个人，不动）。
+    返回 {"scores": {句子序号: {说话人: 相似度}}, "short": 太短没法判断的序号, "refs": {说话人: 参照句数}}"""
+    import numpy as np
+    from .sentence_id import MIN_SECONDS
+    from .voiceprint import score
+    utts = data["utterances"]
+    src = _audio_source(out_dir, data)
+    with tempfile.TemporaryDirectory() as td:
+        wav_path = Path(td) / "audio.wav"
+        progress("转码音频…")
+        to_wav(src, wav_path)
+        wav = load_wav(wav_path)
+        embedder = get_embedder(cfg)
+        embs, short = {}, set()
+        for n, (i, u) in enumerate(enumerate(utts)):
+            if u["end"] - u["start"] < MIN_SECONDS:
+                short.add(i)
+                continue
+            if n % 20 == 0:
+                progress(f"提取每一句的声纹…（{n}/{len(utts)}）")
+            seg = wav[int(u["start"] * SR):int(min(u["end"], u["start"] + 10.0) * SR)]   # 太长的句子只取前 10 秒
+            v = embedder.embed(seg)
+            if np.all(np.isfinite(v)):
+                embs[i] = v
+            else:
+                short.add(i)
+    refs = {}
+    for i in locked:
+        if i in embs:
+            refs.setdefault(utts[i]["speaker"], []).append(embs[i])
+    ref_mat = {spk: np.stack(v) for spk, v in refs.items()}
+    scores = {}
+    for i, u in enumerate(utts):
+        if i in locked or i in short or u["speaker"] not in ref_mat:
+            continue
+        scores[i] = {spk: float(score(np.stack([embs[i]]), mat)) for spk, mat in ref_mat.items()}
+    return {"scores": scores, "short": short, "refs": {spk: len(v) for spk, v in ref_mat.items()}}
+
+
 def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
     """按“现在”的句子（校对、合并、拆分、改人之后）重新提取声纹，并重新识别说话人。
 
@@ -74,9 +124,7 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
     import copy
     from .voiceprint import extract_cluster_embeddings, score
     out_dir = Path(out_dir)
-    src = next((c for c in (Path(data.get("source", "")), out_dir / data.get("audio", "audio.m4a")) if c.is_file()), None)
-    if src is None:
-        raise FileNotFoundError("找不到这条录音的音频（原文件和播放副本都已经不在了），没法重新提取声纹")
+    src = _audio_source(out_dir, data)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "audio.wav"
         progress("转码音频…")

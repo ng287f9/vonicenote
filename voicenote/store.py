@@ -5,6 +5,7 @@
   3. 改说话人时，把该说话人的声纹存进声纹库，下次自动认出
 """
 import copy
+import json
 import re
 import threading
 from pathlib import Path
@@ -260,10 +261,11 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         u.setdefault("asr", before)
         u["text"] = text
         u["edited"] = True
+        u["proofread"] = True
         u.pop("auto_fixed", None)  # 用户已经亲自确认过这句话
-        u.pop("llm_fixed", None)
-        u.pop("llm_tidy", None)
         if reverted:
+            u.pop("llm_fixed", None)
+            u.pop("llm_tidy", None)
             learning.reject_fix(cfg, original=text, corrected=before, transcript_id=d.name)
             learned = {"pairs": [], "acronyms": [], "deleted": []}
         else:
@@ -300,6 +302,10 @@ def merge_with_previous(cfg, tid: str, index: int) -> dict:
         if a.get("asr") or b.get("asr"):  # 保留“识别原文”，供对照
             a["asr"] = T.join_text(a.get("asr", a_text), b.get("asr", b_text))
         a["edited"] = bool(a.get("edited") or b.get("edited"))
+        if a.get("proofread") or b.get("proofread"):
+            a["proofread"] = True
+        if b.get("llm_fixed") or b.get("llm_tidy"):
+            a.setdefault("llm_tidy", True)
         if a.get("auto_fixed") or b.get("auto_fixed"):
             a["auto_fixed"] = a.get("auto_fixed", []) + b.get("auto_fixed", [])
         del utts[index]
@@ -330,6 +336,9 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
         second = {"id": new_id, "speaker": u["speaker"], "start": cut, "end": u["end"], "text": right}
         if u.get("spk_locked"):
             second["spk_locked"] = True
+        for key in ("proofread", "llm_fixed", "llm_tidy"):
+            if u.get(key):
+                second[key] = u[key]
         u["end"], u["text"] = cut, left
         squash = lambda t: re.sub(r"\s+", "", t)
         if squash(left + right) != squash(before):   # 拆分时顺手改了字
@@ -410,54 +419,48 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
             "short": len(res["short"] - locked), "checked": len(res["scores"])}
 
 
-def llm_tidy(cfg, tid: str) -> dict:
-    """用大模型整理口语：去掉语气词、停顿和思考时的重复，加标点，并按标点断句。
-
-    会改变断句（一句可能变成几句，只有语气词的短句会被删掉），所以只处理你没有亲手改过文字的句子；
-    每一句都检查过“只删不改”。整步可以撤销。"""
+def llm_review(cfg, tid: str) -> dict:
+    """AI 核对：先整理口语（去语气词、停顿和重复，加标点并断句），再按学习记录核对术语和缩写。
+    人工校对过的句子也在范围内；两步都是“只做很小的改动”（程序检查），整步可以撤销。"""
     llm.check_configured(cfg)
     with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
         T.ensure_ids(data)
-    plans = tidy.run(cfg, data["utterances"], skip=lambda u: bool(u.get("edited")))   # 调用大模型很慢，期间不占着锁
+    names = {s: T.display_name(data, s) for s in data["speakers"]}
+    work = copy.deepcopy(data["utterances"])   # 调用大模型很慢，在副本上算，期间不占着锁
+    plans = tidy.run(cfg, work)                # 先整理口语（去语气词、重复，加标点、断句）
+    work, _ = tidy.apply(work, plans)
+    T.ensure_ids({"utterances": work})
+    fixes = proofread.run(cfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]))   # 再按学习记录核对术语和缩写
     with _LOCK:
         data = T.load(d)
         T.ensure_ids(data)
         before = H.snapshot(data)
         utts, st = tidy.apply(data["utterances"], plans)
-        if st["changed"] or st["removed"]:
+        T.ensure_ids({"utterances": utts})
+        n_fix = proofread.apply(utts, fixes)
+        if n_fix or st["changed"] or st["removed"]:
             data["utterances"] = utts
             T.ensure_ids(data)
             _drop_empty_speakers(data)
-            _commit(d, data, f"用大模型整理口语（{st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句）", before)
-            learning.log_event(cfg, "llm_tidy", transcript=d.name, **st)
-    examples = [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]
-    return {"data": get(cfg, tid), "stats": st, "examples": examples}
+            _commit(d, data, f"AI 核对（整理 {st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句；核对 {n_fix} 句）", before)
+            learning.log_event(cfg, "llm_review", transcript=d.name, fixed=n_fix, **st)
+    return {"data": get(cfg, tid), "fixes": fixes, "stats": st,
+            "examples": [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]}
 
 
-def llm_proofread(cfg, tid: str) -> dict:
-    """用大模型，按学习记录核对这份转写稿（你亲手改过的句子不碰）。整步可以撤销。"""
-    llm.check_configured(cfg)
-    if not learning.proofread_context(cfg):
-        raise ValueError("还没有学习记录可参考。先改几处转写里的文字，或在“学习”里添加术语（比如 DSG、DSW、TC）。")
-    with _LOCK:   # 先取一份当前的样子；调用大模型很慢，期间不占着锁
+def mark_proofread(cfg, tid: str, index: int) -> dict:
+    """人工点了某一句的文字：不管有没有修改，都标为“已校对”。只是一个标记，不进撤销记录，也不让摘要过期"""
+    with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
         T.ensure_ids(data)
-    names = {s: T.display_name(data, s) for s in data["speakers"]}
-    fixes = proofread.run(cfg, data["utterances"], name_of=lambda u: names.get(u["speaker"], u["speaker"]),
-                          skip=lambda u: bool(u.get("edited")))
-    with _LOCK:
-        data = T.load(d)
-        T.ensure_ids(data)
-        before = H.snapshot(data)
-        n = proofread.apply(data["utterances"], fixes)
-        if n:
-            _commit(d, data, f"用大模型按学习记录核对（改了 {n} 句）", before)
-            learning.log_event(cfg, "llm_proofread", transcript=d.name, changed=n)
-    done = [f for f in fixes if f["index"] < len(data["utterances"]) and data["utterances"][f["index"]].get("llm_fixed")]
-    return {"data": get(cfg, tid), "changes": done}
+        u = _utt(data, index)
+        if not u.get("proofread"):
+            u["proofread"] = True
+            T.write_atomic(d / "transcript.json", json.dumps(data, ensure_ascii=False, indent=2))
+    return {"ok": True}
 
 
 def reidentify(cfg, tid: str) -> dict:
@@ -508,7 +511,11 @@ def _step(cfg, tid: str, src: str, dst: str) -> dict:
         current = H.snapshot(data)
         db = entry.get("db")
         db_now = _db_capture(cfg, [tuple(p) for p in db["pairs"]]) if db else None
+        seen = {u["id"] for u in data["utterances"] if u.get("proofread")}
         data.update(copy.deepcopy(entry["snapshot"]))
+        for u in data["utterances"]:   # “已校对”只是标记：撤销别的修改时不要把它丢掉
+            if u.get("id") in seen:
+                u["proofread"] = True
         _bump(data)   # rev 只增不减：撤销之前生成的摘要会提示“可重新生成”，不会和别的版本混淆
         T.save(d, data)
         _db_apply(cfg, db)

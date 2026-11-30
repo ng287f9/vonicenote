@@ -102,11 +102,12 @@ def run(cfg, utts: list, name_of=None, skip=None, progress=None) -> list:
 
 
 def apply(utts: list, fixes: list) -> int:
-    """把建议写进句子：保留识别原文（asr），标上 llm_fixed。句子在核对期间被改过的不再覆盖。返回写入了几句"""
+    """把建议写进句子：保留识别原文（asr），标上 llm_fixed。句子在核对期间被改过（id 或文字对不上）的不再覆盖。返回写入了几句"""
     n = 0
+    by_id = {u.get("id"): u for u in utts}
     for f in fixes:
-        u = utts[f["index"]]
-        if u.get("id") != f["id"] or u["text"] != f["before"] or u.get("edited"):
+        u = by_id.get(f["id"])
+        if u is None or u["text"] != f["before"]:
             continue
         u.setdefault("asr", f["before"])
         u["text"] = f["after"]

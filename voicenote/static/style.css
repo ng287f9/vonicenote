@@ -88,18 +88,23 @@ a { color: var(--accent); }
 .chip:hover { border-color: var(--accent); }
 .dot { width: 9px; height: 9px; border-radius: 99px; display: inline-block; }
 
-.utt { display: flex; gap: 10px; padding: 8px 10px; margin: 4px 0; border-radius: 10px; border: 1px solid transparent; }
+.utt { display: flex; gap: 10px; align-items: center; padding: 8px 10px; margin: 4px 0; border-radius: 10px; border: 1px solid transparent; }
 .utt:hover { border-color: var(--line); background: var(--panel); }
 .utt.playing { background: var(--sel); border-color: var(--accent); }
-.utt .play { width: 26px; height: 26px; padding: 0; border-radius: 99px; flex-shrink: 0; margin-top: 2px; font-size: 11px; color: var(--dim); }
+.utt .play { width: 26px; height: 26px; padding: 0; border-radius: 99px; flex-shrink: 0; font-size: 11px; color: var(--dim); }
 .utt .who { min-width: 96px; max-width: 130px; text-align: right; font-weight: 600; font-size: 13px; background: none; border: 1px dashed transparent; padding: 1px 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex-shrink: 0; }
 .utt .who:hover { border-color: var(--accent); }
-.utt .ts { color: var(--dim); font-size: 11px; padding-top: 3px; flex-shrink: 0; }
+.utt .ts { color: var(--dim); font-size: 11px; flex-shrink: 0; }
+.utt .no { color: var(--dim); font-size: 11px; min-width: 26px; text-align: right; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .utt .txt { flex: 1; outline: none; border-radius: 6px; padding: 1px 6px; min-height: 1.6em; white-space: pre-wrap; word-break: break-word; }
 .utt .txt:hover { background: var(--panel2); }
 .utt .txt:focus { background: var(--panel); box-shadow: 0 0 0 2px var(--accent); }
 .utt .txt.saved { animation: flash 1s; }
-.utt .mark { font-size: 10.5px; color: var(--ok); align-self: flex-start; padding-top: 4px; flex-shrink: 0; }
+.utt .mark { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; min-width: 62px; flex-shrink: 0; }
+.tag { font-size: 10.5px; line-height: 1.4; padding: 0 6px; border-radius: 99px; border: 1px solid currentColor; white-space: nowrap; cursor: default; }
+.tag.human { color: var(--ok); }
+.tag.ai { color: var(--accent); }
+.tag.rule { color: var(--dim); }
 @keyframes flash { from { background: var(--sel); } to { background: transparent; } }
 
 #actions { position: sticky; bottom: 0; z-index: 4; background: var(--bg); border-top: 1px solid var(--line); padding: 12px 0; margin-top: 20px; }
@@ -161,7 +166,7 @@ a { color: var(--accent); }
 #utts .hint { color: var(--dim); font-size: 12px; padding: 8px 4px 2px; }
 
 /* 每句话右侧的 合并 / 拆分 */
-.row-actions { display: flex; gap: 4px; align-self: flex-start; opacity: 0; transition: opacity .12s; flex-shrink: 0; }
+.row-actions { display: flex; gap: 4px; align-self: center; opacity: 0; transition: opacity .12s; flex-shrink: 0; }
 .utt:hover .row-actions, .utt:focus-within .row-actions { opacity: 1; }
 .mini { padding: 0 7px; font-size: 13px; line-height: 22px; border-radius: 6px; color: var(--dim); }
 .utt.flash { animation: flash 1.2s; }
@@ -195,9 +200,14 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .recent { font-size: 12px; color: var(--dim); margin: 2px 0; }
 
 /* 发言人是否已校对 / 按声纹判定 */
-.smark { font-size: 11px; color: var(--ok); padding-top: 3px; min-width: 34px; flex-shrink: 0; }
+.smark { font-size: 11px; color: var(--ok); min-width: 34px; flex-shrink: 0; }
 .smark.auto { color: var(--warn); }
 .undo-group { flex-wrap: wrap; justify-content: flex-end; }
 .chip a { display: inline-block; min-width: 14px; padding: 0 3px; text-align: center; text-decoration: none; color: var(--dim); }
 .chip a:hover { color: var(--danger); }
 .recent { white-space: pre-wrap; }
+
+/* 页面底部的“会议摘要 / 教练”：字号和旁边的“摘要语言”等一致，底色用浅色 */
+#actions button.primary { font-size: 12px; font-weight: 500; padding: 4px 12px; background: var(--sel); color: var(--accent); border-color: var(--accent); }
+#actions button.primary:hover:not(:disabled) { background: var(--panel2); }
+#actions select { font-size: 12px; padding: 3px 8px; }

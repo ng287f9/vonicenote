@@ -54,9 +54,15 @@ def list_transcripts(cfg) -> list:
 
 
 def get(cfg, tid: str) -> dict:
-    d = resolve_dir(cfg, tid)
-    data = T.load(d)
-    T.ensure_ids(data)
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        moved = T.merge_same_name_speakers(data)  # 旧版本或命令行标记留下的“两个同名的人”，打开时自动并成一个
+        if moved:
+            learning.log_event(cfg, "speakers_merged", transcript=d.name, moved=moved)
+        if moved:
+            T.save(d, data)
     data["id"] = d.name
     data["has_audio"] = audio_path(d, data) is not None
     data.setdefault("languages", T.detect_languages(data["utterances"]))
@@ -103,9 +109,9 @@ def _next_speaker_id(data: dict) -> str:
 
 
 def _find_speaker(data: dict, name: str):
-    key = name.lower()
+    key = T.name_key(name)
     return next((s for s in sorted(data["speakers"], key=T.speaker_order)
-                 if T.display_name(data, s).lower() == key), None)
+                 if T.name_key(T.display_name(data, s)) == key), None)
 
 
 def _bump(data: dict) -> None:
@@ -130,19 +136,11 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str) -> dict:
             raise NotFound(f"没有说话人 {spk}")
         old_name = T.display_name(data, spk)
         stored = save_voiceprint(cfg, d, data, spk, new_name)
-        other = _find_speaker(data, new_name)
-        merged = None
-        if other and other != spk:
-            for u in data["utterances"]:
-                if u["speaker"] == spk:
-                    u["speaker"] = other
-            del data["speakers"][spk]
-            data["speakers"][other].update(name=T.display_name(data, other), confirmed=True)
-            merged = other
-        else:
-            m = data["speakers"][spk]
-            m.clear()
-            m.update(name=new_name, confirmed=True)
+        m = data["speakers"][spk]
+        m.clear()
+        m.update(name=new_name, confirmed=True)
+        moved = T.merge_same_name_speakers(data)   # 新名字和本稿里另一位相同：并成一个人
+        merged = (moved.get(spk) or next(iter(moved.values()))) if moved else None
         _bump(data)
         T.save(d, data)
         learning.learn_speaker(cfg, "speaker_rename", transcript=d.name, speaker=spk, **{"from": old_name},

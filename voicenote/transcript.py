@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 CJK = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
@@ -179,8 +180,34 @@ def display_name(data: dict, spk: str) -> str:
     return meta.get("name") or f"说话人 {spk[1:]}"
 
 
+def name_key(name: str) -> str:
+    """判断两个名字是不是同一个人：全角半角、大小写、空格都不算区别"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(name or ""))).casefold()
+
+
+def merge_same_name_speakers(data: dict) -> dict:
+    """同一个名字的几位说话人其实是一个人：并成编号最小的那位。返回 {被并掉的: 留下的}，没有则为空。"""
+    keep, moved = {}, {}
+    for spk in sorted(data["speakers"], key=speaker_order):
+        key = name_key(data["speakers"][spk].get("name"))
+        if not key:
+            continue
+        if key in keep:
+            moved[spk] = keep[key]
+        else:
+            keep[key] = spk
+    for old, new in moved.items():
+        for u in data["utterances"]:
+            if u["speaker"] == old:
+                u["speaker"] = new
+        if data["speakers"][old].get("confirmed"):
+            data["speakers"][new]["confirmed"] = True
+        del data["speakers"][old]
+    return moved
+
+
 def speakers_named(data: dict, name: str) -> list:
-    return [s for s in data["speakers"] if display_name(data, s).lower() == name.lower()]
+    return [s for s in data["speakers"] if name_key(display_name(data, s)) == name_key(name)]
 
 
 def my_speech(data: dict, name: str, with_context=True) -> list:

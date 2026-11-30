@@ -105,10 +105,12 @@ a { color: var(--accent); }
 #actions { position: sticky; bottom: 0; z-index: 4; background: var(--bg); border-top: 1px solid var(--line); padding: 12px 0; margin-top: 20px; }
 .action-row { display: flex; gap: 28px; align-items: center; flex-wrap: wrap; }
 .action-group { display: flex; gap: 10px; align-items: center; }
-#note-box { margin-top: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
-#note-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-#note-bar button, #note-bar .btn { padding: 3px 10px; font-size: 12.5px; }
-#note-view { padding: 6px 26px 22px; }
+.note-panel { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; scroll-margin-top: calc(var(--head-h, 140px) + 8px); }
+.note-panel.collapsed .note-view { display: none; }
+.note-panel[hidden] { display: none; }
+.note-bar { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+.note-bar button, .note-bar .btn { padding: 3px 10px; font-size: 12.5px; }
+.note-view { padding: 6px 26px 22px; }
 .md h1 { font-size: 24px; margin: 18px 0 8px; line-height: 1.3; }
 .md blockquote.meta { margin: 0 0 14px; padding: 0; border: 0; color: var(--dim); font-size: 12.5px; }
 .md .sec { margin: 16px 0; padding: 4px 20px 14px; border-radius: 12px; border: 1px solid var(--line); border-left: 6px solid var(--c); background: var(--panel); }
@@ -145,38 +147,18 @@ a { color: var(--accent); }
 }
 #reftip .tip-head { margin-bottom: 2px; }
 
-/* 收起转录校对、查看摘要 / 教练时的布局 */
-.viewer-head { order: 1; }
-#utts-toggle { order: 2; align-self: flex-start; margin: 8px 0 4px; padding: 3px 12px; font-size: 12.5px; }
-#utts { order: 3; }
-#actions { order: 4; }
-#viewer.has-note #actions { order: 3; position: static; border-top: 0; padding-top: 6px; }
-#viewer.has-note #utts { order: 4; }
+/* 顶部固定栏：录音名、参与人、播放条，以及随时可点的 转录校对 / 摘要 / 教练 开关 */
+.head-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.head-row .chips { margin-top: 8px; }
+.toggles { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.toggle { padding: 3px 12px; font-size: 12.5px; border-radius: 99px; background: var(--panel); font-weight: 600; }
+.toggle[hidden] { display: none; }
 #viewer.collapsed #utts { display: none; }
+#utts { scroll-margin-top: calc(var(--head-h, 140px) + 8px); }
+#utts .hint { color: var(--dim); font-size: 12px; padding: 8px 4px 2px; }
 
-/* 弹层 */
-#popover {
-  position: fixed; z-index: 20; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
-  padding: 12px; width: 280px; box-shadow: 0 8px 28px rgba(0, 0, 0, .25);
-}
-#popover input[type=text] { width: 100%; margin: 6px 0; }
-#popover label.radio { display: block; font-size: 12.5px; margin: 2px 0; }
-#popover .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 8px; }
-#toast {
-  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--fg); color: var(--bg);
-  padding: 8px 16px; border-radius: 8px; z-index: 30; max-width: 80vw; font-size: 13px;
-}
-#toast.error { background: var(--danger); color: #fff; }
-dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--fg); width: min(720px, 92vw); max-height: 86vh; padding: 20px; }
-dialog::backdrop { background: rgba(0, 0, 0, .45); }
-dialog h2 { font-size: 16px; margin-bottom: 12px; }
-.field { display: grid; grid-template-columns: 170px 1fr; gap: 8px; align-items: center; margin: 6px 0; }
-.field input, .field select { width: 100%; }
-.field .hint { grid-column: 2; font-size: 11.5px; color: var(--dim); margin-top: -4px; }
-.dlg-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
-table.rules { width: 100%; border-collapse: collapse; font-size: 13px; }
-table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bottom: 1px solid var(--line); }
-.add-rule { display: flex; gap: 6px; margin: 10px 0; }
-.add-rule input { flex: 1; }
-#learn-body h3 { font-size: 13px; margin: 14px 0 6px; }
-.recent { font-size: 12px; color: var(--dim); margin: 2px 0; }
+/* 每句话右侧的 合并 / 拆分 */
+.row-actions { display: flex; gap: 4px; align-self: flex-start; opacity: 0; transition: opacity .12s; flex-shrink: 0; }
+.utt:hover .row-actions, .utt:focus-within .row-actions { opacity: 1; }
+.mini { padding: 0 7px; font-size: 13px; line-height: 22px; border-radius: 6px; color: var(--dim); }
+.utt.flash { animation: flash 1.2s; }

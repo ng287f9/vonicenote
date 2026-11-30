@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 
 const S = {
   recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
-  selfName: "", notesLang: "zh", stopAt: null, shown: null, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false,
+  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false,
 };
 
 // ------------------------------------------------------------------ 工具
@@ -196,7 +196,7 @@ async function openTranscript(id) {
   try {
     const res = await api("GET", `/api/transcripts/${enc(id)}`);
     S.cur = res.data; S.notes = res.notes; S.people = res.people; S.selfName = res.self_name;
-    S.shown = null; S.stopAt = null; S.playingIdx = -1; S.collapsed = false;
+    S.panels = { summary: null, coach: null }; S.stopAt = null; S.playingIdx = -1; S.collapsed = false;
     $("#notes-lang").value = res.notes_language;
     S.notesLang = res.notes_language;
     renderViewer();
@@ -218,16 +218,14 @@ function renderViewer() {
   renderUtterances();
   renderMe();
   renderNoteButtons();
-  $("#note-box").hidden = true;
-  setCollapsed(false);
-  $("#viewer").classList.remove("has-note");
+  for (const kind of KINDS) panelEl(kind).hidden = true;
+  setUttsCollapsed(false);
 }
 
-function setCollapsed(on) {
+function setUttsCollapsed(on) {
   S.collapsed = on;
   $("#viewer").classList.toggle("collapsed", on);
-  const n = S.cur ? S.cur.utterances.length : 0;
-  $("#utts-toggle").textContent = on ? `▸ 展开转录校对（${n} 句）` : "▾ 收起转录校对";
+  refreshToggles();
 }
 
 async function saveTitle(node) {
@@ -257,10 +255,60 @@ function renderChips() {
 
 function renderUtterances() {
   const box = $("#utts");
-  box.replaceChildren();
+  box.replaceChildren(el("div", { class: "hint", text: "点说话人名字改人名；点文字直接改（回车保存）；光标放在句子中间，点 ✂ 或按 Ctrl+Enter 拆成两句；点 ⤴ 并入上一句。" }));
   const frag = document.createDocumentFragment();
   S.cur.utterances.forEach((u, i) => frag.append(utterRow(u, i)));
   box.append(frag);
+}
+
+// 合并 / 拆分之后句子的位置会变：整页重画，保持滚动位置，并让相关的句子闪一下
+function rerenderUtterances(flash) {
+  const y = $("#main").scrollTop;
+  S.playingIdx = -1;
+  renderChips(); renderUtterances(); renderMe(); updateNoteStale(); refreshToggles();
+  $("#main").scrollTop = y;
+  for (const i of flash) { const row = $(`#u${i}`); if (row) { row.classList.add("flash"); setTimeout(() => row.classList.remove("flash"), 1200); } }
+  refreshTranscripts();
+}
+
+function caretOffset(node) {
+  const sel = window.getSelection();
+  if (!sel.rangeCount || !node.contains(sel.anchorNode)) return null;
+  const r = sel.getRangeAt(0).cloneRange();
+  r.selectNodeContents(node);
+  r.setEnd(sel.anchorNode, sel.anchorOffset);
+  return r.toString().length;
+}
+
+async function splitAt(i, node) {
+  const text = node.textContent;
+  const pos = caretOffset(node);
+  if (pos === null) { toast("先点一下文字，把光标放在要断开的地方", true); return; }
+  const left = text.slice(0, pos).trim(), right = text.slice(pos).trim();
+  if (!left || !right) { toast("光标在句首或句尾，没法拆分；请放在句子中间", true); return; }
+  node.dataset.skip = "1";   // 页面马上重画，这个输入框不要再触发“保存”
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/split`, { left, right });
+    S.cur = res.data;
+    rerenderUtterances([i, i + 1]);
+    toast("已拆成两句（断点的时间是估算的，可点播放核对）");
+  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+}
+
+async function mergePrev(i, node) {
+  const us = S.cur.utterances;
+  if (i < 1) return;
+  if (us[i - 1].speaker !== us[i].speaker &&
+      !confirm(`这两句不是同一个说话人。合并后算作上一句的说话人“${S.cur.speakers[us[i - 1].speaker].display}”。继续吗？`)) return;
+  const typed = node.textContent.replace(/\s+/g, " ").trim();
+  if (typed && typed !== (node.dataset.orig ?? us[i].text)) await saveText(i, node);   // 先保存还没保存的修改
+  node.dataset.skip = "1";
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/merge`);
+    S.cur = res.data;
+    rerenderUtterances([res.index]);
+    toast("已并入上一句");
+  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
 }
 
 function markFor(u) {
@@ -275,7 +323,8 @@ function utterRow(u, i) {
   const txt = el("div", { class: "txt", contenteditable: "true", spellcheck: "false", "data-i": i, text: u.text });
   txt.addEventListener("focus", () => { txt.dataset.orig = txt.textContent; });
   txt.addEventListener("keydown", ev => {
-    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); txt.blur(); }
+    if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) { ev.preventDefault(); splitAt(i, txt); }
+    else if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); txt.blur(); }
     else if (ev.key === "Escape") { txt.textContent = txt.dataset.orig; txt.blur(); }
   });
   txt.addEventListener("paste", ev => {
@@ -283,13 +332,17 @@ function utterRow(u, i) {
     const t = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s*\n\s*/g, " ");
     document.execCommand("insertText", false, t);
   });
-  txt.addEventListener("blur", () => saveText(i, txt));
+  txt.addEventListener("blur", () => { if (!txt.dataset.skip) saveText(i, txt); });
   const row = el("div", { class: "utt", id: `u${i}` },
     el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
     el("span", { class: "ts", text: fmtDur(u.start) }),
     txt,
-    el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }));
+    el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }),
+    el("span", { class: "row-actions" }, ...[
+      el("button", { class: "mini", title: "并入上一句（合成一句）", disabled: i === 0, onclick: () => mergePrev(i, txt) }, "⤴"),
+      el("button", { class: "mini", title: "在光标处拆成两句（Ctrl+Enter）", onclick: () => splitAt(i, txt) }, "✂"),
+    ].map(b => { b.addEventListener("mousedown", ev => ev.preventDefault()); return b; })));
   // 点一句话（空白处或文字）：播放进度条跳到这句话的开头，不改变播放/暂停状态
   row.addEventListener("click", ev => { if (!ev.target.closest("button")) seekToUtt(i); });
   return row;
@@ -464,18 +517,84 @@ function noteStale(key) {
   return !!m && Number(m.rev) !== Number(S.cur.rev || 0);
 }
 
+const KINDS = ["summary", "coach"];
+const panelEl = kind => $(`#panel-${kind}`);
+const panelKey = kind => { const p = S.panels[kind]; return p ? noteKey(kind, p.lang) : null; };
+
 function updateNoteStale() {
   for (const k of Object.keys(S.notes)) S.notes[k].stale = noteStale(k);
-  if (S.shown) $("#note-stale").hidden = !noteStale(noteKey(S.shown.kind, S.shown.lang));
+  for (const kind of KINDS) {
+    const key = panelKey(kind);
+    $(".note-stale", panelEl(kind)).hidden = !(key && noteStale(key));
+  }
+  refreshToggles();
 }
 
-async function showNote(kind, force) {
+// 页面顶部那排按钮：转录校对 / 会议摘要 / 教练。随时可见，点一下收起或展开
+function refreshToggles() {
+  if (!S.cur) return;
+  $("#tg-utts").textContent = `${S.collapsed ? "▸" : "▾"} 转录校对（${S.cur.utterances.length} 句）`;
+  for (const kind of KINDS) {
+    const p = S.panels[kind];
+    const exists = kind === "summary" ? Object.keys(S.notes).some(k => k.startsWith("summary.")) : !!S.notes.coach;
+    const btn = $(`#tg-${kind}`);
+    btn.hidden = !(exists || p);
+    const stale = p && noteStale(panelKey(kind));
+    btn.textContent = `${p && !p.collapsed ? "▾" : "▸"} ${KIND_LABEL[kind]}${stale ? " ⚠" : ""}`;
+    btn.title = stale ? "转写稿在生成之后又改过" : `收起 / 展开${KIND_LABEL[kind]}`;
+  }
+}
+
+function setPanelCollapsed(kind, on) {
+  const p = S.panels[kind];
+  if (!p) return;
+  p.collapsed = on;
+  panelEl(kind).classList.toggle("collapsed", on);
+  $(".note-fold", panelEl(kind)).textContent = on ? "展开" : "收起";
+  refreshToggles();
+}
+
+function scrollToBlock(node) { node.scrollIntoView({ block: "start", behavior: "smooth" }); }
+
+function onToggle(kind) {
+  if (kind === "utts") {
+    setUttsCollapsed(!S.collapsed);
+    if (!S.collapsed) scrollToBlock($("#utts"));
+    return;
+  }
+  const p = S.panels[kind];
+  if (!p) {   // 以前生成过、这次还没打开：读出来显示（不动转录的收起状态）
+    if (kind === "summary") {
+      const lang = $("#notes-lang").value;
+      const have = S.notes[noteKey("summary", lang)] ? lang : Object.keys(S.notes).find(k => k.startsWith("summary."))?.slice(8);
+      if (have) $("#notes-lang").value = have;
+    }
+    showNote(kind, false, { autoCollapse: false });
+    return;
+  }
+  setPanelCollapsed(kind, !p.collapsed);
+  if (!p.collapsed) scrollToBlock(panelEl(kind));
+}
+
+function renderPanel(kind) {
+  const p = S.panels[kind];
+  const box = panelEl(kind);
+  box.hidden = false;
+  $(".note-name", box).textContent = kind === "summary" ? `会议摘要 · ${p.lang === "zh" ? "中文" : "English"}` : `教练 · ${p.me}`;
+  $(".note-view", box).replaceChildren(renderMd(p.md, p.refs));
+  $(".note-download", box).href = `/api/transcripts/${enc(S.cur.id)}/note/${kind}${kind === "summary" ? "/" + p.lang : ""}?download=1`;
+  setPanelCollapsed(kind, false);
+  updateNoteStale();
+  renderNoteButtons();
+}
+
+async function showNote(kind, force, opts = { autoCollapse: true }) {
   const lang = $("#notes-lang").value;
   const key = noteKey(kind, lang);
   const btn = $(`#btn-${kind}`);
   const base = `/api/transcripts/${enc(S.cur.id)}`;
   const me = $("#me").value;
-  if (kind === "coach" && !me) { toast("请先在“分析谁的发言”里选择一位说话人", true); return; }
+  if (kind === "coach" && !me && (force || !S.notes.coach)) { toast("请先在“分析谁的发言”里选择一位说话人", true); return; }
   try {
     let note;
     if (!force && S.notes[key]) {
@@ -489,16 +608,10 @@ async function showNote(kind, force) {
         return res;
       });
     }
-    S.shown = { kind, lang, md: note.markdown, refs: note.refs || {} };
-    $("#note-box").hidden = false;
-    $("#viewer").classList.add("has-note");
-    setCollapsed(true);                      // 看摘要 / 教练时，把转录校对收起来，腾出整个页面
-    $("#note-name").textContent = kind === "summary" ? `会议摘要 · ${lang === "zh" ? "中文" : "English"}` : `教练 · ${me}`;
-    $("#note-view").replaceChildren(renderMd(note.markdown, S.shown.refs));
-    $("#note-download").href = `${base}/note/${kind}${kind === "summary" ? "/" + lang : ""}?download=1`;
-    updateNoteStale();
-    renderNoteButtons();
-    $("#main").scrollTo({ top: 0 });
+    S.panels[kind] = { lang, me: kind === "coach" ? (S.notes.coach?.speaker || me) : "", md: note.markdown, refs: note.refs || {}, collapsed: false };
+    renderPanel(kind);
+    if (opts.autoCollapse) setUttsCollapsed(true);   // 从下面的按钮生成 / 打开时，转录校对自动收起，腾出页面
+    scrollToBlock(panelEl(kind));
   } catch (e) { toast(e.message, true); }
 }
 
@@ -514,10 +627,10 @@ function refNumber(ch) {
 
 function refNode(ch, refs) {
   const n = refNumber(ch);
-  const idx = refs[String(n)];
+  const uid = refs[String(n)];
   const node = el("span", { class: "ref", "data-n": n, tabindex: "0", text: ch });
-  if (idx === undefined) node.classList.add("dead");
-  else node.dataset.idx = idx;
+  if (uid === undefined) node.classList.add("dead");
+  else node.dataset.uid = uid;
   return node;
 }
 
@@ -580,38 +693,50 @@ function renderMd(md, refs = {}) {
   return root;
 }
 
+// 引用的是句子的 id（合并、拆分后位置会变，id 不变）
+function indexOfId(uid) {
+  return S.cur.utterances.findIndex(u => u.id === uid || (u.aliases || []).includes(uid));
+}
+
 // 圆圈数字：鼠标放上去显示对应的转写原话；点一下播放那一句
 function initRefs() {
   const tip = $("#reftip");
-  const view = $("#note-view");
   const find = ev => ev.target.closest(".ref");
-  view.addEventListener("mouseover", ev => {
-    const r = find(ev);
-    if (!r || !S.cur) return;
-    const u = r.dataset.idx !== undefined ? S.cur.utterances[+r.dataset.idx] : null;
-    tip.replaceChildren();
-    if (!u) tip.append(el("div", { class: "muted", text: "找不到对应的原话" }));
-    else tip.append(
-      el("div", { class: "tip-head" }, el("strong", { style: `color:${colorOf(u.speaker)}`, text: S.cur.speakers[u.speaker]?.display || u.speaker }), el("span", { class: "muted", text: `  ${fmtDur(u.start)}` })),
-      el("div", { text: u.text }));
-    tip.hidden = false;
-    const b = r.getBoundingClientRect();
-    const h = tip.offsetHeight;
-    tip.style.left = `${Math.max(8, Math.min(b.left, window.innerWidth - tip.offsetWidth - 8))}px`;
-    tip.style.top = `${b.bottom + 8 + h > window.innerHeight ? Math.max(8, b.top - h - 8) : b.bottom + 8}px`;
-  });
-  view.addEventListener("mouseout", ev => { if (find(ev)) tip.hidden = true; });
-  view.addEventListener("click", ev => {
-    const r = find(ev);
-    if (r && r.dataset.idx !== undefined && S.cur.has_audio) { playUtt(+r.dataset.idx); return; }
-    const t = ev.target.closest("a.time");
-    if (t) { ev.preventDefault(); if (S.cur.has_audio) seekToTime(+t.dataset.sec, true); }
-  });
+  for (const view of document.querySelectorAll(".note-view")) {
+    view.addEventListener("mouseover", ev => {
+      const r = find(ev);
+      if (!r || !S.cur) return;
+      const i = r.dataset.uid !== undefined ? indexOfId(+r.dataset.uid) : -1;
+      const u = i >= 0 ? S.cur.utterances[i] : null;
+      tip.replaceChildren();
+      if (!u) tip.append(el("div", { class: "muted", text: "找不到对应的原话" }));
+      else tip.append(
+        el("div", { class: "tip-head" }, el("strong", { style: `color:${colorOf(u.speaker)}`, text: S.cur.speakers[u.speaker]?.display || u.speaker }), el("span", { class: "muted", text: `  ${fmtDur(u.start)}` })),
+        el("div", { text: u.text }));
+      tip.hidden = false;
+      const b = r.getBoundingClientRect();
+      const h = tip.offsetHeight;
+      tip.style.left = `${Math.max(8, Math.min(b.left, window.innerWidth - tip.offsetWidth - 8))}px`;
+      tip.style.top = `${b.bottom + 8 + h > window.innerHeight ? Math.max(8, b.top - h - 8) : b.bottom + 8}px`;
+    });
+    view.addEventListener("mouseout", ev => { if (find(ev)) tip.hidden = true; });
+    view.addEventListener("click", ev => {
+      const r = find(ev);
+      if (r && r.dataset.uid !== undefined && S.cur.has_audio) {
+        const i = indexOfId(+r.dataset.uid);
+        if (i >= 0) playUtt(i);
+        return;
+      }
+      const t = ev.target.closest("a.time");
+      if (t) { ev.preventDefault(); if (S.cur.has_audio) seekToTime(+t.dataset.sec, true); }
+    });
+  }
 }
 
-async function copyNote() {
-  if (!S.shown) return;
-  try { await navigator.clipboard.writeText(S.shown.md); toast("已复制"); }
+async function copyNote(kind) {
+  const p = S.panels[kind];
+  if (!p) return;
+  try { await navigator.clipboard.writeText(p.md); toast("已复制"); }
   catch (_) { toast("浏览器不允许复制，请用“下载 .md”", true); }
 }
 
@@ -621,7 +746,7 @@ const SETTINGS_UI = [
   ["backend", "local|assemblyai|deepgram", "默认转写引擎", "local 在本机转写，录音不出电脑"],
   ["language", "text", "默认转写语言", "auto（自动）/ zh / en"],
   ["self_name", "text", "我的名字", "“教练”默认分析这个人的发言"],
-  ["notes_language", "zh|en", "摘要与教练的默认语言", ""],
+  ["notes_language", "zh|en", "摘要的默认语言", ""],
   ["llm_provider", "anthropic|openai", "大模型接口", "openai 表示 OpenAI 兼容接口（DeepSeek、Ollama 等也用它）"],
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
@@ -707,6 +832,8 @@ function renderLearn(L) {
     for (const ev of L.recent.slice(0, 12)) {
       const text = ev.type === "text_edit" ? `改文字：${cut(ev.before)} → ${cut(ev.after)}`
         : ev.type === "speaker_rename" ? `改说话人：${ev.from} → ${ev.to}`
+        : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
+        : ev.type === "utterance_split" ? `拆分句子：${cut(ev.left)} | ${cut(ev.right)}`
         : `单句改人：${ev.from} → ${ev.to}`;
       box.append(el("div", { class: "recent", text: `${(ev.ts || "").replace("T", " ")}　${text}` }));
     }
@@ -739,10 +866,21 @@ function init() {
   $("#btn-summary").addEventListener("click", () => showNote("summary", false));
   $("#btn-coach").addEventListener("click", () => showNote("coach", false));
   $("#notes-lang").addEventListener("change", renderNoteButtons);
-  $("#utts-toggle").addEventListener("click", () => {
-    setCollapsed(!S.collapsed);
-    if (!S.collapsed) (S.playingIdx >= 0 ? $(`#u${S.playingIdx}`) : $("#utts")).scrollIntoView({ block: "center" });  // 展开后直接看到转录
-  });
+  $("#tg-utts").addEventListener("click", () => onToggle("utts"));
+  for (const kind of KINDS) {
+    $(`#tg-${kind}`).addEventListener("click", () => onToggle(kind));
+    const box = panelEl(kind);
+    $(".note-fold", box).addEventListener("click", () => setPanelCollapsed(kind, !S.panels[kind].collapsed));
+    $(".note-copy", box).addEventListener("click", () => copyNote(kind));
+    $(".note-regen", box).addEventListener("click", () => {
+      const p = S.panels[kind];
+      if (kind === "summary") $("#notes-lang").value = p.lang;
+      else if (p.me) $("#me").value = p.me;
+      showNote(kind, true, { autoCollapse: false });
+    });
+  }
+  // 顶部固定栏的高度：跳转到某一块时，不要被它挡住
+  new ResizeObserver(() => document.documentElement.style.setProperty("--head-h", `${$(".viewer-head").offsetHeight}px`)).observe($(".viewer-head"));
   const title = $("#v-title");
   title.addEventListener("focus", () => { title.dataset.orig = title.textContent; });
   title.addEventListener("keydown", ev => {
@@ -751,8 +889,6 @@ function init() {
   });
   title.addEventListener("blur", () => saveTitle(title));
   initRefs();
-  $("#note-regen").addEventListener("click", () => S.shown && showNote(S.shown.kind, true));
-  $("#note-copy").addEventListener("click", copyNote);
   initPlayer();
   loadState();
   refreshLists().catch(e => toast(e.message, true));

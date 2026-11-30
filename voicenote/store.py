@@ -56,6 +56,7 @@ def list_transcripts(cfg) -> list:
 def get(cfg, tid: str) -> dict:
     d = resolve_dir(cfg, tid)
     data = T.load(d)
+    T.ensure_ids(data)
     data["id"] = d.name
     data["has_audio"] = audio_path(d, data) is not None
     data.setdefault("languages", T.detect_languages(data["utterances"]))
@@ -124,6 +125,7 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str) -> dict:
     with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
+        T.ensure_ids(data)
         if spk not in data["speakers"]:
             raise NotFound(f"没有说话人 {spk}")
         old_name = T.display_name(data, spk)
@@ -154,6 +156,7 @@ def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
     with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
+        T.ensure_ids(data)
         u = _utt(data, index)
         old_spk = u["speaker"]
         old_name = T.display_name(data, old_spk)
@@ -188,6 +191,7 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
     with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
+        T.ensure_ids(data)
         u = _utt(data, index)
         before = u["text"]
         if text == before:
@@ -200,6 +204,73 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         T.save(d, data)
         pairs = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
     return {"data": get(cfg, tid), "learned": [[p["wrong"], p["right"]] for p in pairs]}
+
+
+def _drop_empty_speakers(data: dict) -> None:
+    used = {u["speaker"] for u in data["utterances"]}
+    for spk in [k for k in data["speakers"] if k not in used]:
+        del data["speakers"][spk]
+
+
+def merge_with_previous(cfg, tid: str, index: int) -> dict:
+    """把第 index 句并进上一句：文字接在一起，时间连起来，说话人按上一句算"""
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        utts = data["utterances"]
+        if not isinstance(index, int) or not 1 <= index < len(utts):
+            raise ValueError("这是第一句，前面没有可以合并的句子")
+        a, b = utts[index - 1], utts[index]
+        a_text, b_text = a["text"], b["text"]
+        speaker_changed = a["speaker"] != b["speaker"]
+        a["text"] = T.join_text(a_text, b_text)
+        a["end"] = max(a["end"], b["end"])
+        a["aliases"] = sorted(set(a.get("aliases", [])) | set(b.get("aliases", [])) | {b["id"]})
+        if a.get("asr") or b.get("asr"):  # 保留“识别原文”，供对照
+            a["asr"] = T.join_text(a.get("asr", a_text), b.get("asr", b_text))
+        a["edited"] = bool(a.get("edited") or b.get("edited"))
+        if a.get("auto_fixed") or b.get("auto_fixed"):
+            a["auto_fixed"] = a.get("auto_fixed", []) + b.get("auto_fixed", [])
+        del utts[index]
+        _drop_empty_speakers(data)
+        _bump(data)
+        T.save(d, data)
+        learning.log_event(cfg, "utterance_merge", transcript=d.name, into=a["id"], merged=b["id"],
+                           text=a["text"][:200], speaker_changed=speaker_changed)
+    return {"data": get(cfg, tid), "index": index - 1, "speaker_changed": speaker_changed}
+
+
+def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
+    """把一句话从中间断开。left / right 是界面里光标前后的文字。
+    转写稿里没有逐词时间，所以断点的时间按两边的说话量比例估算，可能差零点几秒。"""
+    left, right = re.sub(r"\s+", " ", str(left or "")).strip(), re.sub(r"\s+", " ", str(right or "")).strip()
+    if not left or not right:
+        raise ValueError("请把光标放在句子中间再拆分")
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        u = _utt(data, index)
+        before = u["text"]
+        wl, wr = max(T.text_units(left), 1), max(T.text_units(right), 1)
+        cut = round(u["start"] + (u["end"] - u["start"]) * wl / (wl + wr), 2)
+        cut = min(max(cut, u["start"]), u["end"])
+        new_id = max(x["id"] for x in data["utterances"]) + 1
+        second = {"id": new_id, "speaker": u["speaker"], "start": cut, "end": u["end"], "text": right}
+        u["end"], u["text"] = cut, left
+        squash = lambda t: re.sub(r"\s+", "", t)
+        if squash(left + right) != squash(before):   # 拆分时顺手改了字
+            u["edited"] = second["edited"] = True
+        elif u.get("edited"):
+            second["edited"] = True
+        u.pop("auto_fixed", None)
+        u.pop("asr", None)  # 识别原文没法按断点拆开，不再保留
+        data["utterances"].insert(index + 1, second)
+        _bump(data)
+        T.save(d, data)
+        learning.log_event(cfg, "utterance_split", transcript=d.name, id=u["id"], new_id=new_id, left=left[:100], right=right[:100])
+    return {"data": get(cfg, tid), "index": index}
 
 
 def rename_title(cfg, tid: str, title: str) -> dict:

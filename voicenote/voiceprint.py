@@ -1,4 +1,5 @@
 """声纹：提取、存储（SQLite）、匹配、根据标记自动校准阈值"""
+import base64
 import datetime
 import sqlite3
 from collections import defaultdict
@@ -237,6 +238,29 @@ class VoiceDB:
         self.con.execute(
             "DELETE FROM embeddings WHERE person_id=? AND id NOT IN "
             "(SELECT id FROM embeddings WHERE person_id=? ORDER BY id DESC LIMIT ?)", (pid, pid, MAX_PER_PERSON))
+        self.con.commit()
+
+    def export_rows(self, pairs) -> list:
+        """导出若干 (录音, 说话人) 在声纹库里的行，供“撤销”时放回去"""
+        out = []
+        for src, spk in pairs:
+            for name, model, dim, vec, created in self.con.execute(
+                    "SELECT p.name, e.model, e.dim, e.vec, e.created FROM embeddings e JOIN people p ON p.id=e.person_id "
+                    "WHERE e.source=? AND e.speaker=?", (src, spk)):
+                out.append({"source": src, "speaker": spk, "name": name, "model": model, "dim": dim,
+                            "vec": base64.b64encode(vec).decode("ascii"), "created": created})
+        return out
+
+    def replace_rows(self, pairs, rows) -> None:
+        """把这些 (录音, 说话人) 在声纹库里的行换成 rows（撤销 / 重做用）。随后清掉没有任何声纹的人"""
+        for src, spk in pairs:
+            self.con.execute("DELETE FROM embeddings WHERE source=? AND speaker=?", (src, spk))
+        for r in rows:
+            self.con.execute(
+                "INSERT INTO embeddings(person_id, model, source, speaker, dim, vec, created) VALUES(?,?,?,?,?,?,?)",
+                (self.person_id(r["name"]), r["model"], r["source"], r["speaker"], r["dim"],
+                 base64.b64decode(r["vec"]), r["created"]))
+        self.con.execute("DELETE FROM people WHERE id NOT IN (SELECT DISTINCT person_id FROM embeddings)")
         self.con.commit()
 
     def rows(self, model):

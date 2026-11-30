@@ -76,6 +76,10 @@
       <h2 id="v-title" contenteditable="true" spellcheck="false" title="点击修改录音名称，回车保存"></h2>
       <div class="head-row">
         <div id="v-speakers" class="chips"></div>
+        <div class="undo-group">
+          <button id="btn-undo" class="toggle" type="button" disabled>↶ 撤销</button>
+          <button id="btn-redo" class="toggle" type="button" disabled>↷ 重做</button>
+        </div>
         <div class="toggles">
           <button id="tg-utts" class="toggle" type="button" title="收起 / 展开转录校对"></button>
           <button id="tg-summary" class="toggle" type="button" hidden title="收起 / 展开会议摘要"></button>

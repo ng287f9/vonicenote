@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 
 const S = {
   recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
-  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false,
+  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null,
 };
 
 // ------------------------------------------------------------------ 工具
@@ -238,6 +238,7 @@ async function saveTitle(node) {
     const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/title`, { title });
     S.cur = res.data;
     node.textContent = S.cur.title;
+    refreshHistory();
     toast("录音名称已修改");
     refreshTranscripts();
   } catch (e) { node.textContent = orig; toast(e.message, true); }
@@ -302,17 +303,8 @@ async function deleteUtt(i, node) {
     const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/delete`);
     S.cur = res.data;
     rerenderUtterances([Math.max(0, res.index - 1)]);
-    toast("已删除这一句", false, { label: "撤销", fn: () => undoDelete(res.index, res.deleted) });
+    toast("已删除这一句", false, { label: "撤销", fn: () => stepHistory("undo") });
   } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
-}
-
-async function undoDelete(index, deleted) {
-  try {
-    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${index}/restore`, { deleted });
-    S.cur = res.data;
-    rerenderUtterances([res.index]);
-    toast("已撤销删除");
-  } catch (e) { toast(e.message, true); }
 }
 
 async function mergePrev(i, node) {
@@ -352,7 +344,7 @@ function utterRow(u, i) {
     const t = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s*\n\s*/g, " ");
     document.execCommand("insertText", false, t);
   });
-  txt.addEventListener("blur", () => { if (!txt.dataset.skip) saveText(i, txt); });
+  txt.addEventListener("blur", () => { if (!txt.dataset.skip) S.pending = saveText(i, txt); });
   const row = el("div", { class: "utt", id: `u${i}` },
     el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
@@ -568,8 +560,33 @@ function updateNoteStale() {
 }
 
 // 页面顶部那排按钮：转录校对 / 会议摘要 / 教练。随时可见，点一下收起或展开
+function refreshHistory() {
+  const h = S.cur && S.cur.history;
+  const set = (id, text, label) => {
+    const b = $(id);
+    b.disabled = !label;
+    b.title = label ? `${text}：${label}` : `没有可以${text}的操作`;
+  };
+  set("#btn-undo", "撤销", h && h.undo_label);
+  set("#btn-redo", "重做", h && h.redo_label);
+}
+
+async function stepHistory(kind) {
+  const active = document.activeElement;
+  if (active && active.isContentEditable) active.blur();      // 先把正在输入的文字存好（它自己会记一步）
+  await S.pending;
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/${kind}`, {});
+    S.cur = res.data;
+    $("#v-title").textContent = S.cur.title;
+    rerenderUtterances([]);
+    toast(`${kind === "undo" ? "已撤销" : "已重做"}：${res.label}`);
+  } catch (e) { toast(e.message, true); }
+}
+
 function refreshToggles() {
   if (!S.cur) return;
+  refreshHistory();
   $("#tg-utts").textContent = `${S.collapsed ? "▸" : "▾"} 转录校对（${S.cur.utterances.length} 句）`;
   for (const kind of KINDS) {
     const p = S.panels[kind];
@@ -871,7 +888,8 @@ function renderLearn(L) {
         : ev.type === "speaker_rename" ? `改说话人：${ev.from} → ${ev.to}`
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
         : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
-        : ev.type === "utterance_restore" ? "撤销删除"
+        : ev.type === "undo" ? `撤销：${ev.label}`
+        : ev.type === "redo" ? `重做：${ev.label}`
         : ev.type === "utterance_split" ? `拆分句子：${cut(ev.left)} | ${cut(ev.right)}`
         : `单句改人：${ev.from} → ${ev.to}`;
       box.append(el("div", { class: "recent", text: `${(ev.ts || "").replace("T", " ")}　${text}` }));
@@ -906,6 +924,16 @@ function init() {
   $("#btn-coach").addEventListener("click", () => showNote("coach", false));
   $("#notes-lang").addEventListener("change", renderNoteButtons);
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
+  $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
+  $("#btn-redo").addEventListener("click", () => stepHistory("redo"));
+  document.addEventListener("keydown", ev => {
+    const a = document.activeElement;
+    if (!S.cur || (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))) return;   // 正在输入文字时，用浏览器自己的撤销
+    if (!(ev.ctrlKey || ev.metaKey) || $("#dlg-settings").open || $("#dlg-learn").open) return;
+    const k = ev.key.toLowerCase();
+    if (k === "z" && !ev.shiftKey) { ev.preventDefault(); stepHistory("undo"); }
+    else if ((k === "z" && ev.shiftKey) || k === "y") { ev.preventDefault(); stepHistory("redo"); }
+  });
   for (const kind of KINDS) {
     $(`#tg-${kind}`).addEventListener("click", () => onToggle(kind));
     const box = panelEl(kind);
@@ -926,7 +954,7 @@ function init() {
     if (ev.key === "Enter") { ev.preventDefault(); title.blur(); }
     else if (ev.key === "Escape") { title.textContent = title.dataset.orig; title.blur(); }
   });
-  title.addEventListener("blur", () => saveTitle(title));
+  title.addEventListener("blur", () => { S.pending = saveTitle(title); });
   initRefs();
   initPlayer();
   loadState();

@@ -163,6 +163,32 @@ def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: s
     return pairs
 
 
+def adjust_pairs(cfg, pairs: list, delta: int) -> None:
+    """撤销（delta=-1）或重做（+1）一次文字修改时，把它对词条、术语的影响减掉 / 加回来"""
+    if not pairs:
+        return
+    with _LOCK:
+        g = _load(cfg)
+        g["stats"]["text_edit"] = max(0, g["stats"].get("text_edit", 0) + delta)
+        now = _now()
+        for pr in pairs:
+            rule = next((r for r in g["rules"] if r["wrong"] == pr["wrong"] and r["right"] == pr["right"]), None)
+            if delta > 0 and rule is None:
+                rule = {"wrong": pr["wrong"], "right": pr["right"], "core_wrong": pr.get("core_wrong", pr["wrong"]),
+                        "core_right": pr.get("core_right", pr["right"]), "count": 0, "enabled": True, "first": now}
+                g["rules"].append(rule)
+            if rule is not None:
+                rule["count"] += delta
+                if rule["count"] <= 0 and not rule.get("manual"):
+                    g["rules"].remove(rule)
+            core = pr.get("core_right", pr["right"])
+            if core in g["terms"] or delta > 0:
+                g["terms"][core] = g["terms"].get(core, 0) + delta
+                if g["terms"][core] <= 0:
+                    del g["terms"][core]
+        _save(cfg, g)
+
+
 def learn_speaker(cfg, kind: str, **fields) -> None:
     """kind: speaker_rename（整个说话人改名）| speaker_reassign（只改某一句）"""
     with _LOCK:

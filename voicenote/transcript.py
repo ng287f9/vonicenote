@@ -1,9 +1,25 @@
 """转写结果的数据结构、保存与渲染"""
 import json
+import os
 import re
 from pathlib import Path
 
 CJK = re.compile(r"[\u3000-\u9fff\uff00-\uffef]")
+
+
+def sanitize_name(name: str) -> str:
+    """姓名只保留安全字符（字母数字/下划线/中文/空格/点/横线），其余换下划线，防路径注入。
+    声纹库、转写稿、导出目录统一使用这一个规范化结果。"""
+    name = re.sub(r"[^\w\u4e00-\u9fff\-. ]+", "_", str(name)).lstrip(". ").strip()  # 不能以点开头：避免 ".." 之类
+    return name[:60].strip() or "unknown"
+
+
+def write_atomic(path, text: str) -> None:
+    """先写临时文件再替换，避免写到一半崩溃留下损坏的文件"""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def fmt_ts(sec: float) -> str:
@@ -52,6 +68,24 @@ def display_name(data: dict, spk: str) -> str:
     return meta.get("name") or f"说话人 {spk[1:]}"
 
 
+def speakers_named(data: dict, name: str) -> list:
+    return [s for s in data["speakers"] if display_name(data, s).lower() == name.lower()]
+
+
+def my_speech(data: dict, name: str, with_context=True) -> list:
+    spks = set(speakers_named(data, name))
+    out = []
+    for i, u in enumerate(data["utterances"]):
+        if u["speaker"] not in spks:
+            continue
+        item = {"time": fmt_ts(u["start"]), "start": u["start"], "end": u["end"], "text": u["text"]}
+        if with_context and i > 0 and data["utterances"][i - 1]["speaker"] not in spks:
+            prev = data["utterances"][i - 1]
+            item["context"] = f"{display_name(data, prev['speaker'])}: {prev['text']}"
+        out.append(item)
+    return out
+
+
 def load(out_dir) -> dict:
     return json.loads((Path(out_dir) / "transcript.json").read_text(encoding="utf-8"))
 
@@ -59,9 +93,14 @@ def load(out_dir) -> dict:
 def save(out_dir, data: dict) -> None:
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "transcript.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    (out_dir / "transcript.md").write_text(render_md(data), encoding="utf-8")
-    (out_dir / "transcript.txt").write_text(render_txt(data), encoding="utf-8")
+    write_atomic(out_dir / "transcript.json", json.dumps(data, ensure_ascii=False, indent=2))
+    write_atomic(out_dir / "transcript.md", render_md(data))
+    write_atomic(out_dir / "transcript.txt", render_txt(data))
+
+
+def speaker_order(spk: str) -> int:
+    digits = re.sub(r"\D", "", spk)
+    return int(digits) if digits else 0
 
 
 def speaker_status(data: dict, spk: str) -> str:
@@ -81,7 +120,7 @@ def render_md(data: dict) -> str:
     lines.append(f"- 时长：{fmt_ts(data.get('duration', 0))}　引擎：{data.get('backend')}　语言：{data.get('language') or '-'}")
     lines.append("")
     lines.append("## 说话人")
-    for spk in sorted(data["speakers"], key=lambda s: int(s[1:])):
+    for spk in sorted(data["speakers"], key=speaker_order):
         lines.append(f"- **{spk}** → {display_name(data, spk)}（{speaker_status(data, spk)}）")
     lines += ["", "## 文本", ""]
     for u in data["utterances"]:

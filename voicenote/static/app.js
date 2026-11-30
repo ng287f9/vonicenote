@@ -1,0 +1,618 @@
+"use strict";
+// VoiceNote 前端：不用任何第三方库。所有来自服务器的文字都用 textContent / createTextNode 写入页面，不拼 HTML。
+
+const $ = (sel, root = document) => root.querySelector(sel);
+const enc = encodeURIComponent;
+const PALETTE = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#d97706", "#0891b2", "#db2777", "#65a30d", "#7c3aed", "#ea580c"];
+
+function el(tag, props, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (k === "class") e.className = v;
+    else if (k === "text") e.textContent = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (v === true) e.setAttribute(k, "");
+    else if (v !== false && v != null) e.setAttribute(k, v);
+  }
+  for (const c of kids.flat()) if (c != null) e.append(c);
+  return e;
+}
+
+const S = {
+  recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
+  selfName: "", notesLang: "zh", stopAt: null, shown: null, doneJobs: null, playingIdx: -1,
+};
+
+// ------------------------------------------------------------------ 工具
+async function api(method, url, body, raw) {
+  const opt = { method, headers: { "X-Requested-With": "voicenote" } };
+  if (raw !== undefined) { opt.body = raw; opt.headers["Content-Type"] = "application/octet-stream"; }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(url, opt);
+  const text = await r.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) { /* 不是 JSON（比如 md 文本） */ }
+  if (!r.ok) throw new Error((data && data.error) || text || r.statusText);
+  return data !== null ? data : text;
+}
+
+let toastTimer = null;
+function toast(msg, isError) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.className = isError ? "error" : "";
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 7000 : 3500);
+}
+
+const pad = n => String(n).padStart(2, "0");
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+const fmtDate = iso => (iso || "").slice(0, 16).replace("T", " ");
+const fmtSize = b => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
+const spkNum = id => parseInt(String(id).replace(/\D/g, ""), 10) || 0;
+const colorOf = id => PALETTE[spkNum(id) % PALETTE.length];
+const speakerIds = () => Object.keys(S.cur.speakers).sort((a, b) => spkNum(a) - spkNum(b));
+
+async function busy(btn, label, fn) {
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = label;
+  try { return await fn(); } finally { btn.disabled = false; btn.textContent = old; }
+}
+
+// ------------------------------------------------------------------ 左侧：录音列表
+function renderPending() {
+  const items = S.recordings.filter(r => !r.transcript_id);
+  $("#pending-count").textContent = items.length ? `(${items.length})` : "";
+  const box = $("#pending-list");
+  box.replaceChildren();
+  if (!items.length) box.append(el("div", { class: "muted small", text: "没有待转录的录音。点上面的“同步”。" }));
+  for (const r of items) {
+    const ok = r.state === "ready";
+    const cb = el("input", { type: "checkbox", disabled: !ok, checked: S.selected.has(r.id) });
+    cb.addEventListener("change", () => { cb.checked ? S.selected.add(r.id) : S.selected.delete(r.id); updateTranscribeBtn(); });
+    const meta = [fmtDate(r.recorded), r.duration ? fmtDur(r.duration) : "", r.size ? fmtSize(r.size) : ""].filter(Boolean).join(" · ");
+    const title = el("div", { class: "t" }, r.title, r.is_new ? el("span", { class: "badge new", text: "新" }) : null);
+    const row = el("label", { class: "item" + (ok ? "" : " disabled") }, cb,
+      el("div", { class: "body" }, title,
+        el("div", { class: "m", text: meta }),
+        ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" })));
+    box.append(row);
+  }
+  updateTranscribeBtn();
+}
+
+function updateTranscribeBtn() {
+  const n = S.selected.size;
+  const b = $("#btn-transcribe");
+  b.disabled = n === 0;
+  b.textContent = n ? `转录所选（${n}）` : "转录所选";
+}
+
+function renderJobs() {
+  const jobs = S.jobs.slice(-8).reverse();
+  $("#jobs-block").hidden = jobs.length === 0;
+  const box = $("#jobs-list");
+  box.replaceChildren();
+  for (const j of jobs) {
+    const state = j.status === "done" ? "✔ 完成" : j.status === "failed" ? "✖ 失败" : j.status === "queued" ? "排队中" : j.stage;
+    box.append(el("div", { class: "job " + j.status },
+      el("div", { text: j.title }),
+      el("div", { class: "muted small", text: state }),
+      j.error ? el("div", { class: "err small", text: j.error }) : null));
+  }
+}
+
+function renderDone() {
+  const q = $("#search").value.trim().toLowerCase();
+  const items = S.transcripts.filter(t => !q || t.title.toLowerCase().includes(q) || t.speakers.some(s => s.toLowerCase().includes(q)));
+  $("#done-count").textContent = S.transcripts.length ? `(${S.transcripts.length})` : "";
+  const box = $("#done-list");
+  box.replaceChildren();
+  for (const t of items) {
+    const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : ""), onclick: () => openTranscript(t.id) },
+      el("div", { class: "body" },
+        el("div", { class: "t" }, t.title, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null),
+        el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
+        el("div", { class: "m", text: t.speakers.join("、") })));
+    box.append(row);
+  }
+}
+
+async function refreshRecordings() {
+  const res = await api("GET", "/api/recordings");
+  S.recordings = res.items;
+  S.selected = new Set([...S.selected].filter(id => S.recordings.some(r => r.id === id && !r.transcript_id)));
+  renderPending();
+  return res;
+}
+async function refreshTranscripts() {
+  S.transcripts = (await api("GET", "/api/transcripts")).items;
+  renderDone();
+}
+const refreshLists = () => Promise.all([refreshRecordings(), refreshTranscripts()]);
+
+async function syncNow() {
+  await busy($("#btn-sync"), "同步中…", async () => {
+    try {
+      const res = await api("POST", "/api/sync");
+      S.recordings = res.items;
+      renderPending();
+      const msg = [`共 ${res.items.length} 条录音，${res.new_count} 条新的、未转录`, ...res.warnings];
+      $("#sync-msg").textContent = msg.join("；");
+      await refreshTranscripts();
+    } catch (e) { toast(e.message, true); }
+  });
+}
+
+async function uploadFiles(files) {
+  for (const f of files) {
+    try {
+      toast(`上传 ${f.name}…`);
+      await api("POST", `/api/upload?name=${enc(f.name)}`, undefined, f);
+    } catch (e) { toast(`${f.name}：${e.message}`, true); }
+  }
+  await refreshRecordings();
+  toast("上传完成");
+}
+
+async function transcribeSelected() {
+  const body = { ids: [...S.selected], language: $("#opt-lang").value };
+  const n = parseInt($("#opt-n").value, 10);
+  if (n) body.num_speakers = n;
+  try {
+    const res = await api("POST", "/api/transcribe", body);
+    const skipped = res.skipped.map(s => s.reason).join("；");
+    toast(`已加入队列 ${res.created} 条` + (skipped ? `（跳过：${skipped}）` : ""), res.created === 0);
+    S.selected.clear();
+    renderPending();
+    pollJobs();
+  } catch (e) { toast(e.message, true); }
+}
+
+let pollTimer = null;
+async function pollJobs() {
+  clearTimeout(pollTimer);
+  let active = false;
+  try {
+    const { jobs } = await api("GET", "/api/jobs");
+    S.jobs = jobs;
+    renderJobs();
+    const finished = jobs.filter(j => j.status === "done" || j.status === "failed").length;
+    if (S.doneJobs !== null && finished !== S.doneJobs) await refreshLists();
+    S.doneJobs = finished;
+    active = jobs.some(j => j.status === "queued" || j.status === "running");
+  } catch (_) { /* 服务暂时不可用，稍后重试 */ }
+  pollTimer = setTimeout(pollJobs, active ? 1500 : 6000);
+}
+
+// ------------------------------------------------------------------ 右侧：转写稿
+async function openTranscript(id) {
+  try {
+    const res = await api("GET", `/api/transcripts/${enc(id)}`);
+    S.cur = res.data; S.notes = res.notes; S.people = res.people; S.selfName = res.self_name;
+    S.shown = null; S.stopAt = null; S.playingIdx = -1;
+    $("#notes-lang").value = res.notes_language;
+    S.notesLang = res.notes_language;
+    renderViewer();
+    renderDone();
+    $("#main").scrollTo(0, 0);
+  } catch (e) { toast(e.message, true); }
+}
+
+function renderViewer() {
+  const d = S.cur;
+  $("#welcome").hidden = true;
+  $("#viewer").hidden = false;
+  $("#v-title").textContent = d.title;
+  $("#v-meta").textContent = [fmtDate(d.recorded), fmtDur(d.duration), d.backend, d.language || "-"].join(" · ");
+  const audio = $("#audio");
+  audio.hidden = !d.has_audio;
+  $("#v-noaudio").hidden = d.has_audio;
+  if (d.has_audio) audio.src = `/api/transcripts/${enc(d.id)}/audio`; else audio.removeAttribute("src");
+  renderChips();
+  renderUtterances();
+  renderMe();
+  renderNoteButtons();
+  $("#note-box").hidden = true;
+}
+
+function renderChips() {
+  const box = $("#v-speakers");
+  box.replaceChildren();
+  for (const id of speakerIds()) {
+    const s = S.cur.speakers[id];
+    const label = s.display + (s.confirmed ? "" : s.name ? "（自动）" : "（未命名）");
+    box.append(el("span", { class: "chip", title: "点击修改这位说话人的名字", onclick: ev => openPopover(ev.currentTarget, { speaker: id }) },
+      el("span", { class: "dot", style: `background:${colorOf(id)}` }), label));
+  }
+}
+
+function renderUtterances() {
+  const box = $("#utts");
+  box.replaceChildren();
+  const frag = document.createDocumentFragment();
+  S.cur.utterances.forEach((u, i) => frag.append(utterRow(u, i)));
+  box.append(frag);
+}
+
+function markFor(u) {
+  if (u.edited) return { text: "已校对", title: `原识别：${u.asr || ""}` };
+  if (u.auto_fixed) return { text: "已自动修正", title: `原识别：${u.asr || ""}（按你之前的修改自动改的）` };
+  return null;
+}
+
+function utterRow(u, i) {
+  const s = S.cur.speakers[u.speaker] || { display: u.speaker };
+  const mk = markFor(u);
+  const txt = el("div", { class: "txt", contenteditable: "true", spellcheck: "false", "data-i": i, text: u.text });
+  txt.addEventListener("focus", () => { txt.dataset.orig = txt.textContent; });
+  txt.addEventListener("keydown", ev => {
+    if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); txt.blur(); }
+    else if (ev.key === "Escape") { txt.textContent = txt.dataset.orig; txt.blur(); }
+  });
+  txt.addEventListener("paste", ev => {
+    ev.preventDefault();
+    const t = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s*\n\s*/g, " ");
+    document.execCommand("insertText", false, t);
+  });
+  txt.addEventListener("blur", () => saveText(i, txt));
+  return el("div", { class: "utt", id: `u${i}` },
+    el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
+    el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
+    el("span", { class: "ts", text: fmtDur(u.start) }),
+    txt,
+    el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }));
+}
+
+function updateMark(i) {
+  const row = $(`#u${i}`);
+  if (!row) return;
+  const mk = markFor(S.cur.utterances[i]);
+  const m = $(".mark", row);
+  m.textContent = mk ? mk.text : "";
+  m.title = mk ? mk.title : "";
+}
+
+async function saveText(i, node) {
+  const orig = node.dataset.orig ?? S.cur.utterances[i].text;
+  const text = node.textContent.replace(/\s+/g, " ").trim();
+  if (text === orig) { node.textContent = orig; return; }
+  if (!text) { node.textContent = orig; toast("文字不能为空", true); return; }
+  try {
+    const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}`, { text });
+    S.cur = res.data;
+    node.dataset.orig = text;
+    node.textContent = text;
+    node.classList.add("saved");
+    setTimeout(() => node.classList.remove("saved"), 1000);
+    updateMark(i);
+    updateNoteStale();
+    toast(res.learned.length ? "已保存，已记住：" + res.learned.map(p => `${p[0]} → ${p[1]}`).join("；") : "已保存");
+    refreshTranscripts();
+  } catch (e) { node.textContent = orig; toast(e.message, true); }
+}
+
+// ------------------------------------------------------------------ 修改说话人
+function closePopover() { $("#popover").hidden = true; }
+
+function openPopover(anchor, ctx) {
+  const pop = $("#popover");
+  pop.replaceChildren();
+  const cur = S.cur.speakers[ctx.speaker];
+  const names = [...new Set([...speakerIds().map(id => S.cur.speakers[id]).filter(s => s.name).map(s => s.display), ...S.people])];
+  const input = el("input", { type: "text", list: "names", maxlength: "60", placeholder: "输入或选择名字", value: ctx.index === undefined ? (cur.name || "") : "" });
+  const scopeAll = el("input", { type: "radio", name: "scope", value: "all", checked: true });
+  const scopeOne = el("input", { type: "radio", name: "scope", value: "one" });
+  const submit = async () => {
+    const name = input.value.trim();
+    if (!name) { input.focus(); return; }
+    const one = ctx.index !== undefined && scopeOne.checked;
+    try {
+      const res = one
+        ? await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${ctx.index}`, { speaker_name: name })
+        : await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/speaker`, { speaker: ctx.speaker, name });
+      S.cur = res.data;
+      closePopover();
+      const y = $("#main").scrollTop;
+      renderChips(); renderUtterances(); renderMe(); updateNoteStale();
+      $("#main").scrollTop = y;
+      toast(one ? `这一句已改为 ${name}`
+        : `已改为 ${name}` + (res.merged_into ? "（并入了同名的说话人）" : "") + (res.voiceprint_saved ? "，声纹已存入声纹库" : ""));
+      refreshTranscripts();
+    } catch (e) { toast(e.message, true); }
+  };
+  input.addEventListener("keydown", ev => { if (ev.key === "Enter") submit(); else if (ev.key === "Escape") closePopover(); });
+  pop.append(
+    el("div", { class: "small muted", text: ctx.index === undefined ? `修改“${cur.display}”` : `这句话是谁说的？（现在：${cur.display}）` }),
+    input,
+    el("datalist", { id: "names" }, names.map(n => el("option", { value: n }))),
+    ctx.index === undefined ? null : el("div", {},
+      el("label", { class: "radio" }, scopeAll, ` 改“${cur.display}”的所有发言`),
+      el("label", { class: "radio" }, scopeOne, " 只改这一句")),
+    el("div", { class: "row" },
+      el("button", { class: "ghost", onclick: closePopover }, "取消"),
+      el("button", { class: "primary", onclick: submit }, "确定")));
+  pop.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const h = pop.offsetHeight;
+  pop.style.left = `${Math.max(8, Math.min(r.left, window.innerWidth - 300))}px`;
+  pop.style.top = `${r.bottom + 6 + h > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6}px`;
+  input.focus();
+  input.select();
+}
+
+document.addEventListener("mousedown", ev => {
+  const pop = $("#popover");
+  if (!pop.hidden && !pop.contains(ev.target) && !ev.target.closest(".who, .chip")) closePopover();
+});
+
+// ------------------------------------------------------------------ 播放
+function playUtt(i) {
+  const audio = $("#audio");
+  const u = S.cur.utterances[i];
+  audio.currentTime = u.start;
+  S.stopAt = u.end;
+  audio.play().catch(e => toast(`无法播放：${e.message}`, true));
+}
+
+function initPlayer() {
+  const audio = $("#audio");
+  audio.addEventListener("pause", () => { S.stopAt = null; });
+  audio.addEventListener("timeupdate", () => {
+    if (!S.cur) return;
+    const t = audio.currentTime;
+    if (S.stopAt !== null && t >= S.stopAt) { audio.pause(); S.stopAt = null; }
+    const us = S.cur.utterances;
+    let idx = -1;
+    for (let k = 0; k < us.length; k++) { if (us[k].start <= t && t < us[k].end) { idx = k; break; } }
+    if (idx !== S.playingIdx) {
+      if (S.playingIdx >= 0) $(`#u${S.playingIdx}`)?.classList.remove("playing");
+      S.playingIdx = idx;
+      if (idx >= 0) { const row = $(`#u${idx}`); row?.classList.add("playing"); if (!audio.paused) row?.scrollIntoView({ block: "nearest" }); }
+    }
+  });
+}
+
+// ------------------------------------------------------------------ 会议摘要 / 教练
+const KIND_LABEL = { summary: "会议摘要", coach: "教练" };
+
+function renderMe() {
+  const sel = $("#me");
+  const prev = sel.value;
+  sel.replaceChildren();
+  const names = [...new Set(speakerIds().map(id => S.cur.speakers[id].display))];
+  for (const n of names) sel.append(el("option", { value: n, text: n }));
+  const counts = {};
+  for (const u of S.cur.utterances) counts[u.speaker] = (counts[u.speaker] || 0) + u.text.length;
+  const most = names.slice().sort((a, b) => {
+    const len = n => speakerIds().filter(id => S.cur.speakers[id].display === n).reduce((s, id) => s + (counts[id] || 0), 0);
+    return len(b) - len(a);
+  })[0];
+  sel.value = names.includes(prev) ? prev : names.includes(S.selfName) ? S.selfName : most;
+}
+
+function renderNoteButtons() {
+  const lang = $("#notes-lang").value;
+  for (const kind of ["summary", "coach"]) {
+    const has = S.notes[`${kind}.${lang}`];
+    $(`#btn-${kind}`).textContent = KIND_LABEL[kind] + (has ? " ✓" : "");
+  }
+}
+
+function noteStale(key) {
+  const m = S.notes[key];
+  return !!m && Number(m.rev) !== Number(S.cur.rev || 0);
+}
+
+function updateNoteStale() {
+  for (const k of Object.keys(S.notes)) S.notes[k].stale = noteStale(k);
+  if (S.shown) $("#note-stale").hidden = !noteStale(`${S.shown.kind}.${S.shown.lang}`);
+}
+
+async function showNote(kind, force) {
+  const lang = $("#notes-lang").value;
+  const key = `${kind}.${lang}`;
+  const btn = $(`#btn-${kind}`);
+  try {
+    let md;
+    if (!force && S.notes[key]) {
+      md = await api("GET", `/api/transcripts/${enc(S.cur.id)}/note/${kind}/${lang}`);
+    } else {
+      const body = { language: lang };
+      if (kind === "coach") body.me = $("#me").value;
+      const res = await busy(btn, "生成中，请稍候…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/${kind}`, body));
+      md = res.markdown;
+      S.notes = res.notes;
+      if (kind === "coach") S.selfName = body.me;
+    }
+    S.shown = { kind, lang, md };
+    $("#note-box").hidden = false;
+    $("#note-name").textContent = `${KIND_LABEL[kind]} · ${lang === "zh" ? "中文" : "English"}`;
+    $("#note-view").replaceChildren(renderMd(md));
+    $("#note-download").href = `/api/transcripts/${enc(S.cur.id)}/note/${kind}/${lang}?download=1`;
+    updateNoteStale();
+    renderNoteButtons();
+    $("#note-box").scrollIntoView({ block: "nearest" });
+  } catch (e) { toast(e.message, true); }
+}
+
+function inline(text) {
+  const out = [];
+  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(m[0].startsWith("**") ? el("strong", { text: m[0].slice(2, -2) }) : el("code", { text: m[0].slice(1, -1) }));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function renderMd(md) {
+  const root = document.createDocumentFragment();
+  let list = null;
+  const item = (cls, ...kids) => {
+    if (!list) { list = el("ul"); root.append(list); }
+    list.append(el("li", { class: cls }, ...kids));
+  };
+  for (const raw of md.split("\n")) {
+    const line = raw.replace(/\s+$/, "");
+    let m;
+    if (!line.trim()) { list = null; continue; }
+    if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { list = null; root.append(el("h" + m[1].length, {}, inline(m[2]))); }
+    else if (/^---+$/.test(line)) { list = null; root.append(el("hr")); }
+    else if ((m = line.match(/^>\s?(.*)$/))) { list = null; root.append(el("blockquote", {}, inline(m[1]))); }
+    else if ((m = line.match(/^- \[( |x)\]\s+(.*)$/))) item("task", el("input", { type: "checkbox", disabled: true, checked: m[1] === "x" }), " ", inline(m[2]));
+    else if ((m = line.match(/^[-*]\s+(.*)$/))) item("", inline(m[1]));
+    else if ((m = line.match(/^_(.+)_$/))) { list = null; root.append(el("p", { class: "muted small", text: m[1] })); }
+    else { list = null; root.append(el("p", {}, inline(line))); }
+  }
+  return root;
+}
+
+async function copyNote() {
+  if (!S.shown) return;
+  try { await navigator.clipboard.writeText(S.shown.md); toast("已复制"); }
+  catch (_) { toast("浏览器不允许复制，请用“下载 .md”", true); }
+}
+
+// ------------------------------------------------------------------ 设置
+const SETTINGS_UI = [
+  ["watch_dir", "text", "录音文件夹", "留空 = 自动使用 macOS 语音备忘录文件夹"],
+  ["backend", "local|assemblyai|deepgram", "默认转写引擎", "local 在本机转写，录音不出电脑"],
+  ["language", "text", "默认转写语言", "auto（自动）/ zh / en"],
+  ["self_name", "text", "我的名字", "“教练”默认分析这个人的发言"],
+  ["notes_language", "zh|en", "摘要与教练的默认语言", ""],
+  ["llm_provider", "anthropic|openai", "大模型接口", "openai 表示 OpenAI 兼容接口（DeepSeek、Ollama 等也用它）"],
+  ["llm_model", "text", "大模型名称", ""],
+  ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
+  ["llm_api_key", "secret", "大模型 API key", ""],
+  ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
+  ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
+  ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],
+];
+
+async function openSettings() {
+  try {
+    const cur = await api("GET", "/api/settings");
+    const box = $("#settings-fields");
+    box.replaceChildren();
+    for (const [key, kind, label, hint] of SETTINGS_UI) {
+      let input;
+      if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
+      else if (kind === "secret") input = el("input", { type: "password", autocomplete: "off", placeholder: cur[key].set ? "已设置（留空表示不修改）" : "未设置" });
+      else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
+      input.dataset.key = key;
+      box.append(el("div", { class: "field" }, el("label", { text: label }), input, hint ? el("div", { class: "hint", text: hint }) : null));
+    }
+    $("#dlg-settings").showModal();
+  } catch (e) { toast(e.message, true); }
+}
+
+async function saveSettings(ev) {
+  ev.preventDefault();
+  const body = {};
+  for (const input of $("#settings-fields").querySelectorAll("[data-key]")) {
+    if (input.type === "password" && !input.value.trim()) continue;
+    body[input.dataset.key] = input.value;
+  }
+  try {
+    await api("PUT", "/api/settings", body);
+    $("#dlg-settings").close();
+    toast("设置已保存");
+    loadState();
+  } catch (e) { toast(e.message, true); }
+}
+
+// ------------------------------------------------------------------ 学习
+async function openLearn() {
+  try { renderLearn(await api("GET", "/api/learning")); $("#dlg-learn").showModal(); }
+  catch (e) { toast(e.message, true); }
+}
+
+async function ruleAction(body) {
+  try { renderLearn(await api("POST", "/api/learning/rules", body)); }
+  catch (e) { toast(e.message, true); }
+}
+
+function renderLearn(L) {
+  const box = $("#learn-body");
+  box.replaceChildren();
+  box.append(el("p", { class: "muted small", text:
+    `累计记住：改文字 ${L.stats.text_edit || 0} 次，改说话人 ${L.stats.speaker_rename || 0} 次，单句改人 ${L.stats.speaker_reassign || 0} 次。` +
+    `同一处改动出现 ${L.min_count} 次后，会自动套用到新的转录；术语和人名会提示给转录模型和摘要模型；说话人的声纹存入声纹库。` }));
+
+  box.append(el("h3", { text: "词条（错误写法 → 正确写法）" }));
+  const tbody = el("tbody");
+  for (const r of L.rules) {
+    const status = r.manual ? "手动添加" : r.reverted ? "已被你改回，已停用" : !r.enabled ? "已关闭" : r.active ? "生效中" : `再出现 ${Math.max(1, L.min_count - r.count)} 次后生效`;
+    tbody.append(el("tr", {},
+      el("td", { text: r.wrong }), el("td", { text: "→ " + r.right }), el("td", { text: `${r.count} 次` }), el("td", { class: "muted", text: status }),
+      el("td", {},
+        el("button", { class: "ghost", onclick: () => ruleAction({ action: "toggle", wrong: r.wrong, right: r.right, enabled: !r.enabled }) }, r.enabled ? "关闭" : "开启"),
+        el("button", { class: "ghost", onclick: () => ruleAction({ action: "delete", wrong: r.wrong, right: r.right }) }, "删除"))));
+  }
+  box.append(L.rules.length ? el("table", { class: "rules" }, tbody) : el("p", { class: "muted small", text: "还没有。改几处转录文字后，这里会出现。" }));
+
+  const w = el("input", { type: "text", placeholder: "错误写法" });
+  const r = el("input", { type: "text", placeholder: "正确写法" });
+  box.append(el("div", { class: "add-rule" }, w, r,
+    el("button", { class: "ghost", onclick: () => ruleAction({ action: "add", wrong: w.value, right: r.value }) }, "手动添加")));
+
+  if (L.terms.length) box.append(el("h3", { text: "常用术语" }), el("div", { class: "chips" }, L.terms.map(([t, n]) => el("span", { class: "chip", text: `${t} ×${n}` }))));
+  if (L.people.length) box.append(el("h3", { text: "常出现的人名" }), el("div", { class: "chips" }, L.people.map(([t, n]) => el("span", { class: "chip", text: `${t} ×${n}` }))));
+
+  if (L.recent.length) {
+    box.append(el("h3", { text: "最近的修改" }));
+    const cut = s => (s || "").length > 50 ? s.slice(0, 50) + "…" : s;
+    for (const ev of L.recent.slice(0, 12)) {
+      const text = ev.type === "text_edit" ? `改文字：${cut(ev.before)} → ${cut(ev.after)}`
+        : ev.type === "speaker_rename" ? `改说话人：${ev.from} → ${ev.to}`
+        : `单句改人：${ev.from} → ${ev.to}`;
+      box.append(el("div", { class: "recent", text: `${(ev.ts || "").replace("T", " ")}　${text}` }));
+    }
+  }
+}
+
+// ------------------------------------------------------------------ 启动
+async function loadState() {
+  try {
+    const st = await api("GET", "/api/state");
+    $("#welcome-hint").textContent = st.llm_configured ? "" : "提示：还没有配置大模型 API key。生成会议摘要和教练前，请先在“设置”里填写。";
+  } catch (_) { /* 忽略 */ }
+}
+
+function init() {
+  $("#btn-sync").addEventListener("click", syncNow);
+  $("#btn-transcribe").addEventListener("click", transcribeSelected);
+  $("#btn-settings").addEventListener("click", openSettings);
+  $("#btn-learn").addEventListener("click", openLearn);
+  $("#settings-save").addEventListener("click", saveSettings);
+  $("#search").addEventListener("input", renderDone);
+  $("#file-upload").addEventListener("change", ev => { uploadFiles([...ev.target.files]); ev.target.value = ""; });
+  $("#select-all").addEventListener("click", ev => {
+    ev.preventDefault();
+    const ready = S.recordings.filter(r => !r.transcript_id && r.state === "ready");
+    const all = ready.length > 0 && ready.every(r => S.selected.has(r.id));
+    S.selected = new Set(all ? [] : ready.map(r => r.id));
+    renderPending();
+  });
+  $("#btn-summary").addEventListener("click", () => showNote("summary", false));
+  $("#btn-coach").addEventListener("click", () => showNote("coach", false));
+  $("#notes-lang").addEventListener("change", renderNoteButtons);
+  $("#note-regen").addEventListener("click", () => S.shown && showNote(S.shown.kind, true));
+  $("#note-copy").addEventListener("click", copyNote);
+  initPlayer();
+  loadState();
+  refreshLists().catch(e => toast(e.message, true));
+  pollJobs();
+}
+
+init();

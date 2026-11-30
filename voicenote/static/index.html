@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VoiceNote</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<aside id="side">
+  <header class="side-head">
+    <h1>VoiceNote</h1>
+    <div class="head-actions">
+      <button id="btn-learn" class="ghost" title="查看程序从你的修改中学到了什么">学习</button>
+      <button id="btn-settings" class="ghost">设置</button>
+    </div>
+  </header>
+
+  <section class="block">
+    <button id="btn-sync" class="primary wide">同步 iCloud 新录音</button>
+    <label class="ghost wide upload">上传音频文件
+      <input id="file-upload" type="file" multiple hidden accept="audio/*,.m4a,.qta,.caf,.mp3,.wav,.aac,.mp4">
+    </label>
+    <div id="sync-msg" class="muted small"></div>
+  </section>
+
+  <section class="block">
+    <div class="block-title">
+      <h2>待转录 <span id="pending-count" class="count"></span></h2>
+      <a href="#" id="select-all" class="small">全选</a>
+    </div>
+    <div class="opts small">
+      <label>语言
+        <select id="opt-lang">
+          <option value="">默认</option>
+          <option value="auto">自动</option>
+          <option value="zh">中文</option>
+          <option value="en">English</option>
+        </select>
+      </label>
+      <label>人数
+        <input id="opt-n" type="number" min="1" max="20" placeholder="自动">
+      </label>
+    </div>
+    <div id="pending-list" class="list"></div>
+    <button id="btn-transcribe" class="primary wide" disabled>转录所选</button>
+  </section>
+
+  <section class="block" id="jobs-block" hidden>
+    <h2>转录进度</h2>
+    <div id="jobs-list" class="list"></div>
+  </section>
+
+  <section class="block grow">
+    <div class="block-title"><h2>已转录 <span id="done-count" class="count"></span></h2></div>
+    <input id="search" type="search" placeholder="搜索标题或说话人">
+    <div id="done-list" class="list scroll"></div>
+  </section>
+</aside>
+
+<main id="main">
+  <div id="welcome">
+    <h2>开始使用</h2>
+    <ol>
+      <li>点“同步 iCloud 新录音”，勾选要转录的录音，再点“转录所选”。</li>
+      <li>转录完成后点开录音：点说话人名字可以改人名，点文字可以直接改。</li>
+      <li>你的每次修改都会被记住，用来让之后的转录越来越准。</li>
+      <li>在录音下方点“会议摘要”或“教练”生成 Markdown 文件。</li>
+    </ol>
+    <p id="welcome-hint" class="muted"></p>
+  </div>
+
+  <div id="viewer" hidden>
+    <header class="viewer-head">
+      <h2 id="v-title"></h2>
+      <div id="v-meta" class="muted small"></div>
+      <div id="v-speakers" class="chips"></div>
+      <audio id="audio" controls preload="metadata"></audio>
+      <div id="v-noaudio" class="muted small" hidden>没有可播放的音频（原文件已不在，或格式浏览器不支持）</div>
+    </header>
+    <div id="utts"></div>
+    <footer id="actions">
+      <div class="action-row">
+        <button id="btn-summary" class="primary">会议摘要</button>
+        <button id="btn-coach" class="primary">教练</button>
+        <label class="small">语言
+          <select id="notes-lang"><option value="zh">中文</option><option value="en">English</option></select>
+        </label>
+        <label class="small" id="me-wrap">教练分析谁的发言
+          <select id="me"></select>
+        </label>
+      </div>
+      <div id="note-box" hidden>
+        <div id="note-bar">
+          <strong id="note-name"></strong>
+          <span id="note-stale" class="warn small" hidden>转写稿在生成之后又改过，建议重新生成</span>
+          <span class="spacer"></span>
+          <button id="note-regen" class="ghost">重新生成</button>
+          <button id="note-copy" class="ghost">复制 Markdown</button>
+          <a id="note-download" class="ghost btn" href="#">下载 .md</a>
+        </div>
+        <article id="note-view" class="md"></article>
+      </div>
+    </footer>
+  </div>
+</main>
+
+<div id="popover" hidden></div>
+<div id="toast" hidden></div>
+
+<dialog id="dlg-settings">
+  <form method="dialog" id="settings-form">
+    <h2>设置</h2>
+    <div id="settings-fields"></div>
+    <div class="dlg-actions">
+      <button value="cancel" class="ghost">取消</button>
+      <button id="settings-save" class="primary" value="ok">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-learn">
+  <form method="dialog">
+    <h2>学到的内容</h2>
+    <div id="learn-body"></div>
+    <div class="dlg-actions"><button class="ghost" value="close">关闭</button></div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

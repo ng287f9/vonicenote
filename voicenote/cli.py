@@ -32,6 +32,7 @@ def _dirs(cfg, target, all_=False):
 
 
 def _assign(out_dir: Path, data: dict, spk: str, name: str, db: VoiceDB):
+    name = T.sanitize_name(name)  # 声纹库、转写稿用同一个规范化后的名字
     npz = out_dir / "embeddings.npz"
     clusters = dict(np.load(npz)) if npz.exists() else {}
     if spk in clusters:
@@ -162,21 +163,28 @@ def cmd_calibrate(cfg, a):
 
 
 def cmd_sync(cfg, a):
-    from .sync import SyncError, pending, sync
-    try:
-        if a.dry_run:
-            todo, syncing = pending(cfg, a.include_existing)
-            print(f"待处理 {len(todo)} 条：" + "".join(f"\n  {p.name}" for p in todo))
-            if syncing:
-                print(f"仍在同步 {len(syncing)} 条（稍后再运行）")
-            return
-        r = sync(cfg, backend=a.backend, language=a.language, include_existing=a.include_existing, limit=a.limit)
-    except SyncError as e:
-        raise SystemExit(f"ℹ️ {e}")
-    print(f"\n完成 {len(r['processed'])} 条，失败 {len(r['failed'])} 条，仍在同步 {len(r['still_syncing'])} 条")
-    if r["processed"] and a.label:
-        for d in r["processed"]:
-            _label_interactive(cfg, Path(d))
+    from . import library
+    res = library.scan(cfg, download=True, mark_seen=True)
+    for w in res["warnings"]:
+        print(f"ℹ️ {w}")
+    todo = [i for i in res["items"] if not i["transcript_id"] and i["state"] == "ready"]
+    print(f"共 {len(res['items'])} 条录音，未转录 {len(todo)} 条（新增 {res['new_count']} 条）：")
+    for it in todo[:30]:
+        print(f"  {it['recorded'][:16].replace('T', ' ')}  {it['title']}")
+    if not a.transcribe:
+        print("\n要转录最新几条：voicenote sync --transcribe --limit 5；或运行 voicenote gui，在界面里勾选。")
+        return
+    from .pipeline import process
+    for it in todo[:a.limit]:
+        out = process(it["path"], cfg, backend=a.backend, language=a.language, title=it["title"],
+                      recorded=it["recorded"])
+        if a.label:
+            _label_interactive(cfg, out)
+
+
+def cmd_gui(cfg, a):
+    from .gui import serve
+    serve(port=a.port, open_browser=not a.no_open)
 
 
 def cmd_mine(cfg, a):
@@ -211,13 +219,8 @@ def cmd_pronounce(cfg, a):
         print(f"  {i['word']}: {i['count']} 次，平均 {i['avg_accuracy']}")
 
 
-def cmd_mcp(cfg, a):
-    from .mcp_server import main as run
-    run()
-
-
 def cmd_doctor(cfg, a):
-    from .sync import find_memo_dir as find_watch_dir
+    from .library import LibraryError, find_memo_dir as find_watch_dir
     ok = lambda b: "✅" if b else "❌"
     print(f"配置文件：{CONFIG_PATH} {ok(CONFIG_PATH.exists())}")
     print(f"ffmpeg：{ok(shutil.which('ffmpeg'))}")
@@ -229,7 +232,11 @@ def cmd_doctor(cfg, a):
             print(f"{mod}：❌ {e}")
     print(f"HF token：{ok(cfg.get('hf_token'))}   AssemblyAI key：{ok(cfg.get('assemblyai_api_key'))}   "
           f"Deepgram key：{ok(cfg.get('deepgram_api_key'))}")
-    d = find_watch_dir(cfg)
+    try:
+        d = find_watch_dir(cfg)
+    except LibraryError as e:
+        d = None
+        print(f"ℹ️ {e}")
     readable = False
     if d:
         try:
@@ -243,18 +250,20 @@ def cmd_doctor(cfg, a):
     print(f"输出目录：{cfg['output_dir']}")
     print(f"声纹库：{cfg['db_path']}")
     print(f"发音评测：{cfg.get('pronunciation_provider', 'none')}")
-    try:
-        __import__("mcp")
-        print("mcp：✅")
-    except Exception as e:
-        print(f"mcp：❌ {e}")
-    print(f"\nDSH 配置 MCP 时使用的命令：\n  {sys.executable} -m voicenote.mcp_server")
+    print(f"摘要 / 教练大模型：{cfg.get('llm_provider')} / {cfg.get('llm_model')}  API key：{ok(cfg.get('llm_api_key'))}")
+    print(f"学习记录目录：{cfg['learning_dir']}")
 
 
 def main(argv=None):
     cfg = load_config()
-    ap = argparse.ArgumentParser(prog="voicenote", description="录音转写 + 说话人区分 + 声纹识别")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap = argparse.ArgumentParser(prog="voicenote", description="录音转写 + 说话人区分 + 声纹识别 + 会议摘要 / 教练")
+    sub = ap.add_subparsers(dest="cmd")
+    ap.set_defaults(fn=cmd_gui, port=None, no_open=False)  # 不带子命令 = 打开网页界面
+
+    p = sub.add_parser("gui", help="打开网页界面（同步录音、转录、编辑、摘要、教练）")
+    p.add_argument("--port", type=int, help="端口，默认 8778")
+    p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    p.set_defaults(fn=cmd_gui)
 
     def common(p):
         p.add_argument("-b", "--backend", choices=["local", "assemblyai", "deepgram"])
@@ -269,11 +278,10 @@ def main(argv=None):
     p.add_argument("--label", action="store_true", help="转写完立即交互式标记说话人")
     p.set_defaults(fn=cmd_transcribe)
 
-    p = sub.add_parser("sync", help="处理语音备忘录里的新录音（处理完即退出）")
+    p = sub.add_parser("sync", help="同步 iCloud 语音备忘录，列出未转录的录音")
     common(p)
-    p.add_argument("--include-existing", action="store_true", help="首次运行时也处理已有的旧录音")
-    p.add_argument("--limit", type=int, help="本次最多处理几条")
-    p.add_argument("--dry-run", action="store_true", help="只列出待处理文件")
+    p.add_argument("--transcribe", action="store_true", help="转录最新的几条未转录录音")
+    p.add_argument("--limit", type=int, default=5, help="--transcribe 时最多处理几条（默认 5）")
     p.add_argument("--label", action="store_true", help="处理完立即标记说话人")
     p.set_defaults(fn=cmd_sync)
 
@@ -313,9 +321,6 @@ def main(argv=None):
     p.add_argument("--name")
     p.add_argument("-l", "--language")
     p.set_defaults(fn=cmd_pronounce)
-
-    p = sub.add_parser("mcp", help="以 MCP 服务方式运行（供 DeepSeek Harness 调用）")
-    p.set_defaults(fn=cmd_mcp)
 
     p = sub.add_parser("doctor", help="检查安装和配置")
     p.set_defaults(fn=cmd_doctor)

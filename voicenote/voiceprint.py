@@ -178,7 +178,7 @@ class VoiceDB:
 
     # -- people
     def person_id(self, name: str, create=True):
-        from .speech import sanitize_name
+        from .transcript import sanitize_name
         name = sanitize_name(name)
         r = self.con.execute("SELECT id FROM people WHERE name=?", (name,)).fetchone()
         if r:
@@ -195,6 +195,8 @@ class VoiceDB:
             "FROM people p LEFT JOIN embeddings e ON e.person_id=p.id GROUP BY p.id ORDER BY p.name").fetchall()
 
     def rename(self, old, new):
+        from .transcript import sanitize_name
+        new = sanitize_name(new)
         if old == new:  # 防呆：自合并会因 CASCADE 清空全部声纹
             return
         if self.person_id(new, create=False):
@@ -203,6 +205,8 @@ class VoiceDB:
         self.con.commit()
 
     def merge(self, src, dst):
+        from .transcript import sanitize_name
+        dst = sanitize_name(dst)
         if src == dst:  # 防呆：同上
             return
         sid, did = self.person_id(src, create=False), self.person_id(dst)

@@ -21,17 +21,34 @@ DEFAULTS = {
     "match_threshold": 0.55,
     "output_dir": "~/VoiceNotes/transcripts",
     "db_path": "~/VoiceNotes/voiceprints.sqlite",
-    "watch_dir": "",
-    "self_name": "Glenn",          # 你在声纹库里的名字，用于“提取我的发言”
+    "learning_dir": "~/VoiceNotes/learning",   # 你的修改记录与学到的词条
+    "upload_dir": "~/VoiceNotes/uploads",      # 在网页里上传的音频
+    "watch_dir": "",               # 留空 = 自动查找 macOS 语音备忘录文件夹
+    "self_name": "Glenn",          # 你在转写稿里的名字，“教练”按这个人的发言给建议
     "pronunciation_provider": "none",  # 发音评测接口：none（未启用）；以后可接 azure 等
     "pronunciation": {},           # 发音评测服务的参数（key、region 等）
+    # 会议摘要 / 教练使用的大模型
+    "llm_provider": "anthropic",   # anthropic | openai（openai 兼容接口，填 llm_base_url 可接 DeepSeek、Ollama 等）
+    "llm_model": "claude-sonnet-4-5",
+    "llm_api_key": "",
+    "llm_base_url": "",            # 留空 = 各家官方地址
+    "llm_max_input_chars": 60000,  # 单次发给模型的转写稿字数上限，超出时分段处理
+    "notes_language": "zh",        # 摘要 / 教练的默认语言：zh | en
+    "auto_apply_min_count": 2,     # 同一处改动出现几次后，自动应用到新的转写稿
+    "gui_port": 8778,
 }
 
 ENV_KEYS = {
     "assemblyai_api_key": "ASSEMBLYAI_API_KEY",
     "deepgram_api_key": "DEEPGRAM_API_KEY",
     "hf_token": "HF_TOKEN",
+    "llm_api_key": "LLM_API_KEY",
 }
+# llm_api_key 没填时，按 provider 回退到各家常用的环境变量
+LLM_ENV_FALLBACK = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+
+SECRET_KEYS = ("assemblyai_api_key", "deepgram_api_key", "hf_token", "llm_api_key")
+PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir")
 
 
 def load_config() -> dict:
@@ -41,7 +58,24 @@ def load_config() -> dict:
     for key, env in ENV_KEYS.items():
         if os.environ.get(env):
             cfg[key] = os.environ[env]
-    for key in ("output_dir", "db_path", "watch_dir"):
+    if not cfg.get("llm_api_key"):
+        fallback = LLM_ENV_FALLBACK.get(cfg.get("llm_provider", ""))
+        if fallback and os.environ.get(fallback):
+            cfg["llm_api_key"] = os.environ[fallback]
+    for key in PATH_KEYS:
         if cfg.get(key):
             cfg[key] = str(Path(cfg[key]).expanduser())
     return cfg
+
+
+def save_config(updates: dict) -> None:
+    """把修改合并写进配置文件（只写用户改过的键；文件权限 600，因为里面有 API key）"""
+    current = {}
+    if CONFIG_PATH.exists():
+        current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    current.update(updates)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, CONFIG_PATH)

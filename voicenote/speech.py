@@ -7,25 +7,8 @@ from pathlib import Path
 import numpy as np
 
 from . import transcript as T
+from .transcript import my_speech, sanitize_name, speakers_named  # noqa: F401
 from .audio import SR, load_wav, to_wav
-
-
-def speakers_named(data: dict, name: str) -> list:
-    return [s for s in data["speakers"] if T.display_name(data, s).lower() == name.lower()]
-
-
-def my_speech(data: dict, name: str, with_context=True) -> list:
-    spks = set(speakers_named(data, name))
-    out = []
-    for i, u in enumerate(data["utterances"]):
-        if u["speaker"] not in spks:
-            continue
-        item = {"time": T.fmt_ts(u["start"]), "start": u["start"], "end": u["end"], "text": u["text"]}
-        if with_context and i > 0 and data["utterances"][i - 1]["speaker"] not in spks:
-            prev = data["utterances"][i - 1]
-            item["context"] = f"{T.display_name(data, prev['speaker'])}: {prev['text']}"
-        out.append(item)
-    return out
 
 
 def _write_wav(path: Path, samples: np.ndarray):
@@ -34,12 +17,6 @@ def _write_wav(path: Path, samples: np.ndarray):
         w.setsampwidth(2)
         w.setframerate(SR)
         w.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
-
-
-def sanitize_name(name: str) -> str:
-    """姓名只保留 安全字符（字母数字/下标/中文/空格/点/横线），其余换下划线，防路径注入"""
-    import re
-    return re.sub(r"[^\w\u4e00-\u9fff\-. ]+", "_", name).strip() or "unknown"
 
 
 def export_speaker_audio(out_dir: Path, data: dict, name: str, min_dur=1.0) -> dict:

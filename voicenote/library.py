@@ -1,0 +1,221 @@
+"""录音库：找到 iCloud 同步下来的语音备忘录（以及网页里上传的音频），并标出哪些已转写。
+
+只依赖标准库。macOS 语音备忘录的录音在 iCloud 同步后落在本机的 Recordings 文件夹里，
+读取它需要给运行程序的终端“完全磁盘访问权限”。
+"""
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from . import config as C
+
+AUDIO_EXT = {".m4a", ".qta", ".wav", ".mp3", ".aac", ".caf", ".mp4"}
+VOICE_MEMO_DIRS = [
+    "~/Library/Group Containers/group.com.apple.VoiceMemos.shared/Recordings",
+    "~/Library/Application Support/com.apple.voicememos/Recordings",
+]
+SETTLE_SECONDS = 60  # 最近 60 秒内还在变化的文件视为仍在同步，暂不可选
+CORE_DATA_EPOCH = 978307200  # 语音备忘录数据库里的时间是从 2001-01-01 起算的秒数
+
+
+class LibraryError(RuntimeError):
+    """录音文件夹不可用（不存在、没权限等）。界面里作为提示显示，不当作崩溃。"""
+
+
+def rec_id_for(path) -> str:
+    """录音的稳定编号：按文件路径计算，和修改时间无关（iCloud 重新写文件不会产生重复记录）"""
+    return hashlib.sha1(str(Path(path).expanduser().resolve()).encode()).hexdigest()[:8]
+
+
+def find_memo_dir(cfg):
+    if cfg.get("watch_dir"):
+        p = Path(cfg["watch_dir"]).expanduser()
+        if not p.exists():
+            raise LibraryError(f"录音文件夹不存在：{p}（可在设置里修改，留空则自动查找语音备忘录）")
+        return p
+    for d in VOICE_MEMO_DIRS:
+        p = Path(d).expanduser()
+        if p.exists():
+            return p
+    return None
+
+
+def upload_dir(cfg) -> Path:
+    return Path(cfg["upload_dir"])
+
+
+def find_transcript_dir(cfg, rec_id: str):
+    root = Path(cfg["output_dir"])
+    if not root.exists():
+        return None
+    # 0.1 版的目录名后缀只有 6 位（同一个哈希的前缀），也一并认出来
+    for suffix in (rec_id, rec_id[:6]):
+        hits = sorted(p for p in root.glob(f"*_{suffix}") if (p / "transcript.json").exists())
+        if hits:
+            return hits[-1]
+    return None
+
+
+def _list_dir(d: Path):
+    """返回 (音频文件, iCloud 占位文件)。占位文件是还没下载到本机的录音，名字形如 .xxx.m4a.icloud"""
+    try:
+        names = list(d.iterdir())
+    except PermissionError:
+        raise LibraryError("没有权限读取语音备忘录文件夹。请到 系统设置 → 隐私与安全性 → 完全磁盘访问权限，"
+                           "给运行 voicenote 的终端打开权限后重试。") from None
+    except FileNotFoundError:
+        raise LibraryError(f"录音文件夹不存在：{d}") from None
+    files, stubs = [], []
+    for p in names:
+        if p.name.startswith(".") and p.name.endswith(".icloud"):
+            real = p.with_name(p.name[1:-len(".icloud")])
+            if real.suffix.lower() in AUDIO_EXT:
+                stubs.append(real)
+        elif p.suffix.lower() in AUDIO_EXT and not p.name.startswith("."):
+            files.append(p)
+    return files, stubs
+
+
+def download_stubs(stubs) -> int:
+    """请 iCloud 把还没下载的录音下载到本机（仅 macOS 的 brctl；失败不影响其它）"""
+    brctl = shutil.which("brctl")
+    n = 0
+    for s in stubs if brctl else []:
+        try:
+            subprocess.run([brctl, "download", str(s)], capture_output=True, timeout=30)
+            n += 1
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return n
+
+
+def memo_metadata(d: Path) -> dict:
+    """读语音备忘录自己的数据库，拿到你在 App 里起的标题、录音时间、时长。读不到就返回空（不影响使用）。
+    {文件名: {"title", "recorded", "duration"}}"""
+    src_db = d / "CloudRecordings.db"
+    if not src_db.exists():
+        return {}
+    try:
+        with tempfile.TemporaryDirectory() as td:  # 复制一份再读：不碰原库、不受 WAL 锁影响
+            for suffix in ("", "-wal", "-shm"):
+                f = d / ("CloudRecordings.db" + suffix)
+                if f.exists():
+                    shutil.copy2(f, Path(td) / f.name)
+            con = sqlite3.connect(str(Path(td) / "CloudRecordings.db"))
+            try:
+                cols = {r[1] for r in con.execute("PRAGMA table_info(ZCLOUDRECORDING)")}
+                if "ZPATH" not in cols:
+                    return {}
+                sel = ["ZPATH"] + [c for c in ("ZCUSTOMLABEL", "ZDATE", "ZDURATION") if c in cols]
+                out = {}
+                for row in con.execute(f"SELECT {', '.join(sel)} FROM ZCLOUDRECORDING"):
+                    r = dict(zip(sel, row))
+                    if not r.get("ZPATH"):
+                        continue
+                    rec = {}
+                    if r.get("ZCUSTOMLABEL"):
+                        rec["title"] = str(r["ZCUSTOMLABEL"])
+                    if r.get("ZDATE") is not None:
+                        rec["recorded"] = datetime.datetime.fromtimestamp(
+                            float(r["ZDATE"]) + CORE_DATA_EPOCH).isoformat(timespec="seconds")
+                    if r.get("ZDURATION") is not None:
+                        rec["duration"] = float(r["ZDURATION"])
+                    out[Path(r["ZPATH"]).name] = rec
+                return out
+            finally:
+                con.close()
+    except Exception:
+        return {}
+
+
+# ---------------------------------------------------------------- “哪些是新的”
+def _seen_path() -> Path:
+    return C.CONFIG_PATH.parent / "library.json"
+
+
+def _load_seen() -> dict:
+    p = _seen_path()
+    try:
+        return json.loads(p.read_text(encoding="utf-8")).get("seen", {}) if p.exists() else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_seen(seen: dict) -> None:
+    p = _seen_path()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps({"seen": seen}, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def scan(cfg, download=False, mark_seen=False) -> dict:
+    """列出所有录音。返回 {"items": [...], "warnings": [...], "new_count": n}
+
+    item: id, path, name, title, recorded, size, origin(icloud|upload),
+          state(ready|syncing|icloud), is_new（上次同步后才出现的）, transcript_id（已转写则有值）
+    download=True 时，会请 iCloud 下载还没落到本机的录音。
+    mark_seen=True 时，把这次看到的录音记为“已见过”，下次同步不再标“新”。"""
+    warnings, sources = [], []
+    memo = None
+    try:
+        memo = find_memo_dir(cfg)
+    except LibraryError as e:
+        warnings.append(str(e))
+    if memo:
+        sources.append(("icloud", memo))
+    elif not cfg.get("watch_dir"):
+        warnings.append("没有找到语音备忘录文件夹（不是 macOS，或还没有录音）。可以在设置里指定文件夹，或直接上传音频文件。")
+    up = upload_dir(cfg)
+    if up.exists():
+        sources.append(("upload", up))
+
+    meta = memo_metadata(memo) if memo else {}
+    seen = _load_seen()
+    now = time.time()
+    items = []
+    for origin, d in sources:
+        try:
+            files, stubs = _list_dir(d)
+        except LibraryError as e:
+            warnings.append(str(e))
+            continue
+        if download and stubs:
+            download_stubs(stubs)
+        for p in files:
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if st.st_size == 0:
+                continue
+            m = meta.get(p.name, {}) if origin == "icloud" else {}
+            rid = rec_id_for(p)
+            tdir = find_transcript_dir(cfg, rid)
+            items.append({
+                "id": rid, "path": str(p), "name": p.name, "title": m.get("title") or p.stem,
+                "recorded": m.get("recorded") or datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                "duration": m.get("duration"), "size": st.st_size, "origin": origin,
+                "state": "syncing" if now - st.st_mtime < SETTLE_SECONDS else "ready",
+                "is_new": rid not in seen, "transcript_id": tdir.name if tdir else None,
+            })
+        for p in stubs:
+            rid = rec_id_for(p)
+            items.append({
+                "id": rid, "path": str(p), "name": p.name, "title": p.stem, "recorded": "", "duration": None,
+                "size": 0, "origin": origin, "state": "icloud", "is_new": rid not in seen, "transcript_id": None,
+            })
+    items.sort(key=lambda i: i["recorded"], reverse=True)
+    result = {"items": items, "warnings": warnings,
+              "new_count": sum(1 for i in items if i["is_new"] and not i["transcript_id"])}
+    if mark_seen and items:
+        seen.update({i["id"]: datetime.datetime.now().isoformat(timespec="seconds") for i in items if i["id"] not in seen})
+        _save_seen(seen)
+    return result

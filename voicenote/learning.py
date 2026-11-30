@@ -48,7 +48,7 @@ def _dir(cfg) -> Path:
 
 
 def _empty_glossary() -> dict:
-    return {"rules": [], "terms": {}, "people": {},
+    return {"rules": [], "terms": {}, "variants": {}, "rejected": [], "people": {},
             "stats": {"text_edit": 0, "speaker_rename": 0, "speaker_reassign": 0}}
 
 
@@ -134,15 +134,32 @@ def _is_term(t: str) -> bool:
     return len(t) >= 2 and t.lower() not in _STOPWORDS
 
 
-def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str) -> list:
-    """记录一次文字修改并更新词表。返回本次提炼出的词条 [{"wrong","right",…}]"""
+# 会议里中文夹着的英文缩写：DSG、DSW、TC、OKR……（至少两个大写字母，或 2–5 个全大写）
+_ACRONYM = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{2,7}(?![A-Za-z0-9])")
+
+
+def acronyms(text: str) -> list:
+    out = []
+    for w in _ACRONYM.findall(text):
+        letters = [c for c in w if c.isalpha()]
+        if letters and sum(c.isupper() for c in letters) >= 2 and sum(c.isupper() for c in letters) >= len(letters) - 1:
+            if w not in out:
+                out.append(w)
+    return out
+
+
+def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str) -> dict:
+    """记录一次文字修改并更新词表。
+    返回 {"pairs": 提炼出的词条 [{"wrong","right",…}], "acronyms": 新出现的英文缩写 [str]}"""
     pairs = mine_pairs(before, after)
+    new_acr = [a for a in acronyms(after) if a not in acronyms(before)]
     with _LOCK:
         log_event(cfg, "text_edit", transcript=transcript_id, index=index, speaker=speaker,
-                  before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs])
+                  before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs], acronyms=new_acr)
         g = _load(cfg)
         g["stats"]["text_edit"] = g["stats"].get("text_edit", 0) + 1
         now = _now()
+        counted = set()
         for pr in pairs:
             # 用户把某条词条的结果又改回去了：说明那条词条不可靠，关掉
             for r in g["rules"]:
@@ -157,15 +174,28 @@ def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: s
                 g["rules"].append(rule)
             rule["count"] += 1
             rule["last"] = now
-            if _is_term(pr["core_right"]):
-                g["terms"][pr["core_right"]] = g["terms"].get(pr["core_right"], 0) + 1
+            core = pr["core_right"]
+            if _is_term(core):
+                g["terms"][core] = g["terms"].get(core, 0) + 1
+                counted.add(core)
+                # 记下它曾经被听成什么样（“迪斯G”“d s g”），大模型核对新转写时用来举一反三
+                v = g["variants"].setdefault(core, [])
+                if pr["core_wrong"] not in v:
+                    v.insert(0, pr["core_wrong"])
+                del v[8:]
+        for a in new_acr:
+            if a not in counted:
+                g["terms"][a] = g["terms"].get(a, 0) + 1
         _save(cfg, g)
-    return pairs
+    return {"pairs": pairs, "acronyms": new_acr}
 
 
-def adjust_pairs(cfg, pairs: list, delta: int) -> None:
-    """撤销（delta=-1）或重做（+1）一次文字修改时，把它对词条、术语的影响减掉 / 加回来"""
-    if not pairs:
+def adjust_pairs(cfg, pairs, delta: int, acronyms=()) -> None:
+    """撤销（delta=-1）或重做（+1）一次文字修改时，把它对词条、术语的影响减掉 / 加回来。
+    pairs 也可以是 {"pairs": […], "acronyms": […]}（新格式）"""
+    if isinstance(pairs, dict):
+        pairs, acronyms = pairs.get("pairs", []), pairs.get("acronyms", [])
+    if not pairs and not acronyms:
         return
     with _LOCK:
         g = _load(cfg)
@@ -186,6 +216,12 @@ def adjust_pairs(cfg, pairs: list, delta: int) -> None:
                 g["terms"][core] = g["terms"].get(core, 0) + delta
                 if g["terms"][core] <= 0:
                     del g["terms"][core]
+                    g["variants"].pop(core, None)
+        for a in acronyms:
+            if a in g["terms"] or delta > 0:
+                g["terms"][a] = g["terms"].get(a, 0) + delta
+                if g["terms"][a] <= 0:
+                    del g["terms"][a]
         _save(cfg, g)
 
 
@@ -276,6 +312,57 @@ def llm_context(cfg) -> dict:
             "people": [p for p, _ in sorted(g["people"].items(), key=lambda kv: -kv[1])[:20]]}
 
 
+def reject_fix(cfg, original: str, corrected: str, transcript_id: str = "") -> None:
+    """用户把大模型改过的句子又改回了原样：记下来，以后核对时当作“不要这样改”的例子"""
+    with _LOCK:
+        log_event(cfg, "llm_fix_rejected", transcript=transcript_id, original=original, corrected=corrected)
+        g = _load(cfg)
+        g["rejected"] = ([{"original": original[:200], "corrected": corrected[:200]}] + g.get("rejected", []))[:30]
+        _save(cfg, g)
+
+
+def _recent_examples(cfg, limit=25) -> list:
+    """最近的文字修改（改前 → 改后），只取真的改动了词的"""
+    p = Path(cfg["learning_dir"]) / "corrections.jsonl"
+    if not p.exists():
+        return []
+    out = []
+    for line in reversed(p.read_text(encoding="utf-8").splitlines()[-400:]):
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        if ev.get("type") == "text_edit" and (ev.get("pairs") or ev.get("acronyms")):
+            out.append({"before": ev["before"][:160], "after": ev["after"][:160]})
+            if len(out) >= limit:
+                break
+    return list(reversed(out))
+
+
+def proofread_context(cfg, max_chars=6000) -> dict:
+    """给大模型核对转写用的“学习记录”：术语（含曾被听成什么样）、已生效的词条、最近的修改例子、被否决的改法。
+    都没有时返回空 dict。总长度受 max_chars 限制，优先保留出现次数多的术语和最近的例子。"""
+    with _LOCK:
+        g = _load(cfg)
+        rules = [{"wrong": r["wrong"], "right": r["right"]} for r in _active_rules(cfg, g)][:60]
+        terms = [{"term": t, "heard_as": g["variants"].get(t, [])[:5], "times": n}
+                 for t, n in sorted(g["terms"].items(), key=lambda kv: -kv[1])[:80]]
+        examples = _recent_examples(cfg)
+        rejected = g.get("rejected", [])[:10]
+        people = [p for p, _ in sorted(g["people"].items(), key=lambda kv: -kv[1])[:20]]
+    ctx = {"terms": terms, "rules": rules, "examples": examples, "rejected": rejected, "people": people}
+    while len(json.dumps(ctx, ensure_ascii=False)) > max_chars and (ctx["examples"] or ctx["terms"]):
+        if len(ctx["examples"]) > 8:
+            ctx["examples"].pop(0)
+        elif len(ctx["terms"]) > 20:
+            ctx["terms"].pop()
+        elif ctx["examples"]:
+            ctx["examples"].pop(0)
+        else:
+            ctx["terms"].pop()
+    return ctx if (ctx["terms"] or ctx["rules"] or ctx["examples"]) else {}
+
+
 # ---------------------------------------------------------------- 给界面看的
 def snapshot(cfg) -> dict:
     with _LOCK:
@@ -292,7 +379,7 @@ def snapshot(cfg) -> dict:
                     pass
     return {
         "rules": [{**r, "active": (r["wrong"], r["right"]) in active} for r in rules],
-        "terms": sorted(g["terms"].items(), key=lambda kv: -kv[1])[:50],
+        "terms": [[t, n, g["variants"].get(t, [])] for t, n in sorted(g["terms"].items(), key=lambda kv: -kv[1])[:60]],
         "people": sorted(g["people"].items(), key=lambda kv: -kv[1])[:50],
         "stats": g["stats"],
         "min_count": int(cfg.get("auto_apply_min_count", 2)),
@@ -301,9 +388,26 @@ def snapshot(cfg) -> dict:
 
 
 def rule_action(cfg, action: str, wrong: str, right: str, enabled: bool = None) -> None:
-    """action: toggle | delete | add（手动添加的词条立即生效）"""
+    """action: toggle | delete | add（手动添加的词条立即生效）| term（添加术语，wrong 可选：它曾被听成的样子）| term_delete"""
     with _LOCK:
         g = _load(cfg)
+        if action in ("term", "term_delete"):
+            term = right.strip()
+            if not term or len(term) > 40:
+                raise ValueError("请填写术语（40 个字以内），比如 DSG")
+            if action == "term_delete":
+                g["terms"].pop(term, None)
+                g["variants"].pop(term, None)
+            else:
+                g["terms"][term] = max(g["terms"].get(term, 0), int(cfg.get("auto_apply_min_count", 2)))
+                heard = wrong.strip()
+                if heard and heard != term:
+                    v = g["variants"].setdefault(term, [])
+                    if heard not in v:
+                        v.insert(0, heard)
+                    del v[8:]
+            _save(cfg, g)
+            return
         rule = next((r for r in g["rules"] if r["wrong"] == wrong and r["right"] == right), None)
         if action == "add":
             if not wrong.strip() or not right.strip() or wrong == right:

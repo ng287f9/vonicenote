@@ -35,7 +35,7 @@ SETTINGS = {
     "watch_dir": ("text", None), "backend": ("choice", BACKENDS), "language": ("text", None),
     "self_name": ("text", None), "notes_language": ("choice", tuple(notes.LANGS)),
     "llm_provider": ("choice", ("anthropic", "openai")), "llm_model": ("text", None),
-    "llm_base_url": ("text", None), "llm_api_key": ("secret", None),
+    "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
 }
 
@@ -60,6 +60,11 @@ def apply_settings(body: dict) -> None:
                 raise ValueError(f"{key} 必须是字符串")
             elif value.strip():              # 空字符串 = 不修改
                 updates[key] = value.strip()
+            continue
+        if kind == "bool":
+            if not isinstance(value, bool):
+                raise ValueError(f"{key} 必须是 true 或 false")
+            updates[key] = value
             continue
         if not isinstance(value, str):
             raise ValueError(f"{key} 必须是字符串")
@@ -336,6 +341,10 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         self._json(store.identify_rest(C.load_config(), tid, body.get("upto")))
 
+    def h_llm_proofread(self, q, tid):
+        self._body_json()
+        self._json(store.llm_proofread(C.load_config(), tid))
+
     def h_undo(self, q, tid, op):
         self._body_json()
         cfg = C.load_config()
@@ -439,6 +448,7 @@ ROUTES = [
     ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete)", Handler.h_structure),
     ("POST", r"/api/transcripts/([^/]+)/reidentify", Handler.h_reidentify),
     ("POST", r"/api/transcripts/([^/]+)/identify-rest", Handler.h_identify_rest),
+    ("POST", r"/api/transcripts/([^/]+)/llm-proofread", Handler.h_llm_proofread),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),

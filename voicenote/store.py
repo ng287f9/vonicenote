@@ -271,6 +271,54 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
     return {"data": get(cfg, tid), "index": index}
 
 
+def delete_utterance(cfg, tid: str, index: int) -> dict:
+    """删掉一句话（比如只有“嗯”“呃”之类停顿词的碎片）。返回 deleted，界面用它提供“撤销”。"""
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        _utt(data, index)
+        u = data["utterances"].pop(index)
+        meta = data["speakers"].get(u["speaker"])
+        meta = dict(meta) if meta is not None else None
+        _drop_empty_speakers(data)
+        _bump(data)
+        T.save(d, data)
+        learning.log_event(cfg, "utterance_delete", transcript=d.name, id=u["id"], speaker=u["speaker"], text=u["text"][:200])
+    return {"data": get(cfg, tid), "index": min(index, len(data["utterances"])),
+            "deleted": {"utterance": u, "speaker_meta": meta}}
+
+
+def restore_utterance(cfg, tid: str, index: int, deleted) -> dict:
+    """撤销刚才的删除：把那句话放回原来的位置"""
+    try:
+        u = {k: v for k, v in dict(deleted["utterance"]).items()
+             if k in ("id", "speaker", "start", "end", "text", "asr", "edited", "aliases", "auto_fixed")}
+        meta = deleted.get("speaker_meta")
+        if isinstance(meta, dict):
+            meta = {k: v for k, v in meta.items() if k in ("name", "confirmed", "auto", "score", "suggestion", "suggestion_score")}
+        ok = (isinstance(u.get("id"), int) and isinstance(u.get("text"), str) and u["text"].strip()
+              and isinstance(u.get("start"), (int, float)) and isinstance(u.get("end"), (int, float))
+              and isinstance(u.get("speaker"), str) and re.fullmatch(r"S\d+", u["speaker"]))
+    except (TypeError, KeyError, AttributeError):
+        ok = False
+    if not ok:
+        raise ValueError("无法撤销：数据不完整")
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+        if any(x["id"] == u["id"] for x in data["utterances"]):
+            raise ValueError("这句话已经在了")
+        if u["speaker"] not in data["speakers"]:
+            data["speakers"][u["speaker"]] = meta if isinstance(meta, dict) else {}
+        data["utterances"].insert(max(0, min(int(index), len(data["utterances"]))), u)
+        _bump(data)
+        T.save(d, data)
+        learning.log_event(cfg, "utterance_restore", transcript=d.name, id=u["id"])
+    return {"data": get(cfg, tid), "index": max(0, min(int(index), len(data["utterances"]) - 1))}
+
+
 def rename_title(cfg, tid: str, title: str) -> dict:
     """修改录音名称（只改显示名，不动 iCloud 里的原文件）"""
     if not isinstance(title, str):

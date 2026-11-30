@@ -358,6 +358,9 @@ function utterRow(u, i) {
     else if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); txt.blur(); }
     else if (ev.key === "Escape") { txt.textContent = txt.dataset.orig; txt.blur(); }
   });
+  // 用鼠标点进一句话要修改时，只从这句开头播放一次、播完就停；之后在这句话里点来点去（移动光标、选字）不会重播。
+  // 想再听一遍：点这一行的 ▶（它不会抢走光标，文字仍可继续编辑）
+  txt.addEventListener("mousedown", () => { if (document.activeElement !== txt) playUtt(i); });
   txt.addEventListener("paste", ev => {
     ev.preventDefault();
     const t = (ev.clipboardData || window.clipboardData).getData("text").replace(/\s*\n\s*/g, " ");
@@ -366,7 +369,11 @@ function utterRow(u, i) {
   txt.addEventListener("blur", () => { if (!txt.dataset.skip) S.pending = saveText(i, txt); });
   const row = el("div", { class: "utt", id: `u${i}` },
     el("span", { class: "no", title: "第几句（删除、合并、拆分之后会自动重新编号）", text: String(i + 1) }),
-    el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
+    (() => {
+      const b = el("button", { class: "play", title: S.cur.has_audio ? "重新播放这一句（不影响正在编辑的文字）" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶");
+      b.addEventListener("mousedown", ev => ev.preventDefault());   // 不让按钮抢走文字框的焦点
+      return b;
+    })(),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
     el("span", { class: "ts", text: fmtDur(u.start) }),
     smarkNode(u),
@@ -378,7 +385,8 @@ function utterRow(u, i) {
       el("button", { class: "mini", title: "删除这一句", onclick: () => deleteUtt(i, txt) }, "✕"),
     ].map(b => { b.addEventListener("mousedown", ev => ev.preventDefault()); return b; })));
   // 点一句话（空白处或文字）：播放进度条跳到这句话的开头，不改变播放/暂停状态
-  row.addEventListener("click", ev => { if (!ev.target.closest("button")) seekToUtt(i); });
+  // 点一句话的空白处、序号、时间：播放条跳到这句话的开头（不播放）。点文字本身见上面：只在进入这句话时播放一次
+  row.addEventListener("click", ev => { if (!ev.target.closest("button, .txt")) seekToUtt(i); });
   return row;
 }
 
@@ -495,6 +503,7 @@ function seekToUtt(i) {
 }
 
 function playUtt(i) {
+  if (!S.cur.has_audio) return;
   const audio = $("#audio");
   seekToUtt(i);
   S.stopAt = S.cur.utterances[i].end;

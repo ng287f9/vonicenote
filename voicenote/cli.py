@@ -42,6 +42,8 @@ def _assign(out_dir: Path, data: dict, spk: str, name: str, db: VoiceDB):
     m = data["speakers"].setdefault(spk, {})
     m.clear()
     m.update(name=name, confirmed=True)
+    if T.merge_same_name_speakers(data):
+        print(f"  ℹ️ 本稿里已有同名的说话人，已合并成一个“{name}”")
 
 
 def cmd_transcribe(cfg, a):

@@ -167,6 +167,8 @@ def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
         _WHISPER_CACHE[wkey] = model
     kw = dict(language=None if language == "auto" else language, word_timestamps=True,
               vad_filter=True, beam_size=5)
+    if language.startswith("zh"):  # 中文提示可以让 Whisper 输出简体字，而不是繁体
+        initial_prompt = "以下是普通话的句子。" + (initial_prompt or "")
     if initial_prompt:  # 学到的术语和人名，让 Whisper 一开始就倾向写对
         kw["initial_prompt"] = initial_prompt
     try:  # faster-whisper ≥1.1：逐段识别语言，适合中英混说

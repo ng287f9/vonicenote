@@ -92,7 +92,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
             recorded = datetime.datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")
         data = {
             "title": title or src.stem, "source": str(src), "rec_id": rec_id_for(src),
-            "backend": backend, "language": lang, "recorded": recorded, "rev": 0,
+            "backend": backend, "language": lang, "languages": T.detect_languages(utts), "recorded": recorded, "rev": 0,
             "duration": round(len(wav) / SR, 2), "created": datetime.datetime.now().isoformat(timespec="seconds"),
             "embedding_model": cfg["embedding_model"], "utterances": utts,
             "speakers": {s: {} for s in dict.fromkeys(u["speaker"] for u in utts)},

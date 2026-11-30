@@ -24,7 +24,7 @@ DEFAULTS = {
     "learning_dir": "~/VoiceNotes/learning",   # 你的修改记录与学到的词条
     "upload_dir": "~/VoiceNotes/uploads",      # 在网页里上传的音频
     "watch_dir": "",               # 留空 = 自动查找 macOS 语音备忘录文件夹
-    "self_name": "Glenn",          # 你在转写稿里的名字，“教练”按这个人的发言给建议
+    "self_name": "周瑜",          # 你在转写稿里的名字，“教练”按这个人的发言给建议
     "pronunciation_provider": "none",  # 发音评测接口：none（未启用）；以后可接 azure 等
     "pronunciation": {},           # 发音评测服务的参数（key、region 等）
     # 会议摘要 / 教练使用的大模型

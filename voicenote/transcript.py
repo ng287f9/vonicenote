@@ -38,6 +38,34 @@ def join_text(a: str, b: str) -> str:
     return a + " " + b
 
 
+_GERMAN_WORDS = set("""der die das den dem des ein eine einen einem einer und oder aber nicht ist sind war waren ich du er sie es wir ihr
+mit von zu auf für auch wie wenn dass doch noch nur schon bitte danke ja nein kein keine mehr sehr hier dann wird werden habe haben
+hat kann können muss müssen also eigentlich vielleicht genau gut guten morgen heute morgen""".split())
+_LATIN_WORD = re.compile(r"[A-Za-zÄÖÜäöüß]+(?:['’][A-Za-z]+)?")
+_CJK_CHAR = re.compile(r"[\u4e00-\u9fff]")
+
+
+def detect_languages(utts: list) -> dict:
+    """按文字粗略判断语言构成，如 {"zh": 0.6, "en": 0.35, "de": 0.05}（中英德混说时用来提示大模型）。
+    汉字按字、拉丁文按词计数；一句里德语功能词占比高，就把这句的拉丁词算作德语。"""
+    zh = en = de = 0.0
+    for u in utts:
+        text = u.get("text", "")
+        zh += len(_CJK_CHAR.findall(text)) / 1.6
+        words = _LATIN_WORD.findall(text)
+        if not words:
+            continue
+        hits = sum(1 for w in words if w.lower() in _GERMAN_WORDS or re.search(r"[äöüß]", w.lower()))
+        if hits >= 2 or (hits >= 1 and hits / len(words) >= 0.25):
+            de += len(words)
+        else:
+            en += len(words)
+    total = zh + en + de
+    if not total:
+        return {}
+    return {k: round(v / total, 3) for k, v in (("zh", zh), ("en", en), ("de", de)) if v / total >= 0.02}
+
+
 def normalize_speakers(utts: list) -> list:
     """把服务商的 A/B、0/1、SPEAKER_00 等统一为 S1、S2…（按出现顺序）"""
     mapping = {}

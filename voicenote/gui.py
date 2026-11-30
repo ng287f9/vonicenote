@@ -190,7 +190,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m == method:
                     hit = re.fullmatch(pattern, path)
                     if hit:
-                        fn(self, query, *[unquote(g) for g in hit.groups()])
+                        fn(self, query, *[unquote(g) if g is not None else "" for g in hit.groups()])
                         return
             self._error(404, "not found")
         except (BrokenPipeError, ConnectionResetError):
@@ -315,27 +315,36 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("需要 text 或 speaker_name")
         self._json(res)
 
+    def h_title(self, q, tid):
+        body = self._body_json()
+        self._json(store.rename_title(C.load_config(), tid, body.get("title")))
+
     def h_generate(self, q, tid, kind):
         cfg, body = C.load_config(), self._body_json()
-        lang = body.get("language") or cfg["notes_language"]
-        me = T.sanitize_name(body["me"]) if str(body.get("me") or "").strip() else ""
         d = store.resolve_dir(cfg, tid)
-        res = notes.generate(cfg, d, kind, lang, me=me)
-        if kind == "coach" and me and me != cfg["self_name"]:
-            C.save_config({"self_name": me})  # 生成成功后才记住“我是谁”
+        if kind == "summary":
+            lang = body.get("language") or cfg["notes_language"]
+            res = notes.generate(cfg, d, "summary", lang)
+        else:  # 教练没有语言选项：按你说的话决定
+            me = T.sanitize_name(body["me"]) if str(body.get("me") or "").strip() else ""
+            res = notes.generate(cfg, d, "coach", me=me)
+            if me and me != cfg["self_name"]:
+                C.save_config({"self_name": me})  # 生成成功后才记住“分析谁的发言”
         self._json({**res, "notes": notes.status(d, T.load(d))})
 
     def h_note(self, q, tid, kind, lang):
         cfg = C.load_config()
         d = store.resolve_dir(cfg, tid)
-        md = notes.read(d, kind, lang)
-        if md is None:
+        note = notes.read(d, kind, lang)
+        if note is None:
             raise store.NotFound("还没有生成")
-        headers = {}
-        if q.get("download"):
-            title = T.sanitize_name(T.load(d).get("title", tid))
-            headers["Content-Disposition"] = "attachment; filename*=UTF-8''" + quote(f"{title}.{kind}.{lang}.md")
-        self._send(200, md.encode("utf-8"), "text/markdown; charset=utf-8", headers)
+        if not q.get("download"):
+            self._json(note)
+            return
+        title = T.sanitize_name(T.load(d).get("title", tid))
+        suffix = kind if kind == "coach" else f"{kind}.{lang}"
+        self._send(200, note["markdown"].encode("utf-8"), "text/markdown; charset=utf-8",
+                   {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(f"{title}.{suffix}.md")})
 
     def h_audio(self, q, tid):
         cfg = C.load_config()
@@ -401,7 +410,8 @@ ROUTES = [
     ("PATCH", r"/api/transcripts/([^/]+)/speaker", Handler.h_speaker),
     ("PATCH", r"/api/transcripts/([^/]+)/utterance/(\d+)", Handler.h_utterance),
     ("POST", r"/api/transcripts/([^/]+)/(summary|coach)", Handler.h_generate),
-    ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)/(zh|en)", Handler.h_note),
+    ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
+    ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
     ("GET", r"/api/transcripts/([^/]+)/audio", Handler.h_audio),
     ("GET", r"/api/learning", Handler.h_learning),
     ("POST", r"/api/learning/rules", Handler.h_rules),

@@ -33,9 +33,10 @@
       <label>语言
         <select id="opt-lang">
           <option value="">默认</option>
-          <option value="auto">自动</option>
+          <option value="auto">自动识别（中英德混合）</option>
           <option value="zh">中文</option>
           <option value="en">English</option>
+          <option value="de">Deutsch</option>
         </select>
       </label>
       <label>人数
@@ -72,23 +73,27 @@
 
   <div id="viewer" hidden>
     <header class="viewer-head">
-      <h2 id="v-title"></h2>
-      <div id="v-meta" class="muted small"></div>
+      <h2 id="v-title" contenteditable="true" spellcheck="false" title="点击修改录音名称，回车保存"></h2>
       <div id="v-speakers" class="chips"></div>
       <audio id="audio" controls preload="metadata"></audio>
       <div id="v-noaudio" class="muted small" hidden>没有可播放的音频（原文件已不在，或格式浏览器不支持）</div>
     </header>
+    <button id="utts-toggle" class="ghost" type="button"></button>
     <div id="utts"></div>
     <footer id="actions">
       <div class="action-row">
-        <button id="btn-summary" class="primary">会议摘要</button>
-        <button id="btn-coach" class="primary">教练</button>
-        <label class="small">语言
-          <select id="notes-lang"><option value="zh">中文</option><option value="en">English</option></select>
-        </label>
-        <label class="small" id="me-wrap">教练分析谁的发言
-          <select id="me"></select>
-        </label>
+        <div class="action-group">
+          <button id="btn-summary" class="primary">会议摘要</button>
+          <label class="small">摘要语言
+            <select id="notes-lang"><option value="zh">中文</option><option value="en">English</option></select>
+          </label>
+        </div>
+        <div class="action-group">
+          <button id="btn-coach" class="primary">教练</button>
+          <label class="small">分析谁的发言
+            <select id="me"></select>
+          </label>
+        </div>
       </div>
       <div id="note-box" hidden>
         <div id="note-bar">
@@ -106,6 +111,7 @@
 </main>
 
 <div id="popover" hidden></div>
+<div id="reftip" hidden></div>
 <div id="toast" hidden></div>
 
 <dialog id="dlg-settings">

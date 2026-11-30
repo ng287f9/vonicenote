@@ -584,6 +584,36 @@ async function stepHistory(kind) {
   } catch (e) { toast(e.message, true); }
 }
 
+// 用现在校对好的句子重新提取声纹、重新识别说话人：文字和断句不变，已确认的名字不动，可以撤销
+async function reidentify() {
+  if (!confirm("用现在校对好的句子重新识别说话人。\n\n· 文字、时间、断句、谁说了哪一句都不会变\n· 你已经确认的名字不会变，只会用现在的句子刷新它们的声纹\n· 只有“自动识别”的结果可能变化\n· 做完可以点“撤销”回到原样\n\n需要几十秒，继续吗？")) return;
+  const active = document.activeElement;
+  if (active && active.isContentEditable) active.blur();
+  await S.pending;
+  const btn = $("#btn-reid");
+  try {
+    const res = await busy(btn, "识别中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/reidentify`, {}));
+    S.cur = res.data;
+    rerenderUtterances([]);
+    const box = $("#reid-body");
+    box.replaceChildren();
+    const label = n => (S.cur.speakers[n] ? S.cur.speakers[n].display : n);
+    if (res.changes.length) {
+      box.append(el("h3", { text: "自动识别结果有变化" }));
+      for (const c of res.changes) {
+        const was = c.from || "未识别", now = c.to ? c.to : (c.suggestion ? `未识别（可能是 ${c.suggestion}）` : "未识别");
+        box.append(el("div", { class: "recent", text: `${S.cur.speakers[c.speaker] ? "说话人 " + c.speaker.slice(1) : c.speaker}：${was} → ${now}${c.score != null ? `（相似度 ${c.score}）` : ""}` }));
+      }
+    } else box.append(el("p", { class: "muted", text: "自动识别的结果没有变化。" }));
+    const weak = res.warnings.filter(w => !w.ok);
+    box.append(el("h3", { text: "已确认的名字，和声纹库对一下" }));
+    if (!res.warnings.length) box.append(el("p", { class: "muted small", text: "声纹库里还没有这些人在别的录音里的声纹，没法对照。" }));
+    for (const w of res.warnings) box.append(el("div", { class: "recent", text: `${w.ok ? "✔" : "⚠"} ${label(w.speaker)}：与声纹库里的“${w.name}”相似度 ${w.score}${w.ok ? "" : "，偏低，请确认这位说话人的名字对不对、句子有没有分错人"}` }));
+    if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, true);
+    $("#dlg-reid").showModal();
+  } catch (e) { toast(e.message, true); }
+}
+
 function refreshToggles() {
   if (!S.cur) return;
   refreshHistory();
@@ -924,6 +954,7 @@ function init() {
   $("#btn-coach").addEventListener("click", () => showNote("coach", false));
   $("#notes-lang").addEventListener("change", renderNoteButtons);
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
+  $("#btn-reid").addEventListener("click", reidentify);
   $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));
   document.addEventListener("keydown", ev => {

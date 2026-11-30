@@ -34,13 +34,15 @@ def out_dir_for(src: Path, cfg) -> Path:
     return Path(cfg["output_dir"]) / f"{mtime:%Y-%m-%d_%H%M}_{T.sanitize_name(src.stem)[:40]}_{rid}"
 
 
-def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg) -> dict:
-    """用声纹库给未确认的说话人自动命名（已人工确认的不动）"""
-    npz = out_dir / "embeddings.npz"
-    if not npz.exists():
-        return data
-    with np.load(npz) as z:
-        clusters = {k: z[k] for k in z.files}
+def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg, clusters=None) -> dict:
+    """用声纹库给未确认的说话人自动命名（已人工确认的不动）。
+    clusters 不传时读 out_dir 里存的 embeddings.npz；重新识别时传入刚按现有句子算出的声纹。"""
+    if clusters is None:
+        npz = out_dir / "embeddings.npz"
+        if not npz.exists():
+            return data
+        with np.load(npz) as z:
+            clusters = {k: z[k] for k in z.files}
     # 被合并掉的说话人不能因为声纹文件里还有它而“复活”
     clusters = {k: v for k, v in clusters.items()
                 if k in data["speakers"] and not data["speakers"][k].get("confirmed")}
@@ -57,6 +59,71 @@ def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg) -> dict:
         elif spk in best:
             m.update(suggestion=best[spk][0], suggestion_score=round(best[spk][1], 3))
     return data
+
+
+def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
+    """按“现在”的句子（校对、合并、拆分、改人之后）重新提取声纹，并重新识别说话人。
+
+    只做计算，不写任何文件、不改 data：文字、时间、断句、谁说了哪一句都不变。
+    返回计划 plan，由 apply_reidentification 落实：
+      speakers   新的说话人信息（只有“未确认”的说话人的自动识别结果会变，已确认的名字不动）
+      clusters   每位说话人新的声纹
+      refresh    已确认的说话人：用新声纹替换声纹库里这条录音的旧声纹（纠正之前标错句子留下的污染）
+      changes    自动识别结果的变化
+      warnings   已确认的名字，但声纹和声纹库里同名的人不太像"""
+    import copy
+    from .voiceprint import extract_cluster_embeddings, score
+    out_dir = Path(out_dir)
+    src = next((c for c in (Path(data.get("source", "")), out_dir / data.get("audio", "audio.m4a")) if c.is_file()), None)
+    if src is None:
+        raise FileNotFoundError("找不到这条录音的音频（原文件和播放副本都已经不在了），没法重新提取声纹")
+    with tempfile.TemporaryDirectory() as td:
+        wav_path = Path(td) / "audio.wav"
+        progress("转码音频…")
+        to_wav(src, wav_path)
+        wav = load_wav(wav_path)
+        progress("按现在的句子重新提取声纹…")
+        clusters = extract_cluster_embeddings(get_embedder(cfg), wav, data["utterances"])
+    if not clusters:
+        raise ValueError("没有足够长的发言，提取不出声纹")
+    model = cfg["embedding_model"]
+    db = VoiceDB(cfg["db_path"])
+    key = str(out_dir.resolve())
+    probe = {"speakers": copy.deepcopy(data["speakers"]), "embedding_model": model}
+    apply_identification(out_dir, probe, db, cfg, clusters=clusters)
+    changes = []
+    for spk, new in probe["speakers"].items():
+        old = data["speakers"].get(spk, {})
+        if new.get("confirmed"):
+            continue
+        if (old.get("name"), old.get("suggestion")) != (new.get("name"), new.get("suggestion")):
+            changes.append({"speaker": spk, "from": old.get("name") or old.get("suggestion"),
+                            "to": new.get("name"), "suggestion": new.get("suggestion"),
+                            "score": new.get("score", new.get("suggestion_score"))})
+    profiles = db.profiles(model, exclude_source=key)
+    threshold = db.threshold(cfg)
+    refresh, warnings = {}, []
+    for spk, meta in data["speakers"].items():
+        if meta.get("confirmed") and meta.get("name") and spk in clusters:
+            refresh[spk] = meta["name"]
+            if meta["name"] in profiles:
+                sc = score(clusters[spk], profiles[meta["name"]])
+                warnings.append({"speaker": spk, "name": meta["name"], "score": round(sc, 3), "ok": sc >= threshold})
+    return {"speakers": probe["speakers"], "model": model, "clusters": clusters, "refresh": refresh,
+            "changes": changes, "warnings": warnings}
+
+
+def apply_reidentification(out_dir: Path, plan: dict, cfg) -> None:
+    """落实 reidentify_current 的计划：更新声纹库里已确认说话人的声纹，并保存新的 embeddings.npz"""
+    out_dir = Path(out_dir)
+    db = VoiceDB(cfg["db_path"])
+    key = str(out_dir.resolve())
+    for spk, name in plan["refresh"].items():
+        db.add(name, plan["clusters"][spk], plan["model"], key, spk)
+    npz = out_dir / "embeddings.npz"
+    if npz.exists() and not (out_dir / "embeddings.npz.bak").exists():
+        shutil.copy2(npz, out_dir / "embeddings.npz.bak")   # 转写当时的声纹留一份
+    np.savez(npz, **plan["clusters"])
 
 
 def process(src, cfg, backend=None, language=None, num_speakers=None, min_speakers=None,

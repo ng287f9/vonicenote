@@ -91,6 +91,89 @@ def merge_adjacent(utts: list, max_gap: float = 1.0) -> list:
     return out
 
 
+# ---------------------------------------------------------------- 断句修正
+_SENT_END = re.compile(r"[。！？!?…\.]['\")”’）)]*\s*$")
+FRAG_MAX_UNITS = 6        # 碎片：不超过 6 个汉字，或 3 个英文词
+FRAG_MAX_GAP = 3.0        # 碎片和相邻句同一个人说、间隔不超过 3 秒才并
+ISLAND_MAX_UNITS = 4      # “孤岛”：夹在同一个人两段话中间、很短的另一个人的几个词
+ISLAND_MAX_SECONDS = 1.2
+ISLAND_MAX_GAP = 1.5
+
+
+def text_units(text: str) -> int:
+    """说话量的粗略单位：一个汉字算 1，一个英文词算 2"""
+    return len(re.findall(r"[\u4e00-\u9fff]", text)) + 2 * len(_LATIN_WORD.findall(text))
+
+
+def merge_fragments(utts: list) -> list:
+    """修正断句：少数几个词被单独断成一句的情况。
+
+    1. 孤岛：A 说到一半，中间被判成 B 的一两个词，后面又是 A（且 A 前一句没说完）→ 三段并成 A 的一句
+    2. 碎片：同一个人说的几个词，被停顿断开 → 并进前一句（前一句没说完时），
+       或并进后一句（碎片本身没说完时）
+    句末有标点的短句（“好的。”“Yes.”）是真正的短句，不动。"""
+    out = [dict(u) for u in utts]
+    i = 1
+    while i < len(out) - 1:
+        a, b, c = out[i - 1], out[i], out[i + 1]
+        if (a["speaker"] == c["speaker"] != b["speaker"] and text_units(b["text"]) <= ISLAND_MAX_UNITS
+                and b["end"] - b["start"] <= ISLAND_MAX_SECONDS and not _SENT_END.search(a["text"])
+                and b["start"] - a["end"] <= ISLAND_MAX_GAP and c["start"] - b["end"] <= ISLAND_MAX_GAP):
+            a["end"] = c["end"]
+            a["text"] = join_text(join_text(a["text"], b["text"]), c["text"])
+            del out[i:i + 2]
+        else:
+            i += 1
+    i = 0
+    while i < len(out):
+        u = out[i]
+        prev = out[i - 1] if i > 0 else None
+        nxt = out[i + 1] if i + 1 < len(out) else None
+        if text_units(u["text"]) <= FRAG_MAX_UNITS:
+            if (prev and prev["speaker"] == u["speaker"] and u["start"] - prev["end"] <= FRAG_MAX_GAP
+                    and not _SENT_END.search(prev["text"])):
+                prev["end"] = u["end"]
+                prev["text"] = join_text(prev["text"], u["text"])
+                del out[i]
+                continue
+            if (nxt and nxt["speaker"] == u["speaker"] and nxt["start"] - u["end"] <= FRAG_MAX_GAP
+                    and not _SENT_END.search(u["text"])):
+                nxt["start"] = u["start"]
+                nxt["text"] = join_text(u["text"], nxt["text"])
+                del out[i]
+                continue
+        i += 1
+    return out
+
+
+# ---------------------------------------------------------------- 句子编号
+def ensure_ids(data: dict) -> bool:
+    """给每句话一个不会变的编号 id。合并 / 拆分之后句子的位置会变，摘要里的引用靠 id 找回原话。
+    老转写稿没有 id 时，用当时的位置编号（和老摘要里的引用一致）。返回是否有改动。"""
+    utts = data["utterances"]
+    changed = False
+    used = {u["id"] for u in utts if isinstance(u.get("id"), int)}
+    nxt = max(used | {len(utts) - 1}) + 1 if used else len(utts)
+    for i, u in enumerate(utts):
+        if not isinstance(u.get("id"), int):
+            if i not in used:
+                u["id"] = i
+                used.add(i)
+            else:
+                u["id"] = nxt
+                nxt += 1
+            changed = True
+    return changed
+
+
+def utt_index_by_id(data: dict, uid):
+    """按 id 找第几句（合并掉的句子 id 记在 aliases 里，也能找到）。找不到返回 None"""
+    for i, u in enumerate(data["utterances"]):
+        if u.get("id") == uid or uid in u.get("aliases", ()):
+            return i
+    return None
+
+
 def display_name(data: dict, spk: str) -> str:
     meta = data.get("speakers", {}).get(spk, {})
     return meta.get("name") or f"说话人 {spk[1:]}"

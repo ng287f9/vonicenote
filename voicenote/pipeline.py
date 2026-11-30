@@ -87,6 +87,8 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
             raise ValueError(f"未知后端：{backend}")
 
         utts = T.merge_adjacent(T.normalize_speakers(utts))
+        if cfg.get("smooth_fragments", True):
+            utts = T.merge_fragments(utts)  # 少数几个词被单独断成一句的，并回去
         utts = learning.apply_to_utterances(cfg, utts)  # 套用你之前改出来的词条
         if recorded is None:
             recorded = datetime.datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")
@@ -97,6 +99,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
             "embedding_model": cfg["embedding_model"], "utterances": utts,
             "speakers": {s: {} for s in dict.fromkeys(u["speaker"] for u in utts)},
         }
+        T.ensure_ids(data)
         out_dir.mkdir(parents=True, exist_ok=True)
 
         progress("提取声纹…")

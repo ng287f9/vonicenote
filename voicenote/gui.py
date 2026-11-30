@@ -315,6 +315,14 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("需要 text 或 speaker_name")
         self._json(res)
 
+    def h_structure(self, q, tid, idx, op):
+        body, cfg = self._body_json(), C.load_config()
+        if op == "merge":
+            res = store.merge_with_previous(cfg, tid, int(idx))
+        else:
+            res = store.split_utterance(cfg, tid, int(idx), body.get("left"), body.get("right"))
+        self._json(res)
+
     def h_title(self, q, tid):
         body = self._body_json()
         self._json(store.rename_title(C.load_config(), tid, body.get("title")))
@@ -410,6 +418,7 @@ ROUTES = [
     ("PATCH", r"/api/transcripts/([^/]+)/speaker", Handler.h_speaker),
     ("PATCH", r"/api/transcripts/([^/]+)/utterance/(\d+)", Handler.h_utterance),
     ("POST", r"/api/transcripts/([^/]+)/(summary|coach)", Handler.h_generate),
+    ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge)", Handler.h_structure),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
     ("GET", r"/api/transcripts/([^/]+)/audio", Handler.h_audio),

@@ -74,12 +74,42 @@
   <div id="viewer" hidden>
     <header class="viewer-head">
       <h2 id="v-title" contenteditable="true" spellcheck="false" title="点击修改录音名称，回车保存"></h2>
-      <div id="v-speakers" class="chips"></div>
+      <div class="head-row">
+        <div id="v-speakers" class="chips"></div>
+        <div class="toggles">
+          <button id="tg-utts" class="toggle" type="button" title="收起 / 展开转录校对"></button>
+          <button id="tg-summary" class="toggle" type="button" hidden title="收起 / 展开会议摘要"></button>
+          <button id="tg-coach" class="toggle" type="button" hidden title="收起 / 展开教练"></button>
+        </div>
+      </div>
       <audio id="audio" controls preload="metadata"></audio>
       <div id="v-noaudio" class="muted small" hidden>没有可播放的音频（原文件已不在，或格式浏览器不支持）</div>
     </header>
-    <button id="utts-toggle" class="ghost" type="button"></button>
     <div id="utts"></div>
+    <section class="note-panel" id="panel-summary" data-kind="summary" hidden>
+      <div class="note-bar">
+        <strong class="note-name"></strong>
+        <span class="note-stale warn small" hidden>转写稿在生成之后又改过，建议重新生成</span>
+        <span class="spacer"></span>
+        <button class="ghost note-regen" type="button">重新生成</button>
+        <button class="ghost note-copy" type="button">复制 Markdown</button>
+        <a class="ghost btn note-download" href="#">下载 .md</a>
+        <button class="ghost note-fold" type="button">收起</button>
+      </div>
+      <article class="note-view md"></article>
+    </section>
+    <section class="note-panel" id="panel-coach" data-kind="coach" hidden>
+      <div class="note-bar">
+        <strong class="note-name"></strong>
+        <span class="note-stale warn small" hidden>转写稿在生成之后又改过，建议重新生成</span>
+        <span class="spacer"></span>
+        <button class="ghost note-regen" type="button">重新生成</button>
+        <button class="ghost note-copy" type="button">复制 Markdown</button>
+        <a class="ghost btn note-download" href="#">下载 .md</a>
+        <button class="ghost note-fold" type="button">收起</button>
+      </div>
+      <article class="note-view md"></article>
+    </section>
     <footer id="actions">
       <div class="action-row">
         <div class="action-group">
@@ -94,17 +124,6 @@
             <select id="me"></select>
           </label>
         </div>
-      </div>
-      <div id="note-box" hidden>
-        <div id="note-bar">
-          <strong id="note-name"></strong>
-          <span id="note-stale" class="warn small" hidden>转写稿在生成之后又改过，建议重新生成</span>
-          <span class="spacer"></span>
-          <button id="note-regen" class="ghost">重新生成</button>
-          <button id="note-copy" class="ghost">复制 Markdown</button>
-          <a id="note-download" class="ghost btn" href="#">下载 .md</a>
-        </div>
-        <article id="note-view" class="md"></article>
       </div>
     </footer>
   </div>

@@ -31,19 +31,33 @@ def _dirs(cfg, target, all_=False):
     return [p]
 
 
-def _assign(out_dir: Path, data: dict, spk: str, name: str, db: VoiceDB):
+def _assign(out_dir: Path, data: dict, spk: str, name: str, db: VoiceDB, merge=None) -> bool:
+    """把说话人 spk 标为 name。返回是否真的改了。
+
+    本稿里已有同名的另一位说话人时，合并后无法再分开，所以默认拒绝；
+    merge=True 表示确认合并，merge 是函数则现场询问。"""
     name = T.sanitize_name(name)  # 声纹库、转写稿用同一个规范化后的名字
+    other = T.find_same_name(data, spk, name)
+    if other:
+        if not (merge() if callable(merge) else bool(merge)):
+            print(f"  ✖ 本稿里已有说话人 {other} 叫“{T.display_name(data, other)}”（{T.speaker_status(data, other)}）。"
+                  f"合并后两人的发言无法再分开，所以没有改动。")
+            return False
+        name = T.display_name(data, other)  # 沿用已有的写法
     npz = out_dir / "embeddings.npz"
     clusters = dict(np.load(npz)) if npz.exists() else {}
     if spk in clusters:
         db.add(name, clusters[spk], data["embedding_model"], str(Path(out_dir).resolve()), spk)
     else:
-        print(f"  ⚠️ {spk} 没有声纹数据（发言太短），只修改名字，不存入声纹库")
+        print(f"  ⚠ {spk} 没有声纹数据（发言太短），只修改名字，不存入声纹库")
     m = data["speakers"].setdefault(spk, {})
     m.clear()
     m.update(name=name, confirmed=True)
-    if T.merge_same_name_speakers(data):
-        print(f"  ℹ️ 本稿里已有同名的说话人，已合并成一个“{name}”")
+    if other:
+        keep, old = sorted((spk, other), key=T.speaker_order)
+        T.merge_speakers(data, old, keep)
+        print(f"  ℹ 已合并成一个“{name}”")
+    return True
 
 
 def cmd_transcribe(cfg, a):
@@ -63,7 +77,10 @@ def _label_interactive(cfg, out_dir: Path):
     if known:
         print("声纹库已有：" + "、".join(known))
     print("操作：输入姓名=标记/纠正 · 回车=确认自动结果(或跳过) · p=播放片段 · -=跳过 · q=保存并退出\n")
-    for spk in sorted(data["speakers"], key=lambda s: int(s[1:])):
+    ask = lambda: input("  已有同名的说话人，合并后无法再分开。合并吗？[y/N] ").strip().lower() == "y"
+    for spk in sorted(data["speakers"], key=T.speaker_order):
+        if spk not in data["speakers"]:   # 前面确认合并时被并掉了
+            continue
         utts = sorted((u for u in data["utterances"] if u["speaker"] == spk),
                       key=lambda u: u["end"] - u["start"], reverse=True)
         total = sum(u["end"] - u["start"] for u in utts)
@@ -88,12 +105,13 @@ def _label_interactive(cfg, out_dir: Path):
             if ans == "":
                 m = data["speakers"][spk]
                 if m.get("name") and not m.get("confirmed"):
-                    _assign(out_dir, data, spk, m["name"], db)
-                    print(f"  ✔ 已确认为 {m['name']}（声纹库已加强）")
+                    if _assign(out_dir, data, spk, m["name"], db, merge=ask):
+                        print(f"  ✔ 已确认为 {m['name']}（声纹库已加强）")
                 break
-            _assign(out_dir, data, spk, ans, db)
-            print(f"  ✔ {spk} → {ans}（已存入声纹库）")
-            break
+            if _assign(out_dir, data, spk, ans, db, merge=ask):
+                print(f"  ✔ {spk} → {ans}（已存入声纹库）")
+                break
+            # 没改成：留在这位说话人，让你换一个名字重新输入
     T.save(out_dir, data)
     print(f"已保存：{out_dir / 'transcript.md'}")
 
@@ -106,7 +124,8 @@ def cmd_label(cfg, a):
         spk = a.speaker.upper() if a.speaker.upper().startswith("S") else f"S{a.speaker}"
         if spk not in data["speakers"]:
             raise SystemExit(f"没有说话人 {spk}，可选：{', '.join(data['speakers'])}")
-        _assign(out_dir, data, spk, a.name, db)
+        if not _assign(out_dir, data, spk, a.name, db, merge=a.merge):
+            raise SystemExit("已取消，没有改动。确实要合并的话，加上 --merge")
         T.save(out_dir, data)
         print(f"✔ {spk} → {a.name}")
     else:
@@ -291,6 +310,7 @@ def main(argv=None):
     p.add_argument("target", nargs="?", default="last", help="转写目录（默认最近一次）")
     p.add_argument("speaker", nargs="?", help="如 S1")
     p.add_argument("name", nargs="?", help="姓名")
+    p.add_argument("--merge", action="store_true", help="新名字和本稿里另一位说话人相同时，确认合并成一个人")
     p.set_defaults(fn=cmd_label)
 
     p = sub.add_parser("reidentify", help="用最新声纹库重新识别（不会改动已确认的）")

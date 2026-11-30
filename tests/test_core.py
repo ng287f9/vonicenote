@@ -82,8 +82,13 @@ data = T.load(d2)
 assert data["speakers"]["S2"]["name"] == "Klaus" and data["speakers"]["S1"]["confirmed"]
 assert "Klaus" in (d2 / "transcript.md").read_text()
 
-# 纠正：把 S4 错标成 Klaus 再改回 Priya，声纹库不应残留错误数据
-cli.main(["label", str(d2), "S4", "Klaus"]); cli.main(["label", str(d2), "S4", "Priya"])
+# 纠正：把 S4 错标成已有的 Klaus —— 会并掉 S4 且无法再分开，所以必须被拒绝，声纹库也不能被动
+try:
+    cli.main(["label", str(d2), "S4", "Klaus"]); raise AssertionError("同名应被拒绝")
+except SystemExit:
+    pass
+assert T.load(d2)["speakers"]["S4"]["name"] == "Priya"
+cli.main(["label", str(d2), "S4", "Priya"])
 db = VoiceDB(cfg["db_path"])
 assert all(not (src.endswith(d2.name) and spk == "S4" and n == "Klaus") for n, src, spk, _ in db.rows(cfg["embedding_model"]))
 print(db.people())

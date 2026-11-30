@@ -32,7 +32,7 @@ async function api(method, url, body, raw) {
   const text = await r.text();
   let data = null;
   try { data = JSON.parse(text); } catch (_) { /* 不是 JSON（比如 md 文本） */ }
-  if (!r.ok) throw new Error((data && data.error) || text || r.statusText);
+  if (!r.ok) { const err = new Error((data && data.error) || text || r.statusText); err.data = data; throw err; }
   return data !== null ? data : text;
 }
 
@@ -408,23 +408,26 @@ function openPopover(anchor, ctx) {
   const input = el("input", { type: "text", list: "names", maxlength: "60", placeholder: "输入或选择名字", value: ctx.index === undefined ? (cur.name || "") : "" });
   const scopeAll = el("input", { type: "radio", name: "scope", value: "all", checked: true });
   const scopeOne = el("input", { type: "radio", name: "scope", value: "one" });
-  const submit = async () => {
+  const submit = async (merge = false) => {
     const name = input.value.trim();
     if (!name) { input.focus(); return; }
     const one = ctx.index !== undefined && scopeOne.checked;
     try {
       const res = one
         ? await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${ctx.index}`, { speaker_name: name })
-        : await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/speaker`, { speaker: ctx.speaker, name });
+        : await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/speaker`, { speaker: ctx.speaker, name, merge });
       S.cur = res.data;
       closePopover();
       const y = $("#main").scrollTop;
       renderChips(); renderUtterances(); renderMe(); updateNoteStale();
       $("#main").scrollTop = y;
       toast(one ? `这一句已改为 ${name}`
-        : `已改为 ${name}` + (res.merged_into ? "（并入了同名的说话人）" : "") + (res.voiceprint_saved ? "，声纹已存入声纹库" : ""));
+        : `已改为 ${res.data.speakers[res.merged_into || ctx.speaker].display}` + (res.merged_into ? "（并入了同名的说话人）" : "") + (res.voiceprint_saved ? "，声纹已存入声纹库" : ""));
       refreshTranscripts();
-    } catch (e) { toast(e.message, true); }
+    } catch (e) {
+      if (e.data && e.data.conflict) askMerge(anchor, ctx, name, e.data.conflict, submit);
+      else toast(e.message, true);
+    }
   };
   input.addEventListener("keydown", ev => { if (ev.key === "Enter") submit(); else if (ev.key === "Escape") closePopover(); });
   pop.append(
@@ -436,7 +439,7 @@ function openPopover(anchor, ctx) {
       el("label", { class: "radio" }, scopeOne, " 只改这一句")),
     el("div", { class: "row" },
       el("button", { class: "ghost", onclick: closePopover }, "取消"),
-      el("button", { class: "primary", onclick: submit }, "确定")));
+      el("button", { class: "primary", onclick: () => submit() }, "确定")));
   pop.hidden = false;
   const r = anchor.getBoundingClientRect();
   const h = pop.offsetHeight;
@@ -444,6 +447,19 @@ function openPopover(anchor, ctx) {
   pop.style.top = `${r.bottom + 6 + h > window.innerHeight ? Math.max(8, r.top - h - 6) : r.bottom + 6}px`;
   input.focus();
   input.select();
+}
+
+// 新名字已经是本稿里的另一位说话人：合并后两个人的发言再也分不开，所以先问清楚，默认不合并
+function askMerge(anchor, ctx, name, c, submit) {
+  const pop = $("#popover");
+  const cur = S.cur.speakers[ctx.speaker];
+  pop.replaceChildren(
+    el("div", { text: `本稿里已经有「${c.name}」（${c.confirmed ? "已确认" : "只是自动识别"}）。` }),
+    el("p", { class: "small muted", text: `合并后，「${cur.display}」的所有发言会归到「${c.name}」名下，而且以后分不开了。` +
+      (c.confirmed ? "" : `如果是点错了名字，请换一个名字；如果只是某一句说错了人，请用“只改这一句”。`) }),
+    el("div", { class: "row" },
+      el("button", { class: "ghost", onclick: () => openPopover(anchor, ctx) }, "改用其他名字"),
+      el("button", { class: "primary", onclick: () => submit(true) }, "合并成一个人")));
 }
 
 document.addEventListener("mousedown", ev => {

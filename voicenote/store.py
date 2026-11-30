@@ -58,6 +58,7 @@ def get(cfg, tid: str) -> dict:
     data = T.load(d)
     data["id"] = d.name
     data["has_audio"] = audio_path(d, data) is not None
+    data.setdefault("languages", T.detect_languages(data["utterances"]))
     for s in data["speakers"]:
         data["speakers"][s]["display"] = T.display_name(data, s)
     return data
@@ -199,6 +200,24 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         T.save(d, data)
         pairs = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
     return {"data": get(cfg, tid), "learned": [[p["wrong"], p["right"]] for p in pairs]}
+
+
+def rename_title(cfg, tid: str, title: str) -> dict:
+    """修改录音名称（只改显示名，不动 iCloud 里的原文件）"""
+    if not isinstance(title, str):
+        raise ValueError("名称必须是文字")
+    title = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", title)).strip()
+    if not title:
+        raise ValueError("录音名称不能为空")
+    if len(title) > 120:
+        raise ValueError("录音名称太长（最多 120 字）")
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        if data.get("title") != title:
+            data["title"] = title  # 不影响内容，所以不增加 rev，已生成的摘要不会被标为过期
+            T.save(d, data)
+    return {"data": get(cfg, tid)}
 
 
 def _utt(data: dict, index) -> dict:

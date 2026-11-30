@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 
 const S = {
   recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
-  selfName: "", notesLang: "zh", stopAt: null, shown: null, doneJobs: null, playingIdx: -1,
+  selfName: "", notesLang: "zh", stopAt: null, shown: null, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false,
 };
 
 // ------------------------------------------------------------------ 工具
@@ -196,7 +196,7 @@ async function openTranscript(id) {
   try {
     const res = await api("GET", `/api/transcripts/${enc(id)}`);
     S.cur = res.data; S.notes = res.notes; S.people = res.people; S.selfName = res.self_name;
-    S.shown = null; S.stopAt = null; S.playingIdx = -1;
+    S.shown = null; S.stopAt = null; S.playingIdx = -1; S.collapsed = false;
     $("#notes-lang").value = res.notes_language;
     S.notesLang = res.notes_language;
     renderViewer();
@@ -210,7 +210,6 @@ function renderViewer() {
   $("#welcome").hidden = true;
   $("#viewer").hidden = false;
   $("#v-title").textContent = d.title;
-  $("#v-meta").textContent = [fmtDate(d.recorded), fmtDur(d.duration), d.backend, d.language || "-"].join(" · ");
   const audio = $("#audio");
   audio.hidden = !d.has_audio;
   $("#v-noaudio").hidden = d.has_audio;
@@ -220,6 +219,29 @@ function renderViewer() {
   renderMe();
   renderNoteButtons();
   $("#note-box").hidden = true;
+  setCollapsed(false);
+  $("#viewer").classList.remove("has-note");
+}
+
+function setCollapsed(on) {
+  S.collapsed = on;
+  $("#viewer").classList.toggle("collapsed", on);
+  const n = S.cur ? S.cur.utterances.length : 0;
+  $("#utts-toggle").textContent = on ? `▸ 展开转录校对（${n} 句）` : "▾ 收起转录校对";
+}
+
+async function saveTitle(node) {
+  const orig = node.dataset.orig ?? S.cur.title;
+  const title = node.textContent.replace(/\s+/g, " ").trim();
+  if (title === orig) { node.textContent = orig; return; }
+  if (!title) { node.textContent = orig; toast("录音名称不能为空", true); return; }
+  try {
+    const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/title`, { title });
+    S.cur = res.data;
+    node.textContent = S.cur.title;
+    toast("录音名称已修改");
+    refreshTranscripts();
+  } catch (e) { node.textContent = orig; toast(e.message, true); }
 }
 
 function renderChips() {
@@ -262,12 +284,15 @@ function utterRow(u, i) {
     document.execCommand("insertText", false, t);
   });
   txt.addEventListener("blur", () => saveText(i, txt));
-  return el("div", { class: "utt", id: `u${i}` },
+  const row = el("div", { class: "utt", id: `u${i}` },
     el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
     el("span", { class: "ts", text: fmtDur(u.start) }),
     txt,
     el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }));
+  // 点一句话（空白处或文字）：播放进度条跳到这句话的开头，不改变播放/暂停状态
+  row.addEventListener("click", ev => { if (!ev.target.closest("button")) seekToUtt(i); });
+  return row;
 }
 
 function updateMark(i) {
@@ -352,30 +377,63 @@ document.addEventListener("mousedown", ev => {
   if (!pop.hidden && !pop.contains(ev.target) && !ev.target.closest(".who, .chip")) closePopover();
 });
 
-// ------------------------------------------------------------------ 播放
+// ------------------------------------------------------------------ 播放与进度同步
+function seekToUtt(i) {
+  if (!S.cur.has_audio) return;
+  const audio = $("#audio");
+  S.seekFromRow = true;      // 这次跳转是从转录发起的，不需要再把转录滚到中间
+  S.stopAt = null;
+  audio.currentTime = S.cur.utterances[i].start;
+  setPlaying(i, false);
+}
+
 function playUtt(i) {
   const audio = $("#audio");
-  const u = S.cur.utterances[i];
-  audio.currentTime = u.start;
-  S.stopAt = u.end;
+  seekToUtt(i);
+  S.stopAt = S.cur.utterances[i].end;
   audio.play().catch(e => toast(`无法播放：${e.message}`, true));
+}
+
+function seekToTime(sec, play) {
+  const audio = $("#audio");
+  S.stopAt = null;
+  audio.currentTime = sec;
+  if (play) audio.play().catch(e => toast(`无法播放：${e.message}`, true));
+}
+
+// 时间 t 对应的句子：最后一个开头不晚于 t 的句子（句子之间的空隙算前一句）
+function utteranceAt(t) {
+  const us = S.cur.utterances;
+  let idx = 0;
+  for (let k = 0; k < us.length; k++) { if (us[k].start <= t + 0.05) idx = k; else break; }
+  return idx;
+}
+
+function setPlaying(idx, scroll) {
+  if (idx === S.playingIdx && !scroll) return;
+  if (S.playingIdx >= 0) $(`#u${S.playingIdx}`)?.classList.remove("playing");
+  S.playingIdx = idx;
+  const row = idx >= 0 ? $(`#u${idx}`) : null;
+  row?.classList.add("playing");
+  if (scroll) row?.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 
 function initPlayer() {
   const audio = $("#audio");
   audio.addEventListener("pause", () => { S.stopAt = null; });
   audio.addEventListener("timeupdate", () => {
-    if (!S.cur) return;
+    if (!S.cur || !S.cur.utterances.length) return;
     const t = audio.currentTime;
     if (S.stopAt !== null && t >= S.stopAt) { audio.pause(); S.stopAt = null; }
-    const us = S.cur.utterances;
-    let idx = -1;
-    for (let k = 0; k < us.length; k++) { if (us[k].start <= t && t < us[k].end) { idx = k; break; } }
-    if (idx !== S.playingIdx) {
-      if (S.playingIdx >= 0) $(`#u${S.playingIdx}`)?.classList.remove("playing");
-      S.playingIdx = idx;
-      if (idx >= 0) { const row = $(`#u${idx}`); row?.classList.add("playing"); if (!audio.paused) row?.scrollIntoView({ block: "nearest" }); }
-    }
+    const idx = utteranceAt(t);
+    if (idx !== S.playingIdx) setPlaying(idx, !audio.paused);  // 播放时转录跟着走
+  });
+  // 在进度条上点一下或拖动：转录跳到对应位置
+  audio.addEventListener("seeked", () => {
+    if (!S.cur || !S.cur.utterances.length) return;
+    const fromRow = S.seekFromRow;
+    S.seekFromRow = false;
+    setPlaying(utteranceAt(audio.currentTime), !fromRow);
   });
 }
 
@@ -387,22 +445,18 @@ function renderMe() {
   const prev = sel.value;
   sel.replaceChildren();
   const names = [...new Set(speakerIds().map(id => S.cur.speakers[id].display))];
+  sel.append(el("option", { value: "", text: "请选择…" }));
   for (const n of names) sel.append(el("option", { value: n, text: n }));
-  const counts = {};
-  for (const u of S.cur.utterances) counts[u.speaker] = (counts[u.speaker] || 0) + u.text.length;
-  const most = names.slice().sort((a, b) => {
-    const len = n => speakerIds().filter(id => S.cur.speakers[id].display === n).reduce((s, id) => s + (counts[id] || 0), 0);
-    return len(b) - len(a);
-  })[0];
-  sel.value = names.includes(prev) ? prev : names.includes(S.selfName) ? S.selfName : most;
+  // 默认只分析“我”（设置里的“我的名字”）；录音里没有这个人，就让你自己选，不去猜
+  sel.value = names.includes(prev) ? prev : names.includes(S.selfName) ? S.selfName : "";
 }
+
+const noteKey = (kind, lang) => kind === "coach" ? "coach" : `summary.${lang}`;
 
 function renderNoteButtons() {
   const lang = $("#notes-lang").value;
-  for (const kind of ["summary", "coach"]) {
-    const has = S.notes[`${kind}.${lang}`];
-    $(`#btn-${kind}`).textContent = KIND_LABEL[kind] + (has ? " ✓" : "");
-  }
+  $("#btn-summary").textContent = "会议摘要" + (S.notes[noteKey("summary", lang)] ? " ✓" : "");
+  $("#btn-coach").textContent = "教练" + (S.notes.coach ? " ✓" : "");
 }
 
 function noteStale(key) {
@@ -412,69 +466,147 @@ function noteStale(key) {
 
 function updateNoteStale() {
   for (const k of Object.keys(S.notes)) S.notes[k].stale = noteStale(k);
-  if (S.shown) $("#note-stale").hidden = !noteStale(`${S.shown.kind}.${S.shown.lang}`);
+  if (S.shown) $("#note-stale").hidden = !noteStale(noteKey(S.shown.kind, S.shown.lang));
 }
 
 async function showNote(kind, force) {
   const lang = $("#notes-lang").value;
-  const key = `${kind}.${lang}`;
+  const key = noteKey(kind, lang);
   const btn = $(`#btn-${kind}`);
+  const base = `/api/transcripts/${enc(S.cur.id)}`;
+  const me = $("#me").value;
+  if (kind === "coach" && !me) { toast("请先在“分析谁的发言”里选择一位说话人", true); return; }
   try {
-    let md;
+    let note;
     if (!force && S.notes[key]) {
-      md = await api("GET", `/api/transcripts/${enc(S.cur.id)}/note/${kind}/${lang}`);
+      note = await api("GET", `${base}/note/${kind}${kind === "summary" ? "/" + lang : ""}`);
     } else {
-      const body = { language: lang };
-      if (kind === "coach") body.me = $("#me").value;
-      const res = await busy(btn, "生成中，请稍候…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/${kind}`, body));
-      md = res.markdown;
-      S.notes = res.notes;
-      if (kind === "coach") S.selfName = body.me;
+      const body = kind === "summary" ? { language: lang } : { me };
+      note = await busy(btn, "生成中，请稍候…", async () => {
+        const res = await api("POST", `${base}/${kind}`, body);
+        S.notes = res.notes;
+        if (kind === "coach") S.selfName = me;
+        return res;
+      });
     }
-    S.shown = { kind, lang, md };
+    S.shown = { kind, lang, md: note.markdown, refs: note.refs || {} };
     $("#note-box").hidden = false;
-    $("#note-name").textContent = `${KIND_LABEL[kind]} · ${lang === "zh" ? "中文" : "English"}`;
-    $("#note-view").replaceChildren(renderMd(md));
-    $("#note-download").href = `/api/transcripts/${enc(S.cur.id)}/note/${kind}/${lang}?download=1`;
+    $("#viewer").classList.add("has-note");
+    setCollapsed(true);                      // 看摘要 / 教练时，把转录校对收起来，腾出整个页面
+    $("#note-name").textContent = kind === "summary" ? `会议摘要 · ${lang === "zh" ? "中文" : "English"}` : `教练 · ${me}`;
+    $("#note-view").replaceChildren(renderMd(note.markdown, S.shown.refs));
+    $("#note-download").href = `${base}/note/${kind}${kind === "summary" ? "/" + lang : ""}?download=1`;
     updateNoteStale();
     renderNoteButtons();
-    $("#note-box").scrollIntoView({ block: "nearest" });
+    $("#main").scrollTo({ top: 0 });
   } catch (e) { toast(e.message, true); }
 }
 
-function inline(text) {
+// ---- 圆圈数字（引用）：①–⑳ ㉑–㉟ ㊱–㊿，更大的写成 ⟨51⟩
+function refNumber(ch) {
+  const c = ch.codePointAt(0);
+  if (c >= 0x2460 && c <= 0x2473) return c - 0x245F;
+  if (c >= 0x3251 && c <= 0x325F) return c - 0x3251 + 21;
+  if (c >= 0x32B1 && c <= 0x32BF) return c - 0x32B1 + 36;
+  const m = ch.match(/^⟨(\d+)⟩$/);
+  return m ? parseInt(m[1], 10) : 0;
+}
+
+function refNode(ch, refs) {
+  const n = refNumber(ch);
+  const idx = refs[String(n)];
+  const node = el("span", { class: "ref", "data-n": n, tabindex: "0", text: ch });
+  if (idx === undefined) node.classList.add("dead");
+  else node.dataset.idx = idx;
+  return node;
+}
+
+function inline(text, refs) {
   const out = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  const re = /(\*\*[^*]+\*\*|`[^`]+`|[\u2460-\u2473\u3251-\u325F\u32B1-\u32BF]|⟨\d+⟩)/g;
   let last = 0, m;
   while ((m = re.exec(text))) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    out.push(m[0].startsWith("**") ? el("strong", { text: m[0].slice(2, -2) }) : el("code", { text: m[0].slice(1, -1) }));
-    last = m.index + m[0].length;
+    const t = m[0];
+    if (t.startsWith("**")) out.push(el("strong", { text: t.slice(2, -2) }));
+    else if (t.startsWith("`")) {
+      const inner = t.slice(1, -1);
+      const tm = inner.match(/^\[(\d\d):(\d\d):(\d\d)\]$/);   // 教练里的时间：点一下跳到那一刻
+      out.push(tm ? el("a", { class: "time", href: "#", "data-sec": +tm[1] * 3600 + +tm[2] * 60 + +tm[3], text: inner }) : el("code", { text: inner }));
+    } else out.push(refNode(t, refs));
+    last = m.index + t.length;
   }
   if (last < text.length) out.push(text.slice(last));
   return out;
 }
 
-function renderMd(md) {
+const SECTION_CLASS = ["s1", "s2", "s3", "s4", "s5"];
+
+function renderMd(md, refs = {}) {
   const root = document.createDocumentFragment();
-  let list = null;
+  let box = root, list = null, secs = 0, afterH1 = false;
+  const add = node => { box.append(node); };
   const item = (cls, ...kids) => {
-    if (!list) { list = el("ul"); root.append(list); }
+    if (!list) { list = el("ul"); add(list); }
     list.append(el("li", { class: cls }, ...kids));
   };
   for (const raw of md.split("\n")) {
     const line = raw.replace(/\s+$/, "");
     let m;
     if (!line.trim()) { list = null; continue; }
-    if ((m = line.match(/^(#{1,3})\s+(.*)$/))) { list = null; root.append(el("h" + m[1].length, {}, inline(m[2]))); }
-    else if (/^---+$/.test(line)) { list = null; root.append(el("hr")); }
-    else if ((m = line.match(/^>\s?(.*)$/))) { list = null; root.append(el("blockquote", {}, inline(m[1]))); }
-    else if ((m = line.match(/^- \[( |x)\]\s+(.*)$/))) item("task", el("input", { type: "checkbox", disabled: true, checked: m[1] === "x" }), " ", inline(m[2]));
-    else if ((m = line.match(/^[-*]\s+(.*)$/))) item("", inline(m[1]));
-    else if ((m = line.match(/^_(.+)_$/))) { list = null; root.append(el("p", { class: "muted small", text: m[1] })); }
-    else { list = null; root.append(el("p", {}, inline(line))); }
+    if ((m = line.match(/^(#{1,3})\s+(.*)$/))) {
+      list = null;
+      const level = m[1].length;
+      if (level === 2) {
+        if (/^(引用原文|Sources)$/.test(m[2].trim())) break;   // 原文清单在文件里；界面里用鼠标悬停看
+        box = el("section", { class: "sec " + SECTION_CLASS[secs++ % SECTION_CLASS.length] });
+        root.append(box);
+      }
+      add(el("h" + level, {}, inline(m[2], refs)));
+      afterH1 = level === 1;
+    }
+    else if (/^---+$/.test(line)) { list = null; box = root; add(el("hr")); }
+    else if ((m = line.match(/^>\s?(.*)$/))) {
+      list = null;
+      add(el("blockquote", { class: afterH1 ? "meta" : "callout" }, inline(m[1], refs)));
+      afterH1 = false;
+    }
+    else if ((m = line.match(/^- \[( |x)\]\s+(.*)$/))) item("task", el("input", { type: "checkbox", disabled: true, checked: m[1] === "x" }), " ", inline(m[2], refs));
+    else if ((m = line.match(/^[-*]\s+(.*)$/))) item("", inline(m[1], refs));
+    else if ((m = line.match(/^\*\*(.+)\*\*$/))) { list = null; add(el("h4", {}, inline(m[1], refs))); }
+    else if ((m = line.match(/^_(.+)_$/))) { list = null; box = root; add(el("p", { class: "muted small", text: m[1] })); }
+    else { list = null; add(el("p", {}, inline(line, refs))); }
   }
   return root;
+}
+
+// 圆圈数字：鼠标放上去显示对应的转写原话；点一下播放那一句
+function initRefs() {
+  const tip = $("#reftip");
+  const view = $("#note-view");
+  const find = ev => ev.target.closest(".ref");
+  view.addEventListener("mouseover", ev => {
+    const r = find(ev);
+    if (!r || !S.cur) return;
+    const u = r.dataset.idx !== undefined ? S.cur.utterances[+r.dataset.idx] : null;
+    tip.replaceChildren();
+    if (!u) tip.append(el("div", { class: "muted", text: "找不到对应的原话" }));
+    else tip.append(
+      el("div", { class: "tip-head" }, el("strong", { style: `color:${colorOf(u.speaker)}`, text: S.cur.speakers[u.speaker]?.display || u.speaker }), el("span", { class: "muted", text: `  ${fmtDur(u.start)}` })),
+      el("div", { text: u.text }));
+    tip.hidden = false;
+    const b = r.getBoundingClientRect();
+    const h = tip.offsetHeight;
+    tip.style.left = `${Math.max(8, Math.min(b.left, window.innerWidth - tip.offsetWidth - 8))}px`;
+    tip.style.top = `${b.bottom + 8 + h > window.innerHeight ? Math.max(8, b.top - h - 8) : b.bottom + 8}px`;
+  });
+  view.addEventListener("mouseout", ev => { if (find(ev)) tip.hidden = true; });
+  view.addEventListener("click", ev => {
+    const r = find(ev);
+    if (r && r.dataset.idx !== undefined && S.cur.has_audio) { playUtt(+r.dataset.idx); return; }
+    const t = ev.target.closest("a.time");
+    if (t) { ev.preventDefault(); if (S.cur.has_audio) seekToTime(+t.dataset.sec, true); }
+  });
 }
 
 async function copyNote() {
@@ -607,6 +739,18 @@ function init() {
   $("#btn-summary").addEventListener("click", () => showNote("summary", false));
   $("#btn-coach").addEventListener("click", () => showNote("coach", false));
   $("#notes-lang").addEventListener("change", renderNoteButtons);
+  $("#utts-toggle").addEventListener("click", () => {
+    setCollapsed(!S.collapsed);
+    if (!S.collapsed) (S.playingIdx >= 0 ? $(`#u${S.playingIdx}`) : $("#utts")).scrollIntoView({ block: "center" });  // 展开后直接看到转录
+  });
+  const title = $("#v-title");
+  title.addEventListener("focus", () => { title.dataset.orig = title.textContent; });
+  title.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); title.blur(); }
+    else if (ev.key === "Escape") { title.textContent = title.dataset.orig; title.blur(); }
+  });
+  title.addEventListener("blur", () => saveTitle(title));
+  initRefs();
   $("#note-regen").addEventListener("click", () => S.shown && showNote(S.shown.kind, true));
   $("#note-copy").addEventListener("click", copyNote);
   initPlayer();

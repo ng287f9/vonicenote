@@ -155,7 +155,7 @@ def assign_words(words: list, turns: list, max_gap: float = 1.0) -> list:
 
 
 def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
-                     num_speakers=None, min_speakers=None, max_speakers=None):
+                     num_speakers=None, min_speakers=None, max_speakers=None, initial_prompt=None):
     from faster_whisper import WhisperModel
 
     print(f"  · 本地转写（{cfg['whisper_model']}）…")
@@ -167,6 +167,8 @@ def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
         _WHISPER_CACHE[wkey] = model
     kw = dict(language=None if language == "auto" else language, word_timestamps=True,
               vad_filter=True, beam_size=5)
+    if initial_prompt:  # 学到的术语和人名，让 Whisper 一开始就倾向写对
+        kw["initial_prompt"] = initial_prompt
     try:  # faster-whisper ≥1.1：逐段识别语言，适合中英混说
         segments, info = model.transcribe(str(wav_path), multilingual=(language == "auto"), **kw)
     except TypeError:

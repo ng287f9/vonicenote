@@ -1,0 +1,303 @@
+"""从你的修改中学习。
+
+你在界面里改说话人、改文字，都会被记下来，分三层保存在 learning_dir（默认 ~/VoiceNotes/learning）：
+
+1. corrections.jsonl   每次修改一行，只追加不改写，是原始记录（改前、改后、哪段录音、谁说的）
+2. glossary.json       从文字修改里提炼出来的“错 → 对”词条、常用术语、常出现的人名
+3. 声纹库              改说话人时，该说话人的声纹同时写入声纹库（见 store.py）
+
+学到的东西怎么用：
+- 词条出现达到 auto_apply_min_count 次后，新转写稿会自动套用（词条可在界面里关闭或删除）
+- 术语作为 initial_prompt 交给本地 Whisper，让它一开始就倾向写对
+- 术语和人名写进摘要 / 教练的提示词，让大模型拼写一致
+"""
+import datetime
+import difflib
+import json
+import re
+import threading
+from pathlib import Path
+
+from .transcript import CJK, join_text, write_atomic
+
+_LOCK = threading.RLock()
+
+# 一个“词”：英文单词（含 can't / node.js / e-mail）、单个汉字、或单个其他符号
+_TOKEN = re.compile(r"[A-Za-z0-9]+(?:['’.\-][A-Za-z0-9]+)*|[\u4e00-\u9fff]|\S")
+_WORDLIKE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+
+# 常见英文功能词：把 “the → a” 这类依赖上下文的改动学成全局词条会出大问题
+_STOPWORDS = set("""a an the and or but if so is are was were be been am to of in on at for with by as from
+it its this that these those i me my you your he she we they them his her our their not no yes do did does
+have has had will would can could should just then than there here what which who when where how very
+""".split())
+
+MAX_PAIR_CHARS = 40
+MAX_TOKENS_WRONG = 6
+MAX_TOKENS_RIGHT = 8
+
+
+def _now() -> str:
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+def _dir(cfg) -> Path:
+    d = Path(cfg["learning_dir"])
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _empty_glossary() -> dict:
+    return {"rules": [], "terms": {}, "people": {},
+            "stats": {"text_edit": 0, "speaker_rename": 0, "speaker_reassign": 0}}
+
+
+def _load(cfg) -> dict:
+    p = Path(cfg["learning_dir"]) / "glossary.json"
+    g = _empty_glossary()
+    if p.exists():
+        try:
+            g.update(json.loads(p.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            pass  # 文件损坏时从空词表开始；原始记录 corrections.jsonl 仍在
+    return g
+
+
+def _save(cfg, g: dict) -> None:
+    write_atomic(_dir(cfg) / "glossary.json", json.dumps(g, ensure_ascii=False, indent=2))
+
+
+def log_event(cfg, kind: str, **fields) -> None:
+    line = json.dumps({"ts": _now(), "type": kind, **fields}, ensure_ascii=False)
+    with _LOCK, open(_dir(cfg) / "corrections.jsonl", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+# ---------------------------------------------------------------- 从改动里提炼词条
+def _tokens(text: str) -> list:
+    return _TOKEN.findall(text)
+
+
+def _join(tokens: list) -> str:
+    out = ""
+    for t in tokens:
+        out = join_text(out, t)
+    return out
+
+
+def mine_pairs(before: str, after: str) -> list:
+    """比较改前改后，返回 [{"wrong","right","core_wrong","core_right"}]。
+
+    只取“一小段换成另一小段”的改动，忽略纯增删和带标点的改动。
+    如果被换掉的只有一个词（或一个汉字），会带上紧挨着的一个没改动的词作上下文
+    （Cloud → Claude 学成 “Cloud Code → Claude Code”），避免把普通词全局替换。
+    core_* 是不带上下文的核心部分，用来识别“又改回去”和提取术语。"""
+    a, b = _tokens(before), _tokens(after)
+    ops = difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    pairs = []
+    for k, (op, i1, i2, j1, j2) in enumerate(ops):
+        if op != "replace":
+            continue
+        wa, wb = a[i1:i2], b[j1:j2]
+        if len(wa) > MAX_TOKENS_WRONG or len(wb) > MAX_TOKENS_RIGHT:
+            continue
+        if not all(_WORDLIKE.match(t) for t in wa + wb):  # 含标点的改动不学
+            continue
+        core_wrong, core_right = _join(wa), _join(wb)
+        if core_wrong == core_right:
+            continue
+        if len(wa) == 1 and not CJK.search(core_wrong) and core_wrong.lower() in _STOPWORDS:
+            continue  # the → a 这类语法层面的改动依赖上下文，不学成词条
+        pre, post = [], []
+        if len(wa) == 1:
+            nxt = ops[k + 1] if k + 1 < len(ops) else None
+            prv = ops[k - 1] if k > 0 else None
+            if nxt and nxt[0] == "equal" and _WORDLIKE.match(a[i2]):
+                post = [a[i2]]
+            elif prv and prv[0] == "equal" and _WORDLIKE.match(a[i1 - 1]):
+                pre = [a[i1 - 1]]
+        wrong, right = _join(pre + wa + post), _join(pre + wb + post)
+        if len(wrong) > MAX_PAIR_CHARS or len(right) > MAX_PAIR_CHARS:
+            continue
+        pairs.append({"wrong": wrong, "right": right, "core_wrong": core_wrong, "core_right": core_right})
+    return pairs
+
+
+def _valid_wrong(w: str) -> bool:
+    """哪些“错词”可以安全地全局替换"""
+    if CJK.search(w):
+        return len(w) >= 2
+    return len(w) >= 2 and w.lower() not in _STOPWORDS
+
+
+def _is_term(t: str) -> bool:
+    return len(t) >= 2 and t.lower() not in _STOPWORDS
+
+
+def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str) -> list:
+    """记录一次文字修改并更新词表。返回本次提炼出的词条 [{"wrong","right",…}]"""
+    pairs = mine_pairs(before, after)
+    with _LOCK:
+        log_event(cfg, "text_edit", transcript=transcript_id, index=index, speaker=speaker,
+                  before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs])
+        g = _load(cfg)
+        g["stats"]["text_edit"] = g["stats"].get("text_edit", 0) + 1
+        now = _now()
+        for pr in pairs:
+            # 用户把某条词条的结果又改回去了：说明那条词条不可靠，关掉
+            for r in g["rules"]:
+                if (r.get("enabled", True) and r.get("core_wrong") == pr["core_right"]
+                        and r.get("core_right") == pr["core_wrong"]):
+                    r["enabled"] = False
+                    r["reverted"] = True
+            rule = next((r for r in g["rules"] if r["wrong"] == pr["wrong"] and r["right"] == pr["right"]), None)
+            if rule is None:
+                rule = {"wrong": pr["wrong"], "right": pr["right"], "core_wrong": pr["core_wrong"],
+                        "core_right": pr["core_right"], "count": 0, "enabled": True, "first": now}
+                g["rules"].append(rule)
+            rule["count"] += 1
+            rule["last"] = now
+            if _is_term(pr["core_right"]):
+                g["terms"][pr["core_right"]] = g["terms"].get(pr["core_right"], 0) + 1
+        _save(cfg, g)
+    return pairs
+
+
+def learn_speaker(cfg, kind: str, **fields) -> None:
+    """kind: speaker_rename（整个说话人改名）| speaker_reassign（只改某一句）"""
+    with _LOCK:
+        log_event(cfg, kind, **fields)
+        g = _load(cfg)
+        g["stats"][kind] = g["stats"].get(kind, 0) + 1
+        name = fields.get("to")
+        if name:
+            g["people"][name] = g["people"].get(name, 0) + 1
+        _save(cfg, g)
+
+
+# ---------------------------------------------------------------- 套用词条
+def _active_rules(cfg, g: dict) -> list:
+    need = int(cfg.get("auto_apply_min_count", 2))
+    rules = [r for r in g["rules"]
+             if r.get("enabled", True) and r["count"] >= need and _valid_wrong(r["wrong"])]
+    return sorted(rules, key=lambda r: -len(r["wrong"]))
+
+
+def _pattern(wrong: str):
+    if CJK.search(wrong):
+        return re.compile(re.escape(wrong))
+    body = r"\s+".join(re.escape(w) for w in wrong.split())
+    return re.compile(r"(?<![A-Za-z0-9])" + body + r"(?![A-Za-z0-9])")
+
+
+def apply_rules(cfg, text: str, glossary: dict = None) -> tuple:
+    """返回 (新文本, [(错, 对)…])。一遍扫描、互不重叠，不会出现 a→b 又 b→c 的连锁替换"""
+    g = glossary if glossary is not None else _load(cfg)
+    hits = []
+    for r in _active_rules(cfg, g):
+        for m in _pattern(r["wrong"]).finditer(text):
+            hits.append((m.start(), m.end(), r["right"], r["wrong"]))
+    hits.sort(key=lambda h: (h[0], -(h[1] - h[0])))
+    out, pos, applied = [], 0, []
+    for s, e, right, wrong in hits:
+        if s < pos:
+            continue
+        out.append(text[pos:s])
+        out.append(right)
+        applied.append((wrong, right))
+        pos = e
+    out.append(text[pos:])
+    return "".join(out), applied
+
+
+def apply_to_utterances(cfg, utts: list) -> list:
+    """给新转写稿套用学到的词条。被改动的句子保留 asr（原始识别结果）和 auto_fixed（用了哪些词条）"""
+    g = _load(cfg)
+    if not _active_rules(cfg, g):
+        return utts
+    for u in utts:
+        new, applied = apply_rules(cfg, u["text"], g)
+        if applied:
+            u["asr"] = u["text"]
+            u["text"] = new
+            u["auto_fixed"] = [list(p) for p in applied]
+    return utts
+
+
+# ---------------------------------------------------------------- 提供给转写和大模型的上下文
+def top_terms(cfg, limit=40) -> list:
+    g = _load(cfg)
+    return [t for t, _ in sorted(g["terms"].items(), key=lambda kv: -kv[1])[:limit]]
+
+
+def initial_prompt(cfg, max_chars=200) -> str:
+    """给本地 Whisper 的 initial_prompt：列出常用术语和人名，让它倾向写对"""
+    g = _load(cfg)
+    words = [t for t, _ in sorted(g["terms"].items(), key=lambda kv: -kv[1])]
+    words += [p for p, _ in sorted(g["people"].items(), key=lambda kv: -kv[1])]
+    out, used = [], 0
+    for w in dict.fromkeys(words):
+        if used + len(w) + 2 > max_chars:
+            break
+        out.append(w)
+        used += len(w) + 2
+    return ", ".join(out)
+
+
+def llm_context(cfg) -> dict:
+    g = _load(cfg)
+    return {"terms": top_terms(cfg, 40),
+            "people": [p for p, _ in sorted(g["people"].items(), key=lambda kv: -kv[1])[:20]]}
+
+
+# ---------------------------------------------------------------- 给界面看的
+def snapshot(cfg) -> dict:
+    with _LOCK:
+        g = _load(cfg)
+        active = {(r["wrong"], r["right"]) for r in _active_rules(cfg, g)}
+        rules = sorted(g["rules"], key=lambda r: (-r["count"], r["wrong"]))
+        recent = []
+        p = Path(cfg["learning_dir"]) / "corrections.jsonl"
+        if p.exists():
+            for line in p.read_text(encoding="utf-8").splitlines()[-30:]:
+                try:
+                    recent.append(json.loads(line))
+                except ValueError:
+                    pass
+    return {
+        "rules": [{**r, "active": (r["wrong"], r["right"]) in active} for r in rules],
+        "terms": sorted(g["terms"].items(), key=lambda kv: -kv[1])[:50],
+        "people": sorted(g["people"].items(), key=lambda kv: -kv[1])[:50],
+        "stats": g["stats"],
+        "min_count": int(cfg.get("auto_apply_min_count", 2)),
+        "recent": list(reversed(recent)),
+    }
+
+
+def rule_action(cfg, action: str, wrong: str, right: str, enabled: bool = None) -> None:
+    """action: toggle | delete | add（手动添加的词条立即生效）"""
+    with _LOCK:
+        g = _load(cfg)
+        rule = next((r for r in g["rules"] if r["wrong"] == wrong and r["right"] == right), None)
+        if action == "add":
+            if not wrong.strip() or not right.strip() or wrong == right:
+                raise ValueError("请填写不同的“错误写法”和“正确写法”")
+            if not _valid_wrong(wrong.strip()):
+                raise ValueError("这个“错误写法”太常见或太短，全局替换会误伤，不能添加")
+            if rule is None:
+                rule = {"wrong": wrong.strip(), "right": right.strip(), "count": 0, "first": _now()}
+                g["rules"].append(rule)
+            rule["count"] = max(rule["count"], int(cfg.get("auto_apply_min_count", 2)))
+            rule["enabled"] = True
+            rule["manual"] = True
+            g["terms"].setdefault(right.strip(), 1)
+        elif rule is None:
+            raise KeyError("词条不存在")
+        elif action == "toggle":
+            rule["enabled"] = bool(enabled)
+            rule.pop("reverted", None)
+        elif action == "delete":
+            g["rules"].remove(rule)
+        else:
+            raise ValueError(f"未知操作：{action}")
+        _save(cfg, g)

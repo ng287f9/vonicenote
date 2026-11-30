@@ -5,7 +5,8 @@ import numpy as np
 
 tmp = Path(tempfile.mkdtemp())
 os.environ["VOICENOTE_CONFIG"] = str(tmp / "cfg.json")
-(tmp / "cfg.json").write_text(json.dumps({"output_dir": str(tmp/"out"), "db_path": str(tmp/"db.sqlite")}))
+(tmp / "cfg.json").write_text(json.dumps({"output_dir": str(tmp/"out"), "db_path": str(tmp/"db.sqlite"),
+                                          "learning_dir": str(tmp/"learning"), "upload_dir": str(tmp/"uploads")}))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from voicenote import pipeline, backends, cli, transcript as T
@@ -43,7 +44,7 @@ def make_audio(path, script):
     wavf.unlink()
 
 def fake_local(script, labels):
-    def f(wav_path, wav, cfg, language, *a):
+    def f(wav_path, wav, cfg, language, *a, **kw):
         utts, t = [], 0.0
         for (who, dur) in script:
             utts.append({"speaker": labels[who], "start": t, "end": t + dur, "text": f"hello from {who} 你好"})
@@ -109,22 +110,27 @@ utts = backends.assign_words([(0, .5, " Hi"), (.5, 1, " there"), (1.2, 1.6, "你
 assert [u["text"] for u in utts] == ["Hi there", "你好"], utts
 print("ALL TESTS PASSED")
 
-# ---------------- 第二部分：sync / mine / 导出音频 / 发音接口 / MCP
+# ---------------- 第二部分：录音库 / mine / 导出音频 / 发音接口 / 网页里的编辑与学习
 memo = tmp / "memos"; memo.mkdir()
 cfg["watch_dir"] = str(memo)
-from voicenote import sync as S
-S.STATE = tmp / "processed.json"
+from voicenote import library as LB
 old = memo / "old.m4a"; make_audio(old, [("Glenn", 3)])
-todo, syncing = S.pending(cfg)            # 首次运行：旧录音标为已处理
-assert todo == [] and syncing == []
 new = memo / "new.m4a"; s4 = [("Glenn", 6), ("Priya", 5), ("Glenn", 4)]
 make_audio(new, s4)
-todo, syncing = S.pending(cfg); assert syncing == [new]
-import time as _t; os.utime(new, (_t.time() - 120, _t.time() - 120))
+res = LB.scan(cfg, mark_seen=True)
+assert len(res["items"]) == 2 and all(i["state"] == "syncing" for i in res["items"]), res   # 刚写入：视为仍在同步
+import time as _t
+for f in (old, new):
+    os.utime(f, (_t.time() - 120, _t.time() - 120))
+res = LB.scan(cfg)
+assert all(i["state"] == "ready" and not i["is_new"] and not i["transcript_id"] for i in res["items"]), res
+item = next(i for i in res["items"] if i["name"] == "new.m4a")
 pipeline.transcribe_local = fake_local(s4, {"Glenn": "X", "Priya": "Y"})
-r = S.sync(cfg); print(r)
-assert len(r["processed"]) == 1 and S.pending(cfg) == ([], [])
-d4 = Path(r["processed"][0])
+d4 = pipeline.process(item["path"], cfg, backend="local", title="周会", recorded="2026-11-30T10:00:00")
+assert pipeline.process(item["path"], cfg, backend="local") == d4           # 同一录音永远是同一目录
+assert (d4 / "transcript.json.bak").exists()
+res = LB.scan(cfg)
+assert next(i for i in res["items"] if i["name"] == "new.m4a")["transcript_id"] == d4.name
 from voicenote.speech import my_speech, export_speaker_audio
 mine = my_speech(T.load(d4), "Glenn")
 assert len(mine) == 2 and mine[1]["context"].startswith("Priya"), mine
@@ -145,33 +151,13 @@ P.PROVIDERS["fake"] = FakeAssessor
 res = P.assess_speaker(d4, T.load(d4), "Glenn", {**cfg, "pronunciation_provider": "fake"})
 assert res["overall"]["accuracy"] == 75 and res["issues"][0] == {"word": "hello", "count": 2, "avg_accuracy": 40.0}
 
-# MCP：真实启动 stdio 服务并调用工具
-import asyncio
-async def mcp_test():
-    try:
-        from mcp.client.stdio import stdio_client, StdioServerParameters
-        from mcp import ClientSession
-    except ImportError:
-        from mcp.client.stdio import stdio_client, StdioServerParameters
-        from mcp.client.session import ClientSession
-    (tmp / "cfg.json").write_text(json.dumps({"output_dir": str(tmp/"out"), "db_path": str(tmp/"db.sqlite"), "self_name": "Glenn"}))
-    params = StdioServerParameters(command=sys.executable, args=["-m", "voicenote.mcp_server"],
-                                   env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
-    async with stdio_client(params) as (r, w):
-        async with ClientSession(r, w) as s:
-            await s.initialize()
-            tools = sorted(t.name for t in (await s.list_tools()).tools)
-            print("MCP 工具：", tools)
-            def text(res): return "".join(getattr(c, "text", "") for c in res.content)
-            lt = text(await s.call_tool("list_transcripts", {"limit": 10}))
-            assert "new" in lt
-            ms = text(await s.call_tool("get_my_speech", {"transcript_id": d4.name}))
-            assert "Glenn" in ms and "Priya" in ms
-            lb = text(await s.call_tool("label_speaker", {"transcript_id": d4.name, "speaker": "S2", "name": "Priya"}))
-            assert '"voiceprint_saved"' in lb or "voiceprint_saved" in lb
-            ap = text(await s.call_tool("assess_pronunciation", {"transcript_id": d4.name}))
-            assert "false" in ap.lower(), ap
-            return tools
-tools = asyncio.run(mcp_test())
-assert len(tools) == 9
+# 网页里的编辑：改说话人（存声纹）、改文字（被学习）
+from voicenote import store, learning
+r = store.rename_speaker(cfg, d4.name, "S2", "Priya")
+assert r["voiceprint_saved"] and T.load(d4)["speakers"]["S2"]["confirmed"]
+assert ("Priya", ) in [(n,) for n, _, _ in VoiceDB(cfg["db_path"]).people()]
+for i in range(2):
+    store.edit_utterance(cfg, d4.name, 0, f"hello from Glenn {i}")   # 随便改一下
+store.edit_utterance(cfg, d4.name, 0, "hello from Glenn 你好")
+assert T.load(d4)["rev"] >= 3 and learning.snapshot(cfg)["stats"]["text_edit"] >= 3
 print("ALL TESTS PASSED (part 2)")

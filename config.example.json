@@ -19,9 +19,19 @@
   "match_threshold": 0.55,
   "output_dir": "~/VoiceNotes/transcripts",
   "db_path": "~/VoiceNotes/voiceprints.sqlite",
+  "learning_dir": "~/VoiceNotes/learning",
+  "upload_dir": "~/VoiceNotes/uploads",
   "watch_dir": "",
 
   "self_name": "Glenn",
+  "notes_language": "zh",
+
+  "llm_provider": "anthropic",
+  "llm_model": "claude-sonnet-4-5",
+  "llm_api_key": "",
+  "llm_base_url": "",
+
+  "auto_apply_min_count": 2,
   "pronunciation_provider": "none",
   "pronunciation": {}
 }

@@ -18,6 +18,15 @@ def to_wav(src, dst) -> None:
     )
 
 
+def to_playback(src, dst) -> None:
+    """网页播放用的小体积副本（单声道 AAC，约 20MB/小时），iCloud 里的原文件被清理后仍能回听"""
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "24000",
+         "-c:a", "aac", "-b:a", "48k", "-movflags", "+faststart", str(dst)],
+        check=True,
+    )
+
+
 def load_wav(path) -> np.ndarray:
     with wave.open(str(path), "rb") as w:
         assert w.getframerate() == SR and w.getnchannels() == 1 and w.getsampwidth() == 2

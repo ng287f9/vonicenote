@@ -5,7 +5,7 @@
   1. 写一个继承 PronunciationAssessor 的类，实现 assess_segment()
   2. 在 PROVIDERS 里注册
   3. 在 config.json 设置 "pronunciation_provider" 和 "pronunciation" 参数
-CLI（voicenote pronounce）和 MCP 工具（assess_pronunciation）无需改动。
+CLI（voicenote pronounce）无需改动。
 
 统一输出格式（pronunciation.json）：
 {

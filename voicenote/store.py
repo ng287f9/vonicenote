@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 
 from . import history as H
-from . import learning, llm, proofread
+from . import learning, llm, proofread, tidy
 from . import transcript as T
 
 _LOCK = threading.RLock()
@@ -262,14 +262,16 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         u["edited"] = True
         u.pop("auto_fixed", None)  # 用户已经亲自确认过这句话
         u.pop("llm_fixed", None)
+        u.pop("llm_tidy", None)
         if reverted:
             learning.reject_fix(cfg, original=text, corrected=before, transcript_id=d.name)
-            learned = {"pairs": [], "acronyms": []}
+            learned = {"pairs": [], "acronyms": [], "deleted": []}
         else:
             learned = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
         _commit(d, data, f"修改第 {index + 1} 句的文字", snap, learned=learned)
     in_pairs = {p["core_right"] for p in learned["pairs"]}
-    notes = [f"{p['wrong']} → {p['right']}" for p in learned["pairs"]] + [f"术语 {a}" for a in learned["acronyms"] if a not in in_pairs]
+    notes = [f"{p['wrong']} → {p['right']}" for p in learned["pairs"]] + [f"术语 {a}" for a in learned["acronyms"] if a not in in_pairs] \
+        + [f"删掉“{w}”" for w in learned.get("deleted", [])]
     return {"data": get(cfg, tid), "learned": notes, "rejected_fix": reverted}
 
 
@@ -406,6 +408,32 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
             "refs_by_speaker": {names(k): v for k, v in res["refs"].items()},
             "same": verdict["same"], "uncertain": len(verdict["uncertain"]),
             "short": len(res["short"] - locked), "checked": len(res["scores"])}
+
+
+def llm_tidy(cfg, tid: str) -> dict:
+    """用大模型整理口语：去掉语气词、停顿和思考时的重复，加标点，并按标点断句。
+
+    会改变断句（一句可能变成几句，只有语气词的短句会被删掉），所以只处理你没有亲手改过文字的句子；
+    每一句都检查过“只删不改”。整步可以撤销。"""
+    llm.check_configured(cfg)
+    with _LOCK:
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+    plans = tidy.run(cfg, data["utterances"], skip=lambda u: bool(u.get("edited")))   # 调用大模型很慢，期间不占着锁
+    with _LOCK:
+        data = T.load(d)
+        T.ensure_ids(data)
+        before = H.snapshot(data)
+        utts, st = tidy.apply(data["utterances"], plans)
+        if st["changed"] or st["removed"]:
+            data["utterances"] = utts
+            T.ensure_ids(data)
+            _drop_empty_speakers(data)
+            _commit(d, data, f"用大模型整理口语（{st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句）", before)
+            learning.log_event(cfg, "llm_tidy", transcript=d.name, **st)
+    examples = [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]
+    return {"data": get(cfg, tid), "stats": st, "examples": examples}
 
 
 def llm_proofread(cfg, tid: str) -> dict:

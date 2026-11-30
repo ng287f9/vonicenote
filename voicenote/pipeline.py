@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import learning, proofread
+from . import learning, proofread, tidy
 from . import transcript as T
 from .audio import SR, load_wav, to_playback, to_wav
 from .backends import transcribe_assemblyai, transcribe_deepgram, transcribe_local
@@ -214,6 +214,14 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
                     progress(f"大模型按学习记录修正了 {n} 句")
             except Exception as e:
                 progress(f"⚠️ 大模型核对失败（不影响转写）：{e}")
+        if cfg.get("llm_tidy", True) and cfg.get("llm_api_key"):
+            try:   # 去掉语气词、停顿和重复，加标点并按标点断句（只删不改，程序会检查）
+                utts, st = tidy.apply(utts, tidy.run(cfg, utts, progress=progress))
+                T.ensure_ids({"utterances": utts})
+                if st["changed"]:
+                    progress(f"大模型整理了 {st['changed']} 句：多断出 {st['split']} 句，整句删掉 {st['removed']} 句")
+            except Exception as e:
+                progress(f"⚠️ 大模型整理口语失败（不影响转写）：{e}")
         if recorded is None:
             recorded = datetime.datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")
         data = {

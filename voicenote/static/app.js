@@ -329,6 +329,12 @@ function markFor(u) {
   return null;
 }
 
+function smarkNode(u) {
+  if (u.spk_auto) return el("span", { class: "smark auto", title: `按声纹判定的（相似度 ${u.spk_auto.score}），原来是 ${S.cur.speakers[u.spk_auto.from]?.display || u.spk_auto.from}。对的话，选一下这个名字就算确认`, text: `≈${u.spk_auto.score}` });
+  if (u.spk_locked) return el("span", { class: "smark", title: "发言人已校对，会作为声纹参照", text: "✓" });
+  return el("span", { class: "smark" });
+}
+
 function utterRow(u, i) {
   const s = S.cur.speakers[u.speaker] || { display: u.speaker };
   const mk = markFor(u);
@@ -349,6 +355,7 @@ function utterRow(u, i) {
     el("button", { class: "play", title: S.cur.has_audio ? "播放这一句" : "没有可播放的音频", disabled: !S.cur.has_audio, onclick: () => playUtt(i) }, "▶"),
     el("button", { class: "who", style: `color:${colorOf(u.speaker)}`, title: "点击修改说话人", onclick: ev => openPopover(ev.currentTarget, { speaker: u.speaker, index: i }) }, s.display),
     el("span", { class: "ts", text: fmtDur(u.start) }),
+    smarkNode(u),
     txt,
     el("span", { class: "mark", title: mk ? mk.title : "", text: mk ? mk.text : "" }),
     el("span", { class: "row-actions" }, ...[
@@ -398,8 +405,8 @@ function openPopover(anchor, ctx) {
   const cur = S.cur.speakers[ctx.speaker];
   const names = [...new Set([...speakerIds().map(id => S.cur.speakers[id]).filter(s => s.name).map(s => s.display), ...S.people])];
   const input = el("input", { type: "text", list: "names", maxlength: "60", placeholder: "输入或选择名字", value: ctx.index === undefined ? (cur.name || "") : "" });
-  const scopeAll = el("input", { type: "radio", name: "scope", value: "all", checked: true });
-  const scopeOne = el("input", { type: "radio", name: "scope", value: "one" });
+  const scopeAll = el("input", { type: "radio", name: "scope", value: "all" });
+  const scopeOne = el("input", { type: "radio", name: "scope", value: "one", checked: true });   // 默认只改这一句，免得误改所有
   const submit = async (merge = false) => {
     const name = input.value.trim();
     if (!name) { input.focus(); return; }
@@ -427,8 +434,8 @@ function openPopover(anchor, ctx) {
     input,
     el("datalist", { id: "names" }, names.map(n => el("option", { value: n }))),
     ctx.index === undefined ? null : el("div", {},
-      el("label", { class: "radio" }, scopeAll, ` 改“${cur.display}”的所有发言`),
-      el("label", { class: "radio" }, scopeOne, " 只改这一句")),
+      el("label", { class: "radio" }, scopeOne, " 只改这一句（对的话，选原来的名字就是确认）"),
+      el("label", { class: "radio" }, scopeAll, ` 改“${cur.display}”的所有发言`)),
     el("div", { class: "row" },
       el("button", { class: "ghost", onclick: closePopover }, "取消"),
       el("button", { class: "primary", onclick: () => submit() }, "确定")));
@@ -584,6 +591,46 @@ async function stepHistory(kind) {
   } catch (e) { toast(e.message, true); }
 }
 
+// 手工校对前面几句的发言人，再用它们的声纹逐句判断其余句子是谁说的
+function openRest() {
+  const us = S.cur.utterances;
+  let lead = 0;
+  while (lead < us.length && us[lead].spk_locked) lead++;
+  $("#rest-total").textContent = us.length;
+  $("#rest-upto").max = us.length;
+  $("#rest-upto").value = lead || Math.min(20, us.length);
+  $("#dlg-rest").showModal();
+}
+
+async function identifyRest(ev) {
+  ev.preventDefault();
+  const upto = parseInt($("#rest-upto").value, 10);
+  if (!(upto >= 1)) { toast("请填写已校对到第几句", true); return; }
+  $("#dlg-rest").close();
+  const active = document.activeElement;
+  if (active && active.isContentEditable) active.blur();
+  await S.pending;
+  const btn = $("#btn-rest");
+  try {
+    const res = await busy(btn, "识别中，请稍候…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/identify-rest`, { upto }));
+    S.cur = res.data;
+    rerenderUtterances(res.changes.map(c => c.index));
+    $("#reid-title").textContent = "识别结果";
+    const box = $("#reid-body");
+    box.replaceChildren();
+    const refs = Object.entries(res.refs_by_speaker).map(([n, k]) => `${n} ${k} 句`).join("、");
+    box.append(el("p", { text: `参照：${res.references} 句已校对的句子（${refs}）。` }));
+    box.append(el("p", { text: `检查了 ${res.checked} 句：改了 ${res.changes.length} 句，${res.same} 句和原来一致，${res.uncertain} 句拿不准没有动` + (res.short ? `；另有 ${res.short} 句太短，没法判断。` : "。") }));
+    if (res.changes.length) {
+      box.append(el("h3", { text: "改动" }));
+      for (const c of res.changes.slice(0, 40)) box.append(el("div", { class: "recent", text: `第 ${c.index + 1} 句「${c.text}」：${c.from_name} → ${c.to_name}（相似度 ${c.score}）` }));
+      if (res.changes.length > 40) box.append(el("div", { class: "recent", text: `……还有 ${res.changes.length - 40} 句` }));
+      box.append(el("p", { class: "small muted", text: "改过的句子旁边标着 ≈相似度。不放心就点右上角“撤销”，整批退回；对的句子，选一下它的名字就算确认。" }));
+    }
+    $("#dlg-reid").showModal();
+  } catch (e) { toast(e.message, true); }
+}
+
 // 用现在校对好的句子重新提取声纹、重新识别说话人：文字和断句不变，已确认的名字不动，可以撤销
 async function reidentify() {
   if (!confirm("用现在校对好的句子重新识别说话人。\n\n· 文字、时间、断句、谁说了哪一句都不会变\n· 你已经确认的名字不会变，只会用现在的句子刷新它们的声纹\n· 只有“自动识别”的结果可能变化\n· 做完可以点“撤销”回到原样\n\n需要几十秒，继续吗？")) return;
@@ -610,6 +657,7 @@ async function reidentify() {
     if (!res.warnings.length) box.append(el("p", { class: "muted small", text: "声纹库里还没有这些人在别的录音里的声纹，没法对照。" }));
     for (const w of res.warnings) box.append(el("div", { class: "recent", text: `${w.ok ? "✔" : "⚠"} ${label(w.speaker)}：与声纹库里的“${w.name}”相似度 ${w.score}${w.ok ? "" : "，偏低，请确认这位说话人的名字对不对、句子有没有分错人"}` }));
     if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, true);
+    $("#reid-title").textContent = "重新识别声纹";
     $("#dlg-reid").showModal();
   } catch (e) { toast(e.message, true); }
 }
@@ -918,6 +966,7 @@ function renderLearn(L) {
         : ev.type === "speaker_rename" ? `改说话人：${ev.from} → ${ev.to}`
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
         : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
+        : ev.type === "sentence_identify" ? `按声纹识别其余句子：参照 ${ev.references} 句，改了 ${ev.changed} 句`
         : ev.type === "undo" ? `撤销：${ev.label}`
         : ev.type === "redo" ? `重做：${ev.label}`
         : ev.type === "utterance_split" ? `拆分句子：${cut(ev.left)} | ${cut(ev.right)}`
@@ -955,6 +1004,8 @@ function init() {
   $("#notes-lang").addEventListener("change", renderNoteButtons);
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
   $("#btn-reid").addEventListener("click", reidentify);
+  $("#btn-rest").addEventListener("click", openRest);
+  $("#rest-go").addEventListener("click", identifyRest);
   $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));
   document.addEventListener("keydown", ev => {

@@ -117,6 +117,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
     old = out_dir / "transcript.json"
     if old.exists():
         shutil.copy2(old, out_dir / "transcript.json.bak")
+    shutil.rmtree(out_dir / "history", ignore_errors=True)  # 重新转写之后，旧的撤销记录对不上了
     try:  # 网页播放用的小体积副本
         to_playback(src, out_dir / "audio.m4a")
         data["audio"] = "audio.m4a"

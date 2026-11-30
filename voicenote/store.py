@@ -1,12 +1,15 @@
-"""转写稿的读取与修改：改说话人、改文字。所有修改都会同时：
+"""转写稿的读取与修改：改说话人、改文字、合并 / 拆分 / 删除句子。所有修改都会同时：
+  0. 先把改之前的样子存进 history/，可以撤销、重做（history.py）
   1. 写回 transcript.json（并重新生成 .md / .txt），rev 加 1
   2. 记入学习记录（learning.py）
   3. 改说话人时，把该说话人的声纹存进声纹库，下次自动认出
 """
+import copy
 import re
 import threading
 from pathlib import Path
 
+from . import history as H
 from . import learning
 from . import transcript as T
 
@@ -72,6 +75,7 @@ def get(cfg, tid: str) -> dict:
         if moved:
             T.save(d, data)
     data["id"] = d.name
+    data["history"] = H.status(d)
     data["has_audio"] = audio_path(d, data) is not None
     data.setdefault("languages", T.detect_languages(data["utterances"]))
     for s in data["speakers"]:
@@ -126,6 +130,32 @@ def _bump(data: dict) -> None:
     data["rev"] = int(data.get("rev", 0)) + 1
 
 
+def _commit(d: Path, data: dict, label: str, before: dict, db=None, learned=None) -> None:
+    """保存一次修改：先记下“改之前的样子”（供撤销），再写文件。before 是修改之前取的快照"""
+    H.push(d, label, before, db=db, learned=learned)
+    _bump(data)
+    T.save(d, data)
+
+
+def _db_capture(cfg, pairs):
+    """声纹库里这些 (录音, 说话人) 现在的内容；没装声纹依赖时返回 None"""
+    try:
+        from .voiceprint import VoiceDB
+    except ImportError:
+        return None
+    return {"pairs": [list(p) for p in pairs], "rows": VoiceDB(cfg["db_path"]).export_rows(pairs)}
+
+
+def _db_apply(cfg, db) -> None:
+    if not db:
+        return
+    try:
+        from .voiceprint import VoiceDB
+    except ImportError:
+        return
+    VoiceDB(cfg["db_path"]).replace_rows([tuple(p) for p in db["pairs"]], db["rows"])
+
+
 def _clean_name(name) -> str:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("名字不能为空")
@@ -153,6 +183,9 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
         if other:
             new_name = T.display_name(data, other)   # 合并时沿用已有的写法（大小写、空格），声纹库里也不会多出一个“新”的人
         old_name = T.display_name(data, spk)
+        before = H.snapshot(data)
+        pairs = [(str(d.resolve()), spk)]
+        db_before = _db_capture(cfg, pairs) if (d / "embeddings.npz").exists() else None
         stored = save_voiceprint(cfg, d, data, spk, new_name)
         m = data["speakers"][spk]
         m.clear()
@@ -162,8 +195,7 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
             keep, old = sorted((spk, other), key=T.speaker_order)
             T.merge_speakers(data, old, keep)
             merged = keep
-        _bump(data)
-        T.save(d, data)
+        _commit(d, data, f"把「{old_name}」改名为「{new_name}」" + ("（合并成一个人）" if merged else ""), before, db=db_before)
         learning.learn_speaker(cfg, "speaker_rename", transcript=d.name, speaker=spk, **{"from": old_name},
                                to=new_name, merged_into=merged, voiceprint_saved=stored)
     return {"data": get(cfg, tid), "voiceprint_saved": stored, "merged_into": merged}
@@ -185,14 +217,14 @@ def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
         if spk is None and sum(1 for x in data["utterances"] if x["speaker"] == old_spk) == 1:
             # 这位说话人只有这一句话：直接给他起名，比“新建一个再删掉旧的”更合理，声纹也跟着走
             return rename_speaker(cfg, tid, old_spk, new_name)
+        before = H.snapshot(data)
         if spk is None:
             spk = _next_speaker_id(data)
             data["speakers"][spk] = {"name": new_name, "confirmed": True}
         u["speaker"] = spk
         if not any(x["speaker"] == old_spk for x in data["utterances"]):
             del data["speakers"][old_spk]  # 原说话人已经没有发言了
-        _bump(data)
-        T.save(d, data)
+        _commit(d, data, f"第 {index + 1} 句的说话人改为「{new_name}」", before)
         learning.learn_speaker(cfg, "speaker_reassign", transcript=d.name, index=index,
                                **{"from": old_name}, to=new_name, text=u["text"][:200])
     return {"data": get(cfg, tid)}
@@ -215,13 +247,13 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         before = u["text"]
         if text == before:
             return {"data": get(cfg, tid), "learned": []}
+        snap = H.snapshot(data)
         u.setdefault("asr", before)
         u["text"] = text
         u["edited"] = True
         u.pop("auto_fixed", None)  # 用户已经亲自确认过这句话
-        _bump(data)
-        T.save(d, data)
         pairs = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
+        _commit(d, data, f"修改第 {index + 1} 句的文字", snap, learned=pairs)
     return {"data": get(cfg, tid), "learned": [[p["wrong"], p["right"]] for p in pairs]}
 
 
@@ -240,6 +272,7 @@ def merge_with_previous(cfg, tid: str, index: int) -> dict:
         utts = data["utterances"]
         if not isinstance(index, int) or not 1 <= index < len(utts):
             raise ValueError("这是第一句，前面没有可以合并的句子")
+        before = H.snapshot(data)
         a, b = utts[index - 1], utts[index]
         a_text, b_text = a["text"], b["text"]
         speaker_changed = a["speaker"] != b["speaker"]
@@ -253,8 +286,7 @@ def merge_with_previous(cfg, tid: str, index: int) -> dict:
             a["auto_fixed"] = a.get("auto_fixed", []) + b.get("auto_fixed", [])
         del utts[index]
         _drop_empty_speakers(data)
-        _bump(data)
-        T.save(d, data)
+        _commit(d, data, f"第 {index + 1} 句并入上一句", before)
         learning.log_event(cfg, "utterance_merge", transcript=d.name, into=a["id"], merged=b["id"],
                            text=a["text"][:200], speaker_changed=speaker_changed)
     return {"data": get(cfg, tid), "index": index - 1, "speaker_changed": speaker_changed}
@@ -272,6 +304,7 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
         T.ensure_ids(data)
         u = _utt(data, index)
         before = u["text"]
+        snap = H.snapshot(data)
         wl, wr = max(T.text_units(left), 1), max(T.text_units(right), 1)
         cut = round(u["start"] + (u["end"] - u["start"]) * wl / (wl + wr), 2)
         cut = min(max(cut, u["start"]), u["end"])
@@ -286,58 +319,55 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
         u.pop("auto_fixed", None)
         u.pop("asr", None)  # 识别原文没法按断点拆开，不再保留
         data["utterances"].insert(index + 1, second)
-        _bump(data)
-        T.save(d, data)
+        _commit(d, data, f"拆分第 {index + 1} 句", snap)
         learning.log_event(cfg, "utterance_split", transcript=d.name, id=u["id"], new_id=new_id, left=left[:100], right=right[:100])
     return {"data": get(cfg, tid), "index": index}
 
 
 def delete_utterance(cfg, tid: str, index: int) -> dict:
-    """删掉一句话（比如只有“嗯”“呃”之类停顿词的碎片）。返回 deleted，界面用它提供“撤销”。"""
+    """删掉一句话（比如只有“嗯”“呃”之类停顿词的碎片）。可以用“撤销”找回。"""
     with _LOCK:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
         T.ensure_ids(data)
         _utt(data, index)
+        before = H.snapshot(data)
         u = data["utterances"].pop(index)
-        meta = data["speakers"].get(u["speaker"])
-        meta = dict(meta) if meta is not None else None
         _drop_empty_speakers(data)
-        _bump(data)
-        T.save(d, data)
+        _commit(d, data, f"删除第 {index + 1} 句：{u['text'][:12]}", before)
         learning.log_event(cfg, "utterance_delete", transcript=d.name, id=u["id"], speaker=u["speaker"], text=u["text"][:200])
-    return {"data": get(cfg, tid), "index": min(index, len(data["utterances"])),
-            "deleted": {"utterance": u, "speaker_meta": meta}}
+    return {"data": get(cfg, tid), "index": min(index, len(data["utterances"]))}
 
 
-def restore_utterance(cfg, tid: str, index: int, deleted) -> dict:
-    """撤销刚才的删除：把那句话放回原来的位置"""
-    try:
-        u = {k: v for k, v in dict(deleted["utterance"]).items()
-             if k in ("id", "speaker", "start", "end", "text", "asr", "edited", "aliases", "auto_fixed")}
-        meta = deleted.get("speaker_meta")
-        if isinstance(meta, dict):
-            meta = {k: v for k, v in meta.items() if k in ("name", "confirmed", "auto", "score", "suggestion", "suggestion_score")}
-        ok = (isinstance(u.get("id"), int) and isinstance(u.get("text"), str) and u["text"].strip()
-              and isinstance(u.get("start"), (int, float)) and isinstance(u.get("end"), (int, float))
-              and isinstance(u.get("speaker"), str) and re.fullmatch(r"S\d+", u["speaker"]))
-    except (TypeError, KeyError, AttributeError):
-        ok = False
-    if not ok:
-        raise ValueError("无法撤销：数据不完整")
+def _step(cfg, tid: str, src: str, dst: str) -> dict:
+    """撤销（src=undo, dst=redo）或重做（src=redo, dst=undo）"""
     with _LOCK:
         d = resolve_dir(cfg, tid)
+        top = H.peek(d, src)
+        if top is None:
+            raise ValueError("没有可以撤销的操作" if src == "undo" else "没有可以重做的操作")
+        seq, entry = top
         data = T.load(d)
         T.ensure_ids(data)
-        if any(x["id"] == u["id"] for x in data["utterances"]):
-            raise ValueError("这句话已经在了")
-        if u["speaker"] not in data["speakers"]:
-            data["speakers"][u["speaker"]] = meta if isinstance(meta, dict) else {}
-        data["utterances"].insert(max(0, min(int(index), len(data["utterances"]))), u)
-        _bump(data)
+        current = H.snapshot(data)
+        db = entry.get("db")
+        db_now = _db_capture(cfg, [tuple(p) for p in db["pairs"]]) if db else None
+        data.update(copy.deepcopy(entry["snapshot"]))
+        _bump(data)   # rev 只增不减：撤销之前生成的摘要会提示“可重新生成”，不会和别的版本混淆
         T.save(d, data)
-        learning.log_event(cfg, "utterance_restore", transcript=d.name, id=u["id"])
-    return {"data": get(cfg, tid), "index": max(0, min(int(index), len(data["utterances"]) - 1))}
+        _db_apply(cfg, db)
+        learning.adjust_pairs(cfg, entry.get("learned") or [], -1 if src == "undo" else 1)
+        H.move(d, src, seq, dst, {"label": entry["label"], "snapshot": current, "db": db_now, "learned": entry.get("learned")})
+        learning.log_event(cfg, src, transcript=d.name, label=entry["label"])
+    return {"data": get(cfg, tid), "label": entry["label"]}
+
+
+def undo(cfg, tid: str) -> dict:
+    return _step(cfg, tid, "undo", "redo")
+
+
+def redo(cfg, tid: str) -> dict:
+    return _step(cfg, tid, "redo", "undo")
 
 
 def rename_title(cfg, tid: str, title: str) -> dict:
@@ -353,6 +383,7 @@ def rename_title(cfg, tid: str, title: str) -> dict:
         d = resolve_dir(cfg, tid)
         data = T.load(d)
         if data.get("title") != title:
+            H.push(d, "修改录音名称", H.snapshot(data))
             data["title"] = title  # 不影响内容，所以不增加 rev，已生成的摘要不会被标为过期
             T.save(d, data)
     return {"data": get(cfg, tid)}

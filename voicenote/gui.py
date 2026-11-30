@@ -324,11 +324,14 @@ class Handler(BaseHTTPRequestHandler):
             res = store.merge_with_previous(cfg, tid, int(idx))
         elif op == "delete":
             res = store.delete_utterance(cfg, tid, int(idx))
-        elif op == "restore":
-            res = store.restore_utterance(cfg, tid, int(idx), body.get("deleted"))
         else:
             res = store.split_utterance(cfg, tid, int(idx), body.get("left"), body.get("right"))
         self._json(res)
+
+    def h_undo(self, q, tid, op):
+        self._body_json()
+        cfg = C.load_config()
+        self._json(store.undo(cfg, tid) if op == "undo" else store.redo(cfg, tid))
 
     def h_title(self, q, tid):
         body = self._body_json()
@@ -425,7 +428,8 @@ ROUTES = [
     ("PATCH", r"/api/transcripts/([^/]+)/speaker", Handler.h_speaker),
     ("PATCH", r"/api/transcripts/([^/]+)/utterance/(\d+)", Handler.h_utterance),
     ("POST", r"/api/transcripts/([^/]+)/(summary|coach)", Handler.h_generate),
-    ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete|restore)", Handler.h_structure),
+    ("POST", r"/api/transcripts/([^/]+)/utterance/(\d+)/(split|merge|delete)", Handler.h_structure),
+    ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
     ("GET", r"/api/transcripts/([^/]+)/audio", Handler.h_audio),

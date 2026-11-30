@@ -31,6 +31,7 @@
   "llm_api_key": "",
   "llm_base_url": "",
 
+  "llm_proofread": true,
   "smooth_fragments": true,
   "auto_apply_min_count": 2,
   "pronunciation_provider": "none",

@@ -7,6 +7,7 @@ const PALETTE = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#d97706", "#0891b2
 
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);
+  if (tag === "button") e.type = "button";   // 在对话框的 <form> 里，默认的“提交”按钮会把对话框关掉
   for (const [k, v] of Object.entries(props || {})) {
     if (k === "class") e.className = v;
     else if (k === "text") e.textContent = v;
@@ -325,6 +326,7 @@ async function mergePrev(i, node) {
 
 function markFor(u) {
   if (u.edited) return { text: "已校对", title: `原识别：${u.asr || ""}` };
+  if (u.llm_fixed) return { text: "AI 核对", title: `原识别：${u.asr || ""}\n理由：${u.llm_fixed.reason || ""}\n不对的话直接改回去，它会记住不再这样改` };
   if (u.auto_fixed) return { text: "已自动修正", title: `原识别：${u.asr || ""}（按你之前的修改自动改的）` };
   return null;
 }
@@ -391,7 +393,7 @@ async function saveText(i, node) {
     setTimeout(() => node.classList.remove("saved"), 1000);
     updateMark(i);
     updateNoteStale();
-    toast(res.learned.length ? "已保存，已记住：" + res.learned.map(p => `${p[0]} → ${p[1]}`).join("；") : "已保存");
+    toast(res.rejected_fix ? "已保存。记下了：大模型这样改不对，以后不再这样改" : res.learned.length ? "已保存，已记住：" + res.learned.join("；") : "已保存");
     refreshTranscripts();
   } catch (e) { node.textContent = orig; toast(e.message, true); }
 }
@@ -588,6 +590,26 @@ async function stepHistory(kind) {
     $("#v-title").textContent = S.cur.title;
     rerenderUtterances([]);
     toast(`${kind === "undo" ? "已撤销" : "已重做"}：${res.label}`);
+  } catch (e) { toast(e.message, true); }
+}
+
+// 用大模型，按学习记录核对这份转写稿
+async function llmProofread() {
+  if (!confirm("用大模型按你以前的修改记录（术语、英文缩写、改过的例子）核对这份转写稿。\n\n· 只修正识别错误，改动很小\n· 你亲手改过的句子不会碰\n· 改过的句子会标“AI 核对”，不对就改回去，它会记住\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
+  const active = document.activeElement;
+  if (active && active.isContentEditable) active.blur();
+  await S.pending;
+  try {
+    const res = await busy($("#btn-proof"), "核对中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-proofread`, {}));
+    S.cur = res.data;
+    rerenderUtterances(res.changes.map(c => c.index));
+    $("#reid-title").textContent = "大模型核对结果";
+    const box = $("#reid-body");
+    box.replaceChildren();
+    if (!res.changes.length) box.append(el("p", { class: "muted", text: "没有发现需要修正的地方。" }));
+    for (const c of res.changes) box.append(el("div", { class: "recent", text: `第 ${c.index + 1} 句：${c.before} → ${c.after}${c.reason ? `（${c.reason}）` : ""}` }));
+    if (res.changes.length) box.append(el("p", { class: "small muted", text: "不对的就直接改回去，它会记住不再这样改。不放心可以点右上角“撤销”整批退回。" }));
+    $("#dlg-reid").showModal();
   } catch (e) { toast(e.message, true); }
 }
 
@@ -883,6 +905,7 @@ const SETTINGS_UI = [
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
   ["llm_api_key", "secret", "大模型 API key", ""],
+  ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
   ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
   ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],
@@ -895,7 +918,8 @@ async function openSettings() {
     box.replaceChildren();
     for (const [key, kind, label, hint] of SETTINGS_UI) {
       let input;
-      if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
+      if (kind === "bool") input = el("input", { type: "checkbox", checked: !!cur[key] });
+      else if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
       else if (kind === "secret") input = el("input", { type: "password", autocomplete: "off", placeholder: cur[key].set ? "已设置（留空表示不修改）" : "未设置" });
       else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
       input.dataset.key = key;
@@ -910,7 +934,7 @@ async function saveSettings(ev) {
   const body = {};
   for (const input of $("#settings-fields").querySelectorAll("[data-key]")) {
     if (input.type === "password" && !input.value.trim()) continue;
-    body[input.dataset.key] = input.value;
+    body[input.dataset.key] = input.type === "checkbox" ? input.checked : input.value;
   }
   try {
     await api("PUT", "/api/settings", body);
@@ -955,7 +979,14 @@ function renderLearn(L) {
   box.append(el("div", { class: "add-rule" }, w, r,
     el("button", { class: "ghost", onclick: () => ruleAction({ action: "add", wrong: w.value, right: r.value }) }, "手动添加")));
 
-  if (L.terms.length) box.append(el("h3", { text: "常用术语" }), el("div", { class: "chips" }, L.terms.map(([t, n]) => el("span", { class: "chip", text: `${t} ×${n}` }))));
+  box.append(el("h3", { text: "术语和英文缩写（转写时提示给模型；大模型核对时按它们举一反三）" }));
+  const term = el("input", { type: "text", placeholder: "术语，如 DSG" });
+  const heard = el("input", { type: "text", placeholder: "曾被听成什么（可选），如 迪斯G" });
+  box.append(el("div", { class: "add-rule" }, term, heard,
+    el("button", { class: "ghost", onclick: () => ruleAction({ action: "term", right: term.value, wrong: heard.value }) }, "添加术语")));
+  if (L.terms.length) box.append(el("div", { class: "chips" }, L.terms.map(([t, n, v]) =>
+    el("span", { class: "chip", title: v && v.length ? `曾被听成：${v.join("、")}` : "" }, `${t} ×${n}${v && v.length ? `（${v.slice(0, 2).join("、")}${v.length > 2 ? "…" : ""}）` : ""} `,
+      el("a", { href: "#", title: "删除这个术语", onclick: ev => { ev.preventDefault(); ruleAction({ action: "term_delete", right: t }); } }, "✕")))));
   if (L.people.length) box.append(el("h3", { text: "常出现的人名" }), el("div", { class: "chips" }, L.people.map(([t, n]) => el("span", { class: "chip", text: `${t} ×${n}` }))));
 
   if (L.recent.length) {
@@ -967,6 +998,8 @@ function renderLearn(L) {
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
         : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
         : ev.type === "sentence_identify" ? `按声纹识别其余句子：参照 ${ev.references} 句，改了 ${ev.changed} 句`
+        : ev.type === "llm_proofread" ? `大模型核对：改了 ${ev.changed} 句`
+        : ev.type === "llm_fix_rejected" ? `否决大模型的改法：${cut(ev.corrected)} → ${cut(ev.original)}`
         : ev.type === "undo" ? `撤销：${ev.label}`
         : ev.type === "redo" ? `重做：${ev.label}`
         : ev.type === "utterance_split" ? `拆分句子：${cut(ev.left)} | ${cut(ev.right)}`
@@ -1005,6 +1038,7 @@ function init() {
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
   $("#btn-reid").addEventListener("click", reidentify);
   $("#btn-rest").addEventListener("click", openRest);
+  $("#btn-proof").addEventListener("click", llmProofread);
   $("#rest-go").addEventListener("click", identifyRest);
   $("#btn-undo").addEventListener("click", () => stepHistory("undo"));
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));

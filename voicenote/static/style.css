@@ -198,3 +198,5 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .smark { font-size: 11px; color: var(--ok); padding-top: 3px; min-width: 34px; flex-shrink: 0; }
 .smark.auto { color: var(--warn); }
 .undo-group { flex-wrap: wrap; justify-content: flex-end; }
+.chip a { display: inline-block; min-width: 14px; padding: 0 3px; text-align: center; text-decoration: none; color: var(--dim); }
+.chip a:hover { color: var(--danger); }

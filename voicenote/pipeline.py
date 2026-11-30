@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import learning
+from . import learning, proofread
 from . import transcript as T
 from .audio import SR, load_wav, to_playback, to_wav
 from .backends import transcribe_assemblyai, transcribe_deepgram, transcribe_local
@@ -205,6 +205,15 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         if cfg.get("smooth_fragments", True):
             utts = T.merge_fragments(utts)  # 少数几个词被单独断成一句的，并回去
         utts = learning.apply_to_utterances(cfg, utts)  # 套用你之前改出来的词条
+        T.ensure_ids({"utterances": utts})
+        if cfg.get("llm_proofread", True) and cfg.get("llm_api_key"):
+            try:   # 再让大模型按你以前的修改记录核对一遍（举一反三，比如把“迪斯G”认成 DSG）；失败不影响转写
+                fixes = proofread.run(cfg, utts, progress=progress)
+                n = proofread.apply(utts, fixes)
+                if n:
+                    progress(f"大模型按学习记录修正了 {n} 句")
+            except Exception as e:
+                progress(f"⚠️ 大模型核对失败（不影响转写）：{e}")
         if recorded is None:
             recorded = datetime.datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")
         data = {

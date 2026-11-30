@@ -10,7 +10,7 @@ import threading
 from pathlib import Path
 
 from . import history as H
-from . import learning
+from . import learning, llm, proofread
 from . import transcript as T
 
 _LOCK = threading.RLock()
@@ -255,13 +255,22 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         if text == before:
             return {"data": get(cfg, tid), "learned": []}
         snap = H.snapshot(data)
+        # 把大模型改过的句子又改回识别原文：说明那样改不对，记下来，以后核对时不再这样改
+        reverted = bool(u.get("llm_fixed")) and text == u.get("asr")
         u.setdefault("asr", before)
         u["text"] = text
         u["edited"] = True
         u.pop("auto_fixed", None)  # 用户已经亲自确认过这句话
-        pairs = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
-        _commit(d, data, f"修改第 {index + 1} 句的文字", snap, learned=pairs)
-    return {"data": get(cfg, tid), "learned": [[p["wrong"], p["right"]] for p in pairs]}
+        u.pop("llm_fixed", None)
+        if reverted:
+            learning.reject_fix(cfg, original=text, corrected=before, transcript_id=d.name)
+            learned = {"pairs": [], "acronyms": []}
+        else:
+            learned = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
+        _commit(d, data, f"修改第 {index + 1} 句的文字", snap, learned=learned)
+    in_pairs = {p["core_right"] for p in learned["pairs"]}
+    notes = [f"{p['wrong']} → {p['right']}" for p in learned["pairs"]] + [f"术语 {a}" for a in learned["acronyms"] if a not in in_pairs]
+    return {"data": get(cfg, tid), "learned": notes, "rejected_fix": reverted}
 
 
 def _drop_empty_speakers(data: dict) -> None:
@@ -397,6 +406,30 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
             "refs_by_speaker": {names(k): v for k, v in res["refs"].items()},
             "same": verdict["same"], "uncertain": len(verdict["uncertain"]),
             "short": len(res["short"] - locked), "checked": len(res["scores"])}
+
+
+def llm_proofread(cfg, tid: str) -> dict:
+    """用大模型，按学习记录核对这份转写稿（你亲手改过的句子不碰）。整步可以撤销。"""
+    llm.check_configured(cfg)
+    if not learning.proofread_context(cfg):
+        raise ValueError("还没有学习记录可参考。先改几处转写里的文字，或在“学习”里添加术语（比如 DSG、DSW、TC）。")
+    with _LOCK:   # 先取一份当前的样子；调用大模型很慢，期间不占着锁
+        d = resolve_dir(cfg, tid)
+        data = T.load(d)
+        T.ensure_ids(data)
+    names = {s: T.display_name(data, s) for s in data["speakers"]}
+    fixes = proofread.run(cfg, data["utterances"], name_of=lambda u: names.get(u["speaker"], u["speaker"]),
+                          skip=lambda u: bool(u.get("edited")))
+    with _LOCK:
+        data = T.load(d)
+        T.ensure_ids(data)
+        before = H.snapshot(data)
+        n = proofread.apply(data["utterances"], fixes)
+        if n:
+            _commit(d, data, f"用大模型按学习记录核对（改了 {n} 句）", before)
+            learning.log_event(cfg, "llm_proofread", transcript=d.name, changed=n)
+    done = [f for f in fixes if f["index"] < len(data["utterances"]) and data["utterances"][f["index"]].get("llm_fixed")]
+    return {"data": get(cfg, tid), "changes": done}
 
 
 def reidentify(cfg, tid: str) -> dict:

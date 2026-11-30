@@ -1,0 +1,244 @@
+"""声纹：提取、存储（SQLite）、匹配、根据标记自动校准阈值"""
+import datetime
+import sqlite3
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+from .audio import SR
+
+
+def _norm(v: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(v, axis=-1, keepdims=True)
+    return v / np.where(n == 0, 1, n)
+
+
+# ---------------------------------------------------------------- 提取
+class Embedder:
+    def __init__(self, cfg: dict):
+        import torch
+        from pyannote.audio import Inference, Model
+
+        name, tok = cfg["embedding_model"], cfg.get("hf_token") or None
+        try:
+            model = Model.from_pretrained(name, token=tok)
+        except TypeError:
+            model = Model.from_pretrained(name, use_auth_token=tok)
+        if model is None:
+            raise RuntimeError(f"无法加载声纹模型 {name}，请检查 hf_token 并在 Hugging Face 上接受模型条款")
+        self.torch = torch
+        self.inf = Inference(model, window="whole", device=torch.device(cfg.get("device", "cpu")))
+        self.model_name = name
+
+    def embed(self, samples: np.ndarray) -> np.ndarray:
+        wav = self.torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32))[None]
+        v = np.asarray(self.inf({"waveform": wav, "sample_rate": SR}), dtype=np.float32).reshape(-1)
+        return _norm(v)
+
+
+def cluster_segments(utts: list, min_dur=1.5, chunk=10.0, max_per_speaker=20) -> dict:
+    """为每个说话人挑选用于提取声纹的片段（较长、干净的片段优先）"""
+    by = defaultdict(list)
+    for u in utts:
+        by[u["speaker"]].append((u["start"], u["end"]))
+    result = {}
+    for spk, segs in by.items():
+        segs.sort(key=lambda s: s[1] - s[0], reverse=True)
+        chosen = []
+        for s, e in segs:
+            if e - s < min_dur:
+                break
+            while e - s >= min_dur and len(chosen) < max_per_speaker:
+                chosen.append((s, min(e, s + chunk)))
+                s += chunk
+            if len(chosen) >= max_per_speaker:
+                break
+        if not chosen and segs and segs[0][1] - segs[0][0] >= 0.5:
+            chosen = [segs[0]]
+        result[spk] = chosen
+    return result
+
+
+def extract_cluster_embeddings(embedder: Embedder, wav: np.ndarray, utts: list) -> dict:
+    out = {}
+    for spk, segs in cluster_segments(utts).items():
+        vecs = [embedder.embed(wav[int(s * SR):int(e * SR)]) for s, e in segs]
+        vecs = [v for v in vecs if np.all(np.isfinite(v))]
+        if vecs:
+            out[spk] = np.stack(vecs)
+    return out
+
+
+# ---------------------------------------------------------------- 匹配
+def score(cluster_vecs: np.ndarray, profile_vecs: np.ndarray, k: int = 5) -> float:
+    """说话人（多个片段）与某人声纹库的相似度：片段均值 vs 声纹库里最像的 k 条"""
+    c = _norm(np.mean(cluster_vecs, axis=0))
+    sims = _norm(profile_vecs) @ c
+    k = min(k, len(sims))
+    return float(np.mean(np.sort(sims)[-k:]))
+
+
+def identify(clusters: dict, profiles: dict, threshold: float):
+    """返回 (matched, best)：matched = {spk: (name, score)}（一对一分配），best = 每个说话人最像的人"""
+    cands, best = [], {}
+    for spk, cv in clusters.items():
+        for name, pv in profiles.items():
+            sc = score(cv, pv)
+            cands.append((sc, spk, name))
+            if spk not in best or sc > best[spk][1]:
+                best[spk] = (name, sc)
+    cands.sort(reverse=True)
+    matched, used_s, used_n = {}, set(), set()
+    for sc, spk, name in cands:
+        if sc < threshold:
+            break
+        if spk in used_s or name in used_n:
+            continue
+        matched[spk] = (name, sc)
+        used_s.add(spk)
+        used_n.add(name)
+    return matched, best
+
+
+def calibrate(rows: list):
+    """用已标记的数据做“留一录音”验证，自动选出最佳阈值。
+    rows: [(name, source, speaker, vec)]"""
+    groups = defaultdict(list)
+    for name, src, spk, vec in rows:
+        groups[(name, src, spk)].append(vec)
+    names = sorted({g[0] for g in groups})
+    pos, neg = [], []
+    for (gname, gsrc, gspk), vecs in groups.items():
+        cv = np.stack(vecs)
+        for name in names:
+            others = [v for (n, s, sp), vs in groups.items()
+                      if n == name and (s, sp) != (gsrc, gspk) for v in vs]
+            if not others:
+                continue
+            (pos if name == gname else neg).append(score(cv, np.stack(others)))
+    if not pos or not neg:
+        return None
+    pos, neg = np.array(pos), np.array(neg)
+    best_t, best_acc = 0.5, -1.0
+    for t in np.linspace(0.0, 1.0, 201):
+        acc = ((pos >= t).mean() + (neg < t).mean()) / 2
+        if acc > best_acc + 1e-9:
+            best_t, best_acc = float(t), float(acc)
+    # 在同样准确率的区间里取中点，更稳健
+    ts = [t for t in np.linspace(0.0, 1.0, 201)
+          if abs(((pos >= t).mean() + (neg < t).mean()) / 2 - best_acc) < 1e-9]
+    best_t = float((min(ts) + max(ts)) / 2)
+    return {"threshold": round(best_t, 3), "balanced_accuracy": round(best_acc, 3),
+            "same_person": (len(pos), float(pos.mean()), float(pos.min())),
+            "different_person": (len(neg), float(neg.mean()), float(neg.max()))}
+
+
+# ---------------------------------------------------------------- 存储
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL, created TEXT);
+CREATE TABLE IF NOT EXISTS embeddings(
+  id INTEGER PRIMARY KEY,
+  person_id INTEGER NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+  model TEXT, source TEXT, speaker TEXT, dim INTEGER, vec BLOB, created TEXT);
+CREATE INDEX IF NOT EXISTS idx_emb_src ON embeddings(source, speaker);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+"""
+
+MAX_PER_PERSON = 400
+
+
+def _now():
+    return datetime.datetime.now().isoformat(timespec="seconds")
+
+
+class VoiceDB:
+    def __init__(self, path):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.con = sqlite3.connect(str(path))
+        self.con.execute("PRAGMA foreign_keys=ON")
+        self.con.executescript(SCHEMA)
+
+    # -- people
+    def person_id(self, name: str, create=True):
+        r = self.con.execute("SELECT id FROM people WHERE name=?", (name,)).fetchone()
+        if r:
+            return r[0]
+        if not create:
+            return None
+        cur = self.con.execute("INSERT INTO people(name, created) VALUES(?,?)", (name, _now()))
+        self.con.commit()
+        return cur.lastrowid
+
+    def people(self):
+        return self.con.execute(
+            "SELECT p.name, COUNT(e.id), COUNT(DISTINCT e.source || '|' || e.speaker) "
+            "FROM people p LEFT JOIN embeddings e ON e.person_id=p.id GROUP BY p.id ORDER BY p.name").fetchall()
+
+    def rename(self, old, new):
+        if self.person_id(new, create=False):
+            return self.merge(old, new)
+        self.con.execute("UPDATE people SET name=? WHERE name=?", (new, old))
+        self.con.commit()
+
+    def merge(self, src, dst):
+        sid, did = self.person_id(src, create=False), self.person_id(dst)
+        if sid is None:
+            raise KeyError(src)
+        self.con.execute("UPDATE embeddings SET person_id=? WHERE person_id=?", (did, sid))
+        self.con.execute("DELETE FROM people WHERE id=?", (sid,))
+        self.con.commit()
+
+    def delete(self, name):
+        self.con.execute("DELETE FROM people WHERE name=?", (name,))
+        self.con.commit()
+
+    # -- embeddings
+    def remove_source_speaker(self, source, speaker):
+        self.con.execute("DELETE FROM embeddings WHERE source=? AND speaker=?", (source, speaker))
+        self.con.commit()
+
+    def add(self, name, vecs: np.ndarray, model, source, speaker):
+        """标记/纠正：同一录音同一说话人的旧声纹会先被删除，再写入新的人名下"""
+        self.remove_source_speaker(source, speaker)
+        pid = self.person_id(name)
+        now = _now()
+        self.con.executemany(
+            "INSERT INTO embeddings(person_id, model, source, speaker, dim, vec, created) VALUES(?,?,?,?,?,?,?)",
+            [(pid, model, source, speaker, int(v.shape[0]), v.astype(np.float32).tobytes(), now) for v in vecs])
+        # 控制每人声纹条数，删除最旧的
+        self.con.execute(
+            "DELETE FROM embeddings WHERE person_id=? AND id NOT IN "
+            "(SELECT id FROM embeddings WHERE person_id=? ORDER BY id DESC LIMIT ?)", (pid, pid, MAX_PER_PERSON))
+        self.con.commit()
+
+    def rows(self, model):
+        out = []
+        for name, src, spk, blob in self.con.execute(
+                "SELECT p.name, e.source, e.speaker, e.vec FROM embeddings e JOIN people p ON p.id=e.person_id "
+                "WHERE e.model=?", (model,)):
+            out.append((name, src, spk, np.frombuffer(blob, dtype=np.float32)))
+        return out
+
+    def profiles(self, model, exclude_source=None) -> dict:
+        by = defaultdict(list)
+        for name, src, spk, vec in self.rows(model):
+            if exclude_source and src == exclude_source:
+                continue
+            by[name].append(vec)
+        return {n: np.stack(v) for n, v in by.items()}
+
+    def other_models(self, model):
+        return [r[0] for r in self.con.execute("SELECT DISTINCT model FROM embeddings WHERE model!=?", (model,))]
+
+    # -- meta
+    def get_meta(self, key, default=None):
+        r = self.con.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return r[0] if r else default
+
+    def set_meta(self, key, value):
+        self.con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)", (key, str(value)))
+        self.con.commit()
+
+    def threshold(self, cfg) -> float:
+        return float(self.get_meta("threshold", cfg["match_threshold"]))

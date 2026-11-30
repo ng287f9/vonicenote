@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "voicenote"
+version = "0.1.0"
+description = "Apple Watch / Voice Memos 录音 → 转写 + 说话人区分 + 声纹识别（本地或云端）"
+requires-python = ">=3.10"
+dependencies = ["numpy", "mcp>=1.2"]
+
+[project.optional-dependencies]
+# 本地转写 + 本地说话人分离 + 声纹（云端模式也需要声纹模型，所以默认安装全部）
+local = ["faster-whisper>=1.1.0", "pyannote.audio>=3.3", "torch"]
+
+[project.scripts]
+voicenote = "voicenote.cli:main"
+
+[tool.setuptools]
+packages = ["voicenote"]

@@ -1,0 +1,27 @@
+{
+  "backend": "local",
+  "language": "auto",
+
+  "assemblyai_api_key": "",
+  "deepgram_api_key": "",
+  "hf_token": "",
+
+  "whisper_model": "large-v3-turbo",
+  "whisper_compute_type": "int8",
+  "diarization_model": "pyannote/speaker-diarization-community-1",
+  "embedding_model": "pyannote/wespeaker-voxceleb-resnet34-LM",
+  "device": "cpu",
+
+  "deepgram_model": "nova-3",
+  "deepgram_zh_model": "nova-2",
+  "assemblyai_speech_model": "",
+
+  "match_threshold": 0.55,
+  "output_dir": "~/VoiceNotes/transcripts",
+  "db_path": "~/VoiceNotes/voiceprints.sqlite",
+  "watch_dir": "",
+
+  "self_name": "Glenn",
+  "pronunciation_provider": "none",
+  "pronunciation": {}
+}

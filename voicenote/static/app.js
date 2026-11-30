@@ -37,13 +37,14 @@ async function api(method, url, body, raw) {
 }
 
 let toastTimer = null;
-function toast(msg, isError) {
+function toast(msg, isError, action) {
   const t = $("#toast");
-  t.textContent = msg;
+  t.replaceChildren(msg);
+  if (action) t.append(" ", el("button", { class: "toast-action", onclick: () => { t.hidden = true; action.fn(); } }, action.label));
   t.className = isError ? "error" : "";
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, isError ? 7000 : 3500);
+  toastTimer = setTimeout(() => { t.hidden = true; }, action ? 9000 : isError ? 7000 : 3500);
 }
 
 const pad = n => String(n).padStart(2, "0");
@@ -255,7 +256,7 @@ function renderChips() {
 
 function renderUtterances() {
   const box = $("#utts");
-  box.replaceChildren(el("div", { class: "hint", text: "点说话人名字改人名；点文字直接改（回车保存）；光标放在句子中间，点 ✂ 或按 Ctrl+Enter 拆成两句；点 ⤴ 并入上一句。" }));
+  box.replaceChildren(el("div", { class: "hint", text: "点说话人名字改人名；点文字直接改（回车保存）；光标放在句子中间，点 ✂ 或按 Ctrl+Enter 拆成两句；点 ⤴ 并入上一句；点 ✕ 删掉这一句（只有“嗯”“呃”之类的碎片）。" }));
   const frag = document.createDocumentFragment();
   S.cur.utterances.forEach((u, i) => frag.append(utterRow(u, i)));
   box.append(frag);
@@ -293,6 +294,25 @@ async function splitAt(i, node) {
     rerenderUtterances([i, i + 1]);
     toast("已拆成两句（断点的时间是估算的，可点播放核对）");
   } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+}
+
+async function deleteUtt(i, node) {
+  node.dataset.skip = "1";
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/delete`);
+    S.cur = res.data;
+    rerenderUtterances([Math.max(0, res.index - 1)]);
+    toast("已删除这一句", false, { label: "撤销", fn: () => undoDelete(res.index, res.deleted) });
+  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+}
+
+async function undoDelete(index, deleted) {
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${index}/restore`, { deleted });
+    S.cur = res.data;
+    rerenderUtterances([res.index]);
+    toast("已撤销删除");
+  } catch (e) { toast(e.message, true); }
 }
 
 async function mergePrev(i, node) {
@@ -342,6 +362,7 @@ function utterRow(u, i) {
     el("span", { class: "row-actions" }, ...[
       el("button", { class: "mini", title: "并入上一句（合成一句）", disabled: i === 0, onclick: () => mergePrev(i, txt) }, "⤴"),
       el("button", { class: "mini", title: "在光标处拆成两句（Ctrl+Enter）", onclick: () => splitAt(i, txt) }, "✂"),
+      el("button", { class: "mini", title: "删除这一句", onclick: () => deleteUtt(i, txt) }, "✕"),
     ].map(b => { b.addEventListener("mousedown", ev => ev.preventDefault()); return b; })));
   // 点一句话（空白处或文字）：播放进度条跳到这句话的开头，不改变播放/暂停状态
   row.addEventListener("click", ev => { if (!ev.target.closest("button")) seekToUtt(i); });
@@ -833,6 +854,8 @@ function renderLearn(L) {
       const text = ev.type === "text_edit" ? `改文字：${cut(ev.before)} → ${cut(ev.after)}`
         : ev.type === "speaker_rename" ? `改说话人：${ev.from} → ${ev.to}`
         : ev.type === "utterance_merge" ? `合并句子：${cut(ev.text)}`
+        : ev.type === "utterance_delete" ? `删除句子：${cut(ev.text)}`
+        : ev.type === "utterance_restore" ? "撤销删除"
         : ev.type === "utterance_split" ? `拆分句子：${cut(ev.left)} | ${cut(ev.right)}`
         : `单句改人：${ev.from} → ${ev.to}`;
       box.append(el("div", { class: "recent", text: `${(ev.ts || "").replace("T", " ")}　${text}` }));

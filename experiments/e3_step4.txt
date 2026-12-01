@@ -1,0 +1,5 @@
+回车: OK
+数据库首次变化(秒): 0.5
+   ~ E2106BC1 VN测试B: {'Z_OPT': (20, 22), 'ZCUSTOMLABELFORSORTING': ('VN测试B', 'VN测试B2'), 'ZENCRYPTEDTITLE': ('VN测试B', 'VN测试B2')}
+   表行数变化: {'ACHANGE': (158, 159), 'ATRANSACTION': (122, 123), 'ANSCKEVENT': (226, 228)}
+界面焦点: AXButton|VN测试B2, 晚上8:22, 可使用听写文本|2秒钟|true

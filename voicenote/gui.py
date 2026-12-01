@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import config as C
-from . import activity, learning, library, llm, notes, store
+from . import activity, learning, library, llm, memos_control, notes, store
 from . import transcript as T
 from .jobs import JobManager
 
@@ -41,6 +41,7 @@ SETTINGS = {
     "llm_max_output_tokens": ("int", (256, 200000)),
     "llm_review_model": ("text", None), "llm_concurrency": ("int", (1, 16)), "llm_extra_body": ("json", None),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
+    "memos_control_enabled": ("bool", None), "memos_sync_title": ("bool", None),
 }
 
 
@@ -123,8 +124,10 @@ OP_LABELS = {
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
     "h_llm_test": "测试大模型连接", "h_export": "导出转写稿", "h_review_progress": "读取 AI 核对进度",
+    "h_memos_caps": "检查语音备忘录控制", "h_memos_rename": "语音备忘录：重命名", "h_memos_delete": "语音备忘录：删除",
 }
-KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
+KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings",
+           "h_memos_rename", "h_memos_delete"}
 _SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
                "undo": "撤销", "redo": "重做", "summary": "生成会议摘要", "coach": "生成教练"}
 
@@ -282,6 +285,10 @@ class Handler(BaseHTTPRequestHandler):
         except llm.LLMError as e:
             self._log_fail(str(e))
             self._safe_error(502, str(e))
+        except memos_control.MemosError as e:
+            steps = getattr(e, "steps", None)
+            self._log_fail(str(e) + (f"（过程：{' → '.join(steps)}）" if steps else ""))
+            self._send_json_safe({"error": str(e), "manual": e.manual}, 409 if isinstance(e, memos_control.Busy) else 400)
         except ValueError as e:
             self._log_fail(str(e))
             self._safe_error(400, str(e))
@@ -306,6 +313,13 @@ class Handler(BaseHTTPRequestHandler):
             activity.error(cfg, op["label"], message, target=_title_of(cfg, op["tid"]), secs=time.time() - self._t0)
         except Exception:
             traceback.print_exc(file=sys.stderr)
+
+    def _send_json_safe(self, obj, code):
+        self.close_connection = True
+        try:
+            self._json(obj, code)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
 
     def _safe_error(self, code, msg):
         try:
@@ -475,7 +489,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_title(self, q, tid):
         body = self._body_json()
-        self._json(store.rename_title(C.load_config(), tid, body.get("title")))
+        cfg = C.load_config()
+        res = store.rename_title(cfg, tid, body.get("title"))
+        data = res.get("data") if isinstance(res, dict) else None
+        if data and data.get("rec_id") and cfg.get("memos_control_enabled") and cfg.get("memos_sync_title", True):
+            res["memos"] = self._sync_memos_title(cfg, data["rec_id"], data["title"])   # 失败只提示，不影响 VoiceNote 里的改名
+        self._json(res)
+
+    def _sync_memos_title(self, cfg, rec_id, title):
+        m = memos_control.Memos(cfg)
+        try:
+            m.rename(rec_id, title)
+            activity.log(cfg, "语音备忘录：重命名", f"同步为「{title}」；" + " → ".join(m.steps))
+            return {"ok": True}
+        except memos_control.MemosError as e:
+            if str(e).startswith("新名称和现在的一样"):
+                return {"ok": True}
+            activity.error(cfg, "语音备忘录：重命名", f"{e}（过程：{' → '.join(m.steps)}）")
+            return {"ok": False, "error": str(e)}
 
     def h_generate(self, q, tid, kind):
         cfg, body = C.load_config(), self._body_json()
@@ -559,6 +590,45 @@ class Handler(BaseHTTPRequestHandler):
                 left -= len(chunk)
 
     # ---------------------------------------------------------------- 学习、设置
+    # ---------------------------------------------------------------- 语音备忘录：删除、重命名
+    def h_memos_caps(self, q):
+        self._json(memos_control.Memos(C.load_config()).capabilities())
+
+    def _memos_run(self, fn_name, rec_id, **kw):
+        cfg = C.load_config()
+        m = memos_control.Memos(cfg)
+        try:
+            res = getattr(m, fn_name)(rec_id, **kw)
+        except memos_control.MemosError as e:
+            e.steps = m.steps
+            raise
+        self.log_msg = ("（试运行，没有改动）" if kw.get("dry_run") else "") + " → ".join(m.steps)
+        return res
+
+    def h_memos_rename(self, q, rec_id):
+        body = self._body_json()
+        res = self._memos_run("rename", rec_id, new_title=body.get("title"), dry_run=bool(body.get("dry_run")),
+                              manual=bool(body.get("manual")), expect_title=body.get("expect_title"),
+                              expect_recorded=body.get("expect_recorded"))
+        self._json(res)
+
+    def h_memos_delete(self, q, rec_id):
+        body = self._body_json()
+        if body.get("confirm") is not True and not body.get("dry_run"):
+            raise ValueError("删除需要确认（confirm: true）")
+        res = self._memos_run("delete", rec_id, dry_run=bool(body.get("dry_run")), manual=bool(body.get("manual")),
+                              expect_title=body.get("expect_title"), expect_recorded=body.get("expect_recorded"))
+        self._json(res)
+
+    def h_memos_open(self, q):
+        self._body_json()
+        cfg = C.load_config()
+        m = memos_control.Memos(cfg)
+        if not m.capabilities_ok():
+            raise ValueError("这个功能现在不可用")
+        m.run("activate")
+        self._json({"ok": True})
+
     def h_learning(self, q):
         self._json(learning.snapshot(C.load_config()))
 
@@ -641,6 +711,10 @@ ROUTES = [
     ("POST", r"/api/sync", Handler.h_sync),
     ("POST", r"/api/upload", Handler.h_upload),
     ("POST", r"/api/transcribe", Handler.h_transcribe),
+    ("GET", r"/api/memos/capabilities", Handler.h_memos_caps),
+    ("POST", r"/api/memos/open", Handler.h_memos_open),
+    ("POST", r"/api/recordings/([^/]+)/rename", Handler.h_memos_rename),
+    ("POST", r"/api/recordings/([^/]+)/delete", Handler.h_memos_delete),
     ("GET", r"/api/jobs", Handler.h_jobs),
     ("GET", r"/api/transcripts", Handler.h_transcripts),
     ("GET", r"/api/transcripts/([^/]+)", Handler.h_transcript),

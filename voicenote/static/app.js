@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 }
 
 const S = {
-  recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
+  memos: null, recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
   ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
 };
@@ -196,10 +196,64 @@ function renderPending() {
     const row = el("label", { class: "item" + (ok ? "" : " disabled") }, cb,
       el("div", { class: "body" }, title,
         el("div", { class: "m", text: meta }),
-        ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" })));
+        ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" }),
+        memosActions(r)));
     box.append(row);
   }
+  if (S.memos && S.memos.enabled && !S.memos.supported && S.memos.reason)
+    box.append(el("div", { class: "muted small", text: `重命名 / 删除语音备忘录里的录音现在不可用：${S.memos.reason}` }));
   updateTranscribeBtn();
+}
+
+// ------------------------------------------------------------------ 删除、重命名「语音备忘录」里的录音
+async function loadMemos() {
+  try { S.memos = await api("GET", "/api/memos/capabilities"); } catch (_) { S.memos = null; }
+  renderPending();
+}
+
+function memosActions(r) {
+  if (!(S.memos && S.memos.supported) || r.origin !== "icloud" || r.state !== "ready") return null;
+  const stop = fn => ev => { ev.preventDefault(); ev.stopPropagation(); fn(); };
+  return el("div", { class: "memos-actions" },
+    el("button", { type: "button", class: "mini", title: "在「语音备忘录」里改这条录音的名称（iPhone 上也会变）", onclick: stop(() => memosRename(r)) }, "重命名"),
+    el("button", { type: "button", class: "mini danger", title: "从「语音备忘录」删除（进入“最近删除”，30 天内可恢复）", onclick: stop(() => memosDelete(r)) }, "从语音备忘录删除"));
+}
+
+const MEMOS_WARN = "操作期间程序会控制「语音备忘录」（按方向键、点菜单），请不要碰键盘和鼠标。";
+
+// 调接口；自动选中证据不足时，改用人工确认：用户自己在 App 里点选这条，再回来继续
+async function memosCall(r, what, path, body) {
+  const info = `「${r.title}」（${fmtDate(r.recorded)}${r.duration ? "，" + fmtDur(r.duration) : ""}）`;
+  const base = { ...body, expect_title: r.title, expect_recorded: r.recorded };
+  try {
+    toast(`${what}${info}…${MEMOS_WARN}`);
+    return await api("POST", path, base);
+  } catch (e) {
+    if (!(e.data && e.data.manual)) throw e;
+    await api("POST", "/api/memos/open", {}).catch(() => {});
+    if (!confirm(`没能自动选中这条录音：\n${e.message}\n\n改用人工确认：请在「语音备忘录」里点选 ${info}，选好后回到这里点“确定”继续。点“取消”放弃，什么都不会改。`)) throw new Error("已取消，没有改动");
+    return await api("POST", path, { ...base, manual: true });
+  }
+}
+
+async function memosRename(r) {
+  const title = prompt(`把「语音备忘录」里这条录音改名为：\n（${fmtDate(r.recorded)}）`, r.title);
+  if (title === null || title.trim() === "" || title.trim() === r.title) return;
+  try {
+    await memosCall(r, "正在重命名", `/api/recordings/${enc(r.id)}/rename`, { title: title.trim() });
+    toast(`已改名为「${title.trim()}」`);
+  } catch (e) { showError(e, `重命名「${r.title}」`); }
+  refreshLists().catch(() => {});
+}
+
+async function memosDelete(r) {
+  const info = `名称：${r.title}\n时间：${fmtDate(r.recorded)}\n时长：${r.duration ? fmtDur(r.duration) : "未知"}`;
+  if (!confirm(`从「语音备忘录」删除这条录音？\n\n${info}\n\n会进入「最近删除」，30 天内可以在语音备忘录里恢复；iPhone / iPad 上也会一起没有。${MEMOS_WARN}`)) return;
+  try {
+    await memosCall(r, "正在删除", `/api/recordings/${enc(r.id)}/delete`, { confirm: true });
+    toast(`已删除「${r.title}」（在「最近删除」里可以恢复）`);
+  } catch (e) { showError(e, `删除「${r.title}」`); }
+  refreshLists().catch(() => {});
 }
 
 function updateTranscribeBtn() {
@@ -356,6 +410,7 @@ async function saveTitle(node) {
     node.textContent = S.cur.title;
     refreshHistory();
     toast("录音名称已修改");
+    if (res.memos && !res.memos.ok) showError(new Error(res.memos.error), "VoiceNote 里已改名，但没能同步到「语音备忘录」");
     refreshTranscripts();
   } catch (e) { node.textContent = orig; showError(e); }
 }
@@ -1183,6 +1238,8 @@ const SETTINGS_UI = [
   ["llm_max_output_tokens", "int", "最大输出额度（token）", "带“思考”的模型（如 DeepSeek 推理模型）可能把输出额度全用在思考上、没有回答。遇到时会自动从 4096 调大，最多到这个数；接口不接受这么大时会自动退到它允许的上限"],
   ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删语气词和重复，不改别的）；需要上面的大模型已配置。注意：配置了大模型后默认开启，转写完成就会把这份转写稿的文字发给大模型服务；不想自动发送就关掉"],
   ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录。同样会把转写稿文字和你的修改记录发给大模型服务；不想自动发送就关掉"],
+  ["memos_control_enabled", "bool", "允许删除 / 重命名语音备忘录里的录音", "打开后，待转录列表里会出现“重命名”“从语音备忘录删除”。程序会控制「语音备忘录」（方向键、菜单），需要给运行 VoiceNote 的程序（通常是“终端”）开「辅助功能」和「完全磁盘访问权限」。默认关闭，在测试录音上验证过再打开"],
+  ["memos_sync_title", "bool", "改录音名时同步到语音备忘录", "在转写稿页面修改录音名称时，同时改「语音备忘录」里的名称（需要上一项打开；同步失败只提示，不影响 VoiceNote 里的改名）"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
   ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
   ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],
@@ -1254,6 +1311,7 @@ async function saveSettings(ev) {
     $("#dlg-settings").close();
     toast("设置已保存");
     loadState();
+    loadMemos();
   } catch (e) { showError(e); }
 }
 
@@ -1446,6 +1504,7 @@ function init() {
   initPlayer();
   loadState();
   refreshLists().catch(e => showError(e));
+  loadMemos();
   pollJobs();
 }
 

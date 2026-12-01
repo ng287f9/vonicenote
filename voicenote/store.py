@@ -13,6 +13,7 @@ import copy
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 from . import history as H
@@ -516,15 +517,38 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
             "short": len(res["short"] - locked), "checked": len(res["scores"])}
 
 
+PROGRESS = {}   # 转写稿 id → AI 核对进行到哪儿了（界面轮询 /progress 显示）
+
+
+def review_progress(tid: str) -> dict:
+    p = PROGRESS.get(tid)
+    if not p:
+        return {"running": False}
+    return {**p, "running": True, "elapsed": round(time.time() - p["started"], 1)}
+
+
 def llm_review(cfg, tid: str) -> dict:
     """AI 核对：先整理口语（去语气词、停顿和重复，加标点并断句），再按学习记录核对术语和缩写。
     人工校对过的句子也在范围内；两步都是“只做很小的改动”（程序检查），整步可以撤销。
     调用大模型很慢，在副本上算、锁外做；提交时每一句都核对“id 和文字还是原来那样”，对不上的跳过。
 
-    大模型接口中途出错（网关 502、超时……）时，出错的那几句先拆小重试，还不行就跳过，其余的照常做完、照常提交；
-    跳过了多少句、为什么，放在返回值的 "skipped" 里，并写进日志。再点一次 AI 核对可以补上（整理过的句子一般不会再变）。
-    一句都没做成时才报错。"""
+    - 几块同时问大模型（设置里的 llm_concurrency）；进度放在 PROGRESS 里，界面实时显示。
+    - 「AI 核对用的模型」填了就用它（llm.review_cfg）。
+    - 整理过、之后没改过的句子（tidy_ok 和现在的文字一样）不再整理：上次只做了一半时，再点一次只补剩下的。
+    - 大模型接口中途出错（网关 502、超时……）时，出错的那几句先拆小重试，还不行就跳过，其余的照常做完、照常提交；
+      跳过了多少句、为什么，放在返回值的 "skipped" 里，并写进日志。一句都没做成时才报错。"""
     llm.check_configured(cfg)
+    if tid in PROGRESS:
+        raise ValueError("这份转写稿的 AI 核对已经在进行中")
+    rcfg = llm.review_cfg(cfg)
+    PROGRESS[tid] = {"step": "准备", "done": 0, "total": 0, "msg": "准备中…", "started": time.time(), "model": rcfg["llm_model"]}
+    try:
+        return _llm_review(cfg, rcfg, tid)
+    finally:
+        PROGRESS.pop(tid, None)
+
+
+def _llm_review(cfg, rcfg, tid: str) -> dict:
     with _tlock(tid):
         d, data = _load_for_edit(cfg, tid)
     title = data.get("title", tid)
@@ -539,32 +563,52 @@ def llm_review(cfg, tid: str) -> dict:
             activity.error(cfg, f"AI 核对 · {step}", f"{len(lines)} 句没做成，已跳过：{e}", target=title)
         return f
 
+    def progress(step):
+        def f(msg, done=0, total=0):
+            PROGRESS.get(tid, {}).update(step=step, msg=msg, done=done, total=total)
+        return f
+
+    already = lambda u: u.get("tidy_ok") == u["text"]
+    sent = {u["id"] for u in work if not already(u)}
     tidy_left, proof_left = [], []
-    plans = tidy.run(cfg, work, failures=tidy_left, on_error=on_error("整理口语"))   # 先整理口语（去语气词、重复，加标点、断句）
+    plans = tidy.run(rcfg, work, skip=already, failures=tidy_left, on_error=on_error("整理口语"),
+                     progress=progress("整理口语"))                           # 先整理口语（去语气词、重复，加标点、断句）
+    tidied = sent - {work[i]["id"] for i in tidy_left}                      # 这次整理成功的句子（不管有没有改动）
+    old_ids = {u["id"] for u in work}
     work, _ = tidy.apply(work, plans, new_id=pool.take)
     try:   # 再按学习记录核对术语和缩写
-        fixes = proofread.run(cfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]),
-                              failures=proof_left, on_error=on_error("核对术语"))
+        fixes = proofread.run(rcfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]),
+                              failures=proof_left, on_error=on_error("核对术语"), progress=progress("核对术语"))
     except llm.LLMError as e:
         if not (llm.transient(e) and plans):   # 整理已经有结果了：核对这一步整个失败，也先把整理的结果留下
             raise
         fixes, proof_left[:] = [], list(range(len(work)))
         last["核对术语"] = str(e)
+    PROGRESS.get(tid, {}).update(step="保存", msg="保存结果…")
     with _tlock(tid):
         d, data = _load_for_edit(cfg, tid)
         before = H.snapshot(data)
         utts, st = tidy.apply(data["utterances"], plans, new_id=lambda: T.take_id(data))
         n_fix = proofread.apply(utts, fixes)
+        marked = 0
+        for u in utts:   # 记下“整理过了”：下次 AI 核对跳过这些句子，除非你又改了它
+            if (u["id"] in tidied or u["id"] not in old_ids) and u.get("tidy_ok") != u["text"]:
+                u["tidy_ok"] = u["text"]
+                marked += 1
         if n_fix or st["changed"] or st["removed"]:
             data["utterances"] = utts
             _drop_empty_speakers(data)
             _commit(d, data, f"AI 核对（整理 {st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句；核对 {n_fix} 句）", before)
             learning.log_event(cfg, "llm_review", transcript=d.name, fixed=n_fix, **st)
+        elif marked:   # 内容没变，只是记下“整理过了”：不进撤销记录、不让摘要过期
+            data["utterances"] = utts
+            T.write_atomic(d / "transcript.json", json.dumps(data, ensure_ascii=False, indent=2))
     skipped = None
     if tidy_left or proof_left:
         skipped = {"tidy": len(tidy_left), "proofread": len(proof_left),
                    "reason": "；".join(f"{k}：{v}" for k, v in last.items())[:600]}
-    return {"data": get(cfg, tid), "fixes": fixes, "stats": st, "skipped": skipped,
+    return {"data": get(cfg, tid), "fixes": fixes, "stats": st, "skipped": skipped, "model": rcfg["llm_model"],
+            "already": len(old_ids) - len(sent),
             "examples": [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]}
 
 

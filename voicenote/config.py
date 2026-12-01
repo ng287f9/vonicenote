@@ -36,6 +36,9 @@ DEFAULTS = {
     "llm_base_url": "",            # 留空 = 各家官方地址
     "llm_max_input_chars": 60000,  # 单次发给模型的转写稿字数上限，超出时分段处理
     "llm_max_output_tokens": 32768,  # 带“思考”的模型把输出额度用完时，max_tokens 最多自动调到多大
+    "llm_review_model": "",        # AI 核对 / 转写后自动整理用的模型；留空 = 和摘要同一个。机械的活，用不带思考的快模型更合适
+    "llm_concurrency": 4,          # 同时向大模型发几个请求（AI 核对分块时）
+    "llm_extra_body": "",          # 附加请求参数（JSON），比如关掉思考：{"thinking": {"type": "disabled"}}
     "notes_language": "zh",        # 摘要 / 教练的默认语言：zh | en
     "sentence_match_threshold": 0.5,  # 逐句判断说话人：相似度至少多高才改
     "sentence_match_margin": 0.05,    # 逐句判断说话人：最像的和第二像的至少差多少

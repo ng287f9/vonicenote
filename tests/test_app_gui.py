@@ -12,6 +12,7 @@ class GuiTest(h.AppTestCase):
     def setUp(self):
         super().setUp()
         self.srv = gui.make_server(0)
+        self.srv.daemon_threads = False   # 关闭时等处理请求的线程做完（它们可能还在写日志）
         self.port = self.srv.server_address[1]
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.make("t", ["第零句", "第一句", "第二句"])

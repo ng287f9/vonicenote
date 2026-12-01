@@ -23,6 +23,8 @@ DEFAULTS = {
     "db_path": "~/VoiceNotes/voiceprints.sqlite",
     "learning_dir": "~/VoiceNotes/learning",   # 你的修改记录与学到的词条
     "upload_dir": "~/VoiceNotes/uploads",      # 在网页里上传的音频
+    "log_dir": "~/VoiceNotes/logs",            # 操作日志（界面里的「日志」）
+    "backup_dir": "~/VoiceNotes/backups",      # 程序升级前自动备份数据的位置（不会自动删除）
     "watch_dir": "",               # 留空 = 自动查找 macOS 语音备忘录文件夹
     "self_name": "周瑜",          # 你在转写稿里的名字，“教练”按这个人的发言给建议
     "pronunciation_provider": "none",  # 发音评测接口：none（未启用）；以后可接 azure 等
@@ -53,7 +55,7 @@ ENV_KEYS = {
 LLM_ENV_FALLBACK = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 SECRET_KEYS = ("assemblyai_api_key", "deepgram_api_key", "hf_token", "llm_api_key")
-PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir")
+PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir", "log_dir", "backup_dir")
 
 
 def load_config() -> dict:

@@ -12,7 +12,7 @@ for _k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "ASSEMBLYAI_API
 tmp = Path(tempfile.mkdtemp())
 os.environ["VOICENOTE_CONFIG"] = str(tmp / "cfg.json")
 (tmp / "cfg.json").write_text(json.dumps({"output_dir": str(tmp/"out"), "db_path": str(tmp/"db.sqlite"),
-                                          "learning_dir": str(tmp/"learning"), "upload_dir": str(tmp/"uploads"),
+                                          "learning_dir": str(tmp/"learning"), "upload_dir": str(tmp/"uploads"), "log_dir": str(tmp/"logs"), "backup_dir": str(tmp/"backups"),
                                           "llm_api_key": "", "llm_tidy": False, "llm_proofread": False}))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voicenote"
-version = "0.2.0"
+version = "0.3.0"
 description = "独立的录音转写应用：同步 iCloud 录音 → 转写 + 说话人区分 + 声纹识别 → 可编辑、会学习 → 会议摘要 / 教练"
 requires-python = ">=3.10"
 dependencies = ["numpy", "scipy"]

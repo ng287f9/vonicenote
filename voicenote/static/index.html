@@ -11,6 +11,7 @@
   <header class="side-head">
     <h1>VoiceNote</h1>
     <div class="head-actions">
+      <button id="btn-log" class="ghost" title="同步、转录、AI 操作等关键操作和所有报错，最新的在最上面">日志</button>
       <button id="btn-learn" class="ghost" title="查看程序从你的修改中学到了什么">学习</button>
       <button id="btn-settings" class="ghost">设置</button>
     </div>
@@ -140,11 +141,14 @@
 <div id="popover" hidden></div>
 <div id="reftip" hidden></div>
 <div id="toast" hidden></div>
+<!-- 报错：一直显示，直到点 ✕ 关闭。有弹出窗口打开时，会挪进那个窗口里，才点得到 -->
+<div id="errors" aria-live="assertive"></div>
 
+<!-- 弹出窗口：标题栏（右上角 ✕）和底部按钮固定，只有中间的内容滚动，不用拖到最下面才能关闭或保存 -->
 <dialog id="dlg-settings">
-  <form method="dialog" id="settings-form">
-    <h2>设置</h2>
-    <div id="settings-fields"></div>
+  <form method="dialog" id="settings-form" class="dlg">
+    <header class="dlg-head"><h2>设置</h2><button type="button" class="dlg-x" title="关闭（Esc）" aria-label="关闭">✕</button></header>
+    <div class="dlg-body" id="settings-fields"></div>
     <div class="dlg-actions">
       <button value="cancel" class="ghost">取消</button>
       <button id="settings-save" class="primary" value="ok">保存</button>
@@ -153,27 +157,42 @@
 </dialog>
 
 <dialog id="dlg-rest">
-  <form method="dialog">
-    <h2>按已校对的句子，识别其余句子的发言人</h2>
-    <p class="small muted">先手工校对前面十几、二十句的发言人：点说话人名字，选“只改这一句”改错的；对的句子也可以选一下原来的名字来确认。校对好之后，程序用这些句子的声纹，逐句判断后面每一句是谁说的。<br>只改“谁说的”，文字、时间、断句都不变；拿不准的句子不动；做完可以撤销。</p>
-    <label>已校对到第 <input id="rest-upto" type="number" min="1" style="width:80px"> 句（共 <span id="rest-total"></span> 句）</label>
+  <form method="dialog" class="dlg">
+    <header class="dlg-head"><h2>按已校对的句子，识别其余句子的发言人</h2><button type="button" class="dlg-x" title="关闭（Esc）" aria-label="关闭">✕</button></header>
+    <div class="dlg-body">
+      <p class="small muted">先手工校对前面十几、二十句的发言人：点说话人名字，选“只改这一句”改错的；对的句子也可以选一下原来的名字来确认。校对好之后，程序用这些句子的声纹，逐句判断后面每一句是谁说的。<br>只改“谁说的”，文字、时间、断句都不变；拿不准的句子不动；做完可以撤销。</p>
+      <label>已校对到第 <input id="rest-upto" type="number" min="1" style="width:80px"> 句（共 <span id="rest-total"></span> 句）</label>
+    </div>
     <div class="dlg-actions"><button class="ghost" value="cancel">取消</button><button id="rest-go" class="primary" value="ok">开始识别</button></div>
   </form>
 </dialog>
 
 <dialog id="dlg-reid">
-  <form method="dialog">
-    <h2 id="reid-title">重新识别声纹</h2>
-    <div id="reid-body"></div>
+  <form method="dialog" class="dlg">
+    <header class="dlg-head"><h2 id="reid-title">重新识别声纹</h2><button type="button" class="dlg-x" title="关闭（Esc）" aria-label="关闭">✕</button></header>
+    <div class="dlg-body" id="reid-body"></div>
     <div class="dlg-actions"><button class="primary" value="close">知道了</button></div>
   </form>
 </dialog>
 
 <dialog id="dlg-learn">
-  <form method="dialog">
-    <h2>学到的内容</h2>
-    <div id="learn-body"></div>
+  <form method="dialog" class="dlg">
+    <header class="dlg-head"><h2>学到的内容</h2><button type="button" class="dlg-x" title="关闭（Esc）" aria-label="关闭">✕</button></header>
+    <div class="dlg-body" id="learn-body"></div>
     <div class="dlg-actions"><button class="ghost" value="close">关闭</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-log" class="dlg-wide">
+  <form method="dialog" class="dlg">
+    <header class="dlg-head">
+      <h2>日志</h2>
+      <label class="small log-filter"><input type="checkbox" id="log-errors"> 只看报错</label>
+      <button type="button" id="log-refresh" class="ghost small-btn">刷新</button>
+      <button type="button" class="dlg-x" title="关闭（Esc）" aria-label="关闭">✕</button>
+    </header>
+    <div class="dlg-body"><div id="log-body"></div></div>
+    <div class="dlg-actions"><span id="log-path" class="muted small"></span><span class="spacer"></span><button class="ghost" value="close">关闭</button></div>
   </form>
 </dialog>
 

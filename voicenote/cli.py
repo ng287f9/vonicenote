@@ -244,6 +244,12 @@ def cmd_doctor(cfg, a):
     from .library import LibraryError, find_memo_dir as find_watch_dir
     ok = lambda b: "✅" if b else "❌"
     print(f"配置文件：{CONFIG_PATH} {ok(CONFIG_PATH.exists())}")
+    from . import datastore
+    print(f"程序目录：{datastore.program_dir()}")
+    for key in datastore.DATA_KEYS:
+        print(f"数据 {key}：{cfg.get(key)}")
+    for w in datastore.location_warnings(cfg):
+        print(f"⚠ {w}")
     print(f"ffmpeg：{ok(shutil.which('ffmpeg'))}")
     for mod in ("faster_whisper", "pyannote.audio", "torch"):
         try:
@@ -277,6 +283,11 @@ def cmd_doctor(cfg, a):
 
 def main(argv=None):
     cfg = load_config()
+    from . import datastore
+    # 数据位置检查；程序升级后第一次启动先备份数据（见 datastore.py）
+    start = datastore.on_start(cfg, log=lambda m: print(m, file=sys.stderr))
+    from . import gui
+    gui.STARTUP_WARNINGS[:] = start["warnings"]
     ap = argparse.ArgumentParser(prog="voicenote", description="录音转写 + 说话人区分 + 声纹识别 + 会议摘要 / 教练")
     sub = ap.add_subparsers(dest="cmd")
     ap.set_defaults(fn=cmd_gui, port=None, no_open=False)  # 不带子命令 = 打开网页界面

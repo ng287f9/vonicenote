@@ -103,18 +103,33 @@ class LogTest(h.AppTestCase):
         self.assertEqual(len(learning._tail_lines(p, 10000)), 5000)
         self.assertEqual(learning._tail_lines(self.tmp / "none", 3), [])
 
-    def test_rotation(self):
+    def test_rotation_archives_never_overwrite(self):
+        """滚动出去的旧记录带时间存档，多次滚动也不会互相覆盖（数据不能丢）"""
         learning.log_event(self.cfg, "a", x=1)
         path = learning._dir(self.cfg) / "corrections.jsonl"
         old = learning.ROTATE_BYTES
         learning.ROTATE_BYTES = 10
         try:
             learning.log_event(self.cfg, "b", x=2)
+            learning.log_event(self.cfg, "c", x=3)
         finally:
             learning.ROTATE_BYTES = old
-        self.assertTrue(path.with_name("corrections.1.jsonl").exists())
-        self.assertEqual(len(path.read_text(encoding="utf-8").splitlines()), 1)
-        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["type"], "b")
+        archives = sorted(p for p in path.parent.glob("corrections.*.jsonl"))
+        self.assertEqual(len(archives), 2)
+        kinds = sorted(json.loads(p.read_text(encoding="utf-8"))["type"] for p in archives)
+        self.assertEqual(kinds, ["a", "b"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["type"], "c")
+
+    def test_damaged_glossary_is_kept_aside(self):
+        """glossary.json 坏了：另存一份再从空词表开始，不能被下一次保存直接覆盖掉"""
+        learning.rule_action(self.cfg, "term", "", "DSG")
+        p = learning._dir(self.cfg) / "glossary.json"
+        p.write_text("{broken", encoding="utf-8")
+        learning.rule_action(self.cfg, "term", "", "TC")
+        kept = list(p.parent.glob("glossary.damaged-*.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(encoding="utf-8"), "{broken")
+        self.assertIn("TC", glossary(self.cfg)["terms"])
 
     def test_concurrent_writers_do_not_lose_updates(self):   # L5
         def work(k):

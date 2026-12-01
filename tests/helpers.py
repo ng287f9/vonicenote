@@ -107,7 +107,7 @@ class AppTestCase(unittest.TestCase):
 
     def write_config(self, **extra):
         conf = {"output_dir": str(self.tmp / "out"), "db_path": str(self.tmp / "db.sqlite"),
-                "learning_dir": str(self.tmp / "learning"), "upload_dir": str(self.tmp / "up"),
+                "learning_dir": str(self.tmp / "learning"), "upload_dir": str(self.tmp / "up"), "log_dir": str(self.tmp / "logs"), "backup_dir": str(self.tmp / "backups"),
                 "watch_dir": str(self.tmp / "memos"), "llm_tidy": False, "llm_proofread": False,
                 "self_name": "周瑜", "llm_model": "m", **extra}
         C.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)

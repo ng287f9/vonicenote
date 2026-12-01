@@ -6,6 +6,7 @@ import time
 import traceback
 from pathlib import Path
 
+from . import activity
 from .config import load_config
 
 
@@ -75,12 +76,36 @@ class JobManager:
                         return
                 continue
             self._set(job, status="running", stage="开始", started_at=time.time())
+            cfg = None
             try:
                 cfg = load_config()  # 每条任务重新读配置，设置里改了立即生效
                 out = self._run(job["path"], cfg, backend=job["backend"], language=job["language"],
                                 num_speakers=job["num_speakers"], title=job["title"], recorded=job["recorded"],
-                                progress=lambda s, j=job: self._set(j, stage=str(s).lstrip("▶ ").strip()))
+                                progress=lambda s, j=job, c=cfg: self._progress(j, c, s))
                 self._set(job, status="done", stage="完成", transcript_id=Path(out).name, finished_at=time.time())
+                activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=job["finished_at"] - job["started_at"])
             except Exception as e:
                 traceback.print_exc(file=sys.stderr)
                 self._set(job, status="failed", stage="失败", error=f"{type(e).__name__}: {e}", finished_at=time.time())
+                try:   # 连配置都读不出来时也别让后台线程退出
+                    activity.error(cfg or load_config(), "转录失败", job["error"], target=job["title"],
+                                   secs=job["finished_at"] - job["started_at"])
+                except Exception:
+                    traceback.print_exc(file=sys.stderr)
+
+    def _progress(self, job, cfg, s):
+        s = str(s)
+        self._set(job, stage=s.lstrip("▶ ").strip())
+        if s.lstrip().startswith("⚠"):   # 转录中某一步失败但不影响结果（比如大模型整理出错）：也记成报错
+            activity.error(cfg, "转录", s.lstrip("⚠ ").strip(), target=job["title"])
+
+
+def _summary(out, job) -> str:
+    """转录完成那条日志的内容：多长、几句、几个人、用的什么引擎"""
+    try:
+        from .transcript import fmt_ts, load
+        data = load(out)
+        return (f"{fmt_ts(data.get('duration', 0))}，{len(data['utterances'])} 句，{len(data['speakers'])} 位说话人，"
+                f"引擎 {data.get('backend') or job.get('backend') or '默认'}")
+    except Exception:
+        return "完成"

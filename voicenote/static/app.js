@@ -33,19 +33,68 @@ async function api(method, url, body, raw) {
   const text = await r.text();
   let data = null;
   try { data = JSON.parse(text); } catch (_) { /* 不是 JSON（比如 md 文本） */ }
-  if (!r.ok) { const err = new Error((data && data.error) || text || r.statusText); err.data = data; err.stale = !!(data && data.stale); throw err; }
+  if (!r.ok) {
+    const err = new Error((data && data.error) || text || r.statusText);
+    err.data = data; err.stale = !!(data && data.stale); err.status = r.status;   // 有 status 的报错，服务器已经记进日志了
+    throw err;
+  }
   return data !== null ? data : text;
 }
 
 let toastTimer = null;
-function toast(msg, isError, action) {
+// 提示：几秒后自动消失。kind = "warn" 是操作提示（比如“先把光标放到句子中间”），也会自动消失。
+// 真正的报错请用 showError：一直显示，直到点 ✕。（为了兼容，toast(msg, true) 也按报错处理）
+function toast(msg, kind, action) {
+  if (kind === true) { showError(msg); return; }
   const t = $("#toast");
   t.replaceChildren(msg);
   if (action) t.append(" ", el("button", { class: "toast-action", onclick: () => { t.hidden = true; action.fn(); } }, action.label));
-  t.className = isError ? "error" : "";
+  t.className = kind === "warn" ? "warn" : "";
   t.hidden = false;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { t.hidden = true; }, action ? 9000 : isError ? 7000 : 3500);
+  toastTimer = setTimeout(() => { t.hidden = true; }, action ? 9000 : kind === "warn" ? 6000 : 3500);
+}
+
+// ---- 报错：一直显示，直到点 ✕ 关闭；同样的报错只显示一条（后面标 ×次数）
+const nowText = () => new Date().toTimeString().slice(0, 8);
+function errHost() {   // 有弹出窗口打开时，报错要放进那个窗口里，否则会被窗口挡住、点不到
+  const open = [...document.querySelectorAll("dialog[open]")];
+  return open.length ? open[open.length - 1] : document.body;
+}
+function placeErrors() {
+  const box = $("#errors");
+  const host = errHost();
+  if (box.parentElement !== host) host.append(box);
+  renderErrAll();
+}
+function renderErrAll() {
+  const box = $("#errors");
+  const items = box.querySelectorAll(".err-box");
+  let all = $(".err-all", box);
+  if (items.length > 1 && !all) box.append(el("button", { class: "err-all", type: "button", onclick: () => { box.replaceChildren(); } }, "全部关闭"));
+  else if (items.length <= 1 && all) all.remove();
+}
+function showError(err, prefix = "", suffix = "") {
+  const raw = err instanceof Error ? err.message : String(err);
+  const msg = (prefix ? `${prefix}：` : "") + raw + suffix;
+  const box = $("#errors");
+  const same = [...box.querySelectorAll(".err-box")].find(b => b.dataset.msg === msg);
+  if (same) {
+    same.dataset.count = String(+same.dataset.count + 1);
+    $(".err-meta", same).textContent = `${nowText()} · 第 ${same.dataset.count} 次`;
+    box.prepend(same);
+  } else {
+    const b = el("div", { class: "err-box", role: "alert", "data-msg": msg, "data-count": "1" },
+      el("div", { class: "err-text" }, msg, el("span", { class: "err-meta", text: nowText() })),
+      el("button", { class: "err-x", type: "button", title: "关闭这条报错", "aria-label": "关闭", onclick: () => { b.remove(); renderErrAll(); } }, "✕"));
+    box.prepend(b);
+  }
+  placeErrors();
+  // 没经过服务器的报错（音频播放不了、连不上服务、界面出错），报给服务器记进日志；服务器返回的报错它自己已经记过了
+  if (!(err instanceof Error && err.status)) {
+    fetch("/api/activity", { method: "POST", headers: { "X-Requested-With": "voicenote", "Content-Type": "application/json" },
+      body: JSON.stringify({ message: msg.slice(0, 600) }) }).catch(() => { /* 服务停了就记不上，没办法 */ });
+  }
 }
 
 const pad = n => String(n).padStart(2, "0");
@@ -68,9 +117,9 @@ async function reloadCurrent() {
 }
 
 async function fail(e, typed) {
-  if (!e.stale) { toast(e.message, true); return; }
+  if (!e.stale) { showError(e); return; }
   try { await reloadCurrent(); } catch (_) { /* 忽略 */ }
-  toast(e.message + (typed ? `（你输入的是：「${typed}」，可以复制后重新改）` : ""), true);
+  showError(e, "", typed ? `（你输入的是：「${typed}」，可以复制后重新改）` : "");
 }
 
 // 很慢的操作（AI 核对、识别声纹……）进行期间，转写区设为只读：这期间服务器会改句子，边改边存会对不上
@@ -179,7 +228,7 @@ async function syncNow() {
       const msg = [`共 ${res.items.length} 条录音，${res.new_count} 条新的、未转录`, ...res.warnings];
       $("#sync-msg").textContent = msg.join("；");
       await refreshTranscripts();
-    } catch (e) { toast(e.message, true); }
+    } catch (e) { showError(e); }
   });
 }
 
@@ -188,7 +237,7 @@ async function uploadFiles(files) {
     try {
       toast(`上传 ${f.name}…`);
       await api("POST", `/api/upload?name=${enc(f.name)}`, undefined, f);
-    } catch (e) { toast(`${f.name}：${e.message}`, true); }
+    } catch (e) { showError(e, f.name); }
   }
   await refreshRecordings();
   toast("上传完成");
@@ -201,11 +250,11 @@ async function transcribeSelected() {
   try {
     const res = await api("POST", "/api/transcribe", body);
     const skipped = res.skipped.map(s => s.reason).join("；");
-    toast(`已加入队列 ${res.created} 条` + (skipped ? `（跳过：${skipped}）` : ""), res.created === 0);
+    toast(`已加入队列 ${res.created} 条` + (skipped ? `（跳过：${skipped}）` : ""), res.created === 0 ? "warn" : "");
     S.selected.clear();
     renderPending();
     pollJobs();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
 }
 
 let pollTimer = null;
@@ -235,7 +284,7 @@ async function openTranscript(id) {
     renderViewer();
     renderDone();
     $("#main").scrollTo(0, 0);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
 }
 
 function renderViewer() {
@@ -265,7 +314,7 @@ async function saveTitle(node) {
   const orig = node.dataset.orig ?? S.cur.title;
   const title = node.textContent.replace(/\s+/g, " ").trim();
   if (title === orig) { node.textContent = orig; return; }
-  if (!title) { node.textContent = orig; toast("录音名称不能为空", true); return; }
+  if (!title) { node.textContent = orig; toast("录音名称不能为空", "warn"); return; }
   try {
     const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/title`, { title });
     S.cur = res.data;
@@ -273,7 +322,7 @@ async function saveTitle(node) {
     refreshHistory();
     toast("录音名称已修改");
     refreshTranscripts();
-  } catch (e) { node.textContent = orig; toast(e.message, true); }
+  } catch (e) { node.textContent = orig; showError(e); }
 }
 
 function renderChips() {
@@ -317,9 +366,9 @@ function caretOffset(node) {
 async function splitAt(i, node) {
   const text = node.textContent;
   const pos = caretOffset(node);
-  if (pos === null) { toast("先点一下文字，把光标放在要断开的地方", true); return; }
+  if (pos === null) { toast("先点一下文字，把光标放在要断开的地方", "warn"); return; }
   const left = text.slice(0, pos).trim(), right = text.slice(pos).trim();
-  if (!left || !right) { toast("光标在句首或句尾，没法拆分；请放在句子中间", true); return; }
+  if (!left || !right) { toast("光标在句首或句尾，没法拆分；请放在句子中间", "warn"); return; }
   node.dataset.skip = "1";   // 页面马上重画，这个输入框不要再触发“保存”
   try {
     const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/split`,
@@ -440,7 +489,7 @@ async function saveText(i, node) {
   const orig = node.dataset.orig ?? S.cur.utterances[i].text;
   const text = node.textContent.replace(/\s+/g, " ").trim();
   if (text === orig) { node.textContent = orig; return; }
-  if (!text) { node.textContent = orig; toast("文字不能为空", true); return; }
+  if (!text) { node.textContent = orig; toast("文字不能为空", "warn"); return; }
   try {
     const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${uid}`, { text, expect: orig });
     S.cur = res.data;
@@ -484,7 +533,7 @@ function openPopover(anchor, ctx) {
       refreshTranscripts();
     } catch (e) {
       if (e.data && e.data.conflict) askMerge(anchor, ctx, name, e.data.conflict, submit);
-      else toast(e.message, true);
+      else showError(e);
     }
   };
   input.addEventListener("keydown", ev => { if (ev.key === "Enter") submit(); else if (ev.key === "Escape") closePopover(); });
@@ -540,14 +589,14 @@ function playUtt(i) {
   const audio = $("#audio");
   seekToUtt(i);
   S.stopAt = S.cur.utterances[i].end;
-  audio.play().catch(e => toast(`无法播放：${e.message}`, true));
+  audio.play().catch(e => showError(e, "无法播放"));
 }
 
 function seekToTime(sec, play) {
   const audio = $("#audio");
   S.stopAt = null;
   audio.currentTime = sec;
-  if (play) audio.play().catch(e => toast(`无法播放：${e.message}`, true));
+  if (play) audio.play().catch(e => showError(e, "无法播放"));
 }
 
 // 时间 t 对应的句子：最后一个开头不晚于 t 的句子（句子之间的空隙算前一句）
@@ -648,7 +697,7 @@ async function stepHistory(kind) {
     $("#v-title").textContent = S.cur.title;
     rerenderUtterances([]);
     toast(`${kind === "undo" ? "已撤销" : "已重做"}：${res.label}`);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
 }
 
 // AI 核对：先按学习记录核对术语和缩写，再整理口语（去语气词、停顿和重复，加标点并断句）。人工校对过的句子也在范围内
@@ -694,7 +743,7 @@ function openRest() {
 async function identifyRest(ev) {
   ev.preventDefault();
   const upto = parseInt($("#rest-upto").value, 10);
-  if (!(upto >= 1)) { toast("请填写已校对到第几句", true); return; }
+  if (!(upto >= 1)) { toast("请填写已校对到第几句", "warn"); return; }
   $("#dlg-rest").close();
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
@@ -745,7 +794,7 @@ async function reidentify() {
     box.append(el("h3", { text: "已确认的名字，和声纹库对一下" }));
     if (!res.warnings.length) box.append(el("p", { class: "muted small", text: "声纹库里还没有这些人在别的录音里的声纹，没法对照。" }));
     for (const w of res.warnings) box.append(el("div", { class: "recent", text: `${w.ok ? "✔" : "⚠"} ${label(w.speaker)}：与声纹库里的“${w.name}”相似度 ${w.score}${w.ok ? "" : "，偏低，请确认这位说话人的名字对不对、句子有没有分错人"}` }));
-    if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, true);
+    if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, "warn");
     $("#reid-title").textContent = "重新识别声纹";
     $("#dlg-reid").showModal();
   } catch (e) { await fail(e); }
@@ -816,7 +865,7 @@ async function showNote(kind, force, opts = { autoCollapse: true }) {
   const btn = $(`#btn-${kind}`);
   const base = `/api/transcripts/${enc(S.cur.id)}`;
   const me = $("#me").value;
-  if (kind === "coach" && !me && (force || !S.notes.coach)) { toast("请先在“分析谁的发言”里选择一位说话人", true); return; }
+  if (kind === "coach" && !me && (force || !S.notes.coach)) { toast("请先在“分析谁的发言”里选择一位说话人", "warn"); return; }
   try {
     let note;
     if (!force && S.notes[key]) {
@@ -834,7 +883,7 @@ async function showNote(kind, force, opts = { autoCollapse: true }) {
     renderPanel(kind);
     if (opts.autoCollapse) setUttsCollapsed(true);   // 从下面的按钮生成 / 打开时，转录校对自动收起，腾出页面
     scrollToBlock(panelEl(kind));
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
 }
 
 // ---- 圆圈数字（引用）：①–⑳ ㉑–㉟ ㊱–㊿，更大的写成 ⟨51⟩
@@ -986,7 +1035,7 @@ async function toggleTask(box) {
   } catch (e) {
     box.checked = !checked;
     li.classList.toggle("done", !checked);
-    toast(e.message, true);
+    showError(e);
   } finally { box.disabled = false; }
 }
 
@@ -994,7 +1043,7 @@ async function copyNote(kind) {
   const p = S.panels[kind];
   if (!p) return;
   try { await navigator.clipboard.writeText(p.md); toast("已复制"); }
-  catch (_) { toast("浏览器不允许复制，请用“下载 .md”", true); }
+  catch (_) { toast("浏览器不允许复制，请用“下载 .md”", "warn"); }
 }
 
 // ------------------------------------------------------------------ 设置
@@ -1030,7 +1079,7 @@ async function openSettings() {
       box.append(el("div", { class: "field" }, el("label", { text: label }), input, hint ? el("div", { class: "hint", text: hint }) : null));
     }
     $("#dlg-settings").showModal();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
 }
 
 async function saveSettings(ev) {
@@ -1045,18 +1094,45 @@ async function saveSettings(ev) {
     $("#dlg-settings").close();
     toast("设置已保存");
     loadState();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { showError(e); }
+}
+
+// ------------------------------------------------------------------ 日志
+let logTimer = null;
+const fmtLogTime = ts => (ts || "").slice(5, 19).replace("T", " ");
+async function loadLog() {
+  try {
+    const res = await api("GET", `/api/activity?limit=300${$("#log-errors").checked ? "&errors=1" : ""}`);
+    $("#log-path").textContent = `保存在 ${res.path}`;
+    $("#log-path").title = res.path;
+    const body = $("#log-body");
+    if (!res.items.length) { body.replaceChildren(el("div", { class: "log-empty", text: $("#log-errors").checked ? "没有报错" : "还没有记录" })); return; }
+    body.replaceChildren(el("div", { class: "log-list" }, ...res.items.map(e => el("div", { class: "log-row" + (e.level === "error" ? " error" : "") },
+      el("span", { class: "when", text: fmtLogTime(e.ts) }),
+      el("span", { class: "op", text: e.op || "" }),
+      el("span", { class: "msg" },
+        e.target ? el("span", { class: "target", text: `「${e.target}」 ` }) : null,
+        e.msg || "",
+        e.secs !== undefined && e.secs >= 1 ? el("span", { class: "secs", text: `用时 ${e.secs >= 60 ? `${Math.floor(e.secs / 60)} 分 ${Math.round(e.secs % 60)} 秒` : `${e.secs} 秒`}` }) : null)))));
+  } catch (e) { showError(e); }
+}
+async function openLog() {
+  await loadLog();
+  const dlg = $("#dlg-log");
+  if (!dlg.open) dlg.showModal();
+  clearInterval(logTimer);
+  logTimer = setInterval(() => { if (dlg.open) loadLog(); }, 4000);   // 开着的时候自动刷新（比如看转录进度、报错）
 }
 
 // ------------------------------------------------------------------ 学习
 async function openLearn() {
   try { renderLearn(await api("GET", "/api/learning")); $("#dlg-learn").showModal(); }
-  catch (e) { toast(e.message, true); }
+  catch (e) { showError(e); }
 }
 
 async function ruleAction(body) {
   try { renderLearn(await api("POST", "/api/learning/rules", body)); }
-  catch (e) { toast(e.message, true); }
+  catch (e) { showError(e); }
 }
 
 function renderLearn(L) {
@@ -1122,6 +1198,10 @@ async function loadState() {
   try {
     const st = await api("GET", "/api/state");
     $("#welcome-hint").textContent = st.llm_configured ? "" : "提示：还没有配置大模型 API key。生成会议摘要和教练前，请先在“设置”里填写。";
+    if (!S.warned) {   // 启动时发现的数据问题（数据放在了程序目录里、升级前备份失败……）：一直显示，直到你关掉
+      S.warned = true;
+      for (const w of st.warnings || []) { const e = new Error(w); e.status = 200; showError(e, "数据"); }
+    }
   } catch (_) { /* 忽略 */ }
 }
 
@@ -1130,6 +1210,24 @@ function init() {
   $("#btn-transcribe").addEventListener("click", transcribeSelected);
   $("#btn-settings").addEventListener("click", openSettings);
   $("#btn-learn").addEventListener("click", openLearn);
+  $("#btn-log").addEventListener("click", openLog);
+  $("#log-refresh").addEventListener("click", loadLog);
+  $("#log-errors").addEventListener("change", loadLog);
+  // 弹出窗口打开后，已有的报错也挪进去（模态窗口外面的东西点不到）
+  const showModal = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function () { showModal.call(this); placeErrors(); };
+  // 所有弹出窗口：右上角 ✕ 关闭；关闭后报错挪回页面上（或下一个还开着的窗口里）
+  for (const dlg of document.querySelectorAll("dialog")) {
+    $(".dlg-x", dlg)?.addEventListener("click", () => dlg.close("cancel"));
+    dlg.addEventListener("close", () => { if (dlg.id === "dlg-log") clearInterval(logTimer); placeErrors(); });
+  }
+  // 界面自己的程序错误也显示出来、记进日志（不然出了问题只能看浏览器控制台）
+  window.addEventListener("error", ev => { if (ev.message) showError(`界面出错：${ev.message}`); });
+  window.addEventListener("unhandledrejection", ev => {
+    const r = ev.reason;
+    if (r instanceof Error && r.status) return;   // 服务器返回的报错，调用的地方会显示
+    showError(`界面出错：${r && r.message ? r.message : r}`);
+  });
   $("#settings-save").addEventListener("click", saveSettings);
   $("#search").addEventListener("input", renderDone);
   $("#file-upload").addEventListener("change", ev => { uploadFiles([...ev.target.files]); ev.target.value = ""; });
@@ -1153,7 +1251,7 @@ function init() {
   document.addEventListener("keydown", ev => {
     const a = document.activeElement;
     if (!S.cur || (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))) return;   // 正在输入文字时，用浏览器自己的撤销
-    if (!(ev.ctrlKey || ev.metaKey) || $("#dlg-settings").open || $("#dlg-learn").open) return;
+    if (!(ev.ctrlKey || ev.metaKey) || document.querySelector("dialog[open]")) return;
     const k = ev.key.toLowerCase();
     if (k === "z" && !ev.shiftKey) { ev.preventDefault(); stepHistory("undo"); }
     else if ((k === "z" && ev.shiftKey) || k === "y") { ev.preventDefault(); stepHistory("redo"); }
@@ -1183,7 +1281,7 @@ function init() {
   initRefs();
   initPlayer();
   loadState();
-  refreshLists().catch(e => toast(e.message, true));
+  refreshLists().catch(e => showError(e));
   pollJobs();
 }
 

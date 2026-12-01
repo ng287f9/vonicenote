@@ -20,7 +20,7 @@ from pathlib import Path
 
 from .transcript import CJK, file_lock, join_text, write_atomic
 
-ROTATE_BYTES = 5 << 20   # corrections.jsonl 超过 5MB 就滚动：旧的改名为 corrections.1.jsonl
+ROTATE_BYTES = 5 << 20   # corrections.jsonl 超过 5MB 就滚动：旧的改名为 corrections.<时间>.jsonl 存档（不删除）
 
 
 def _guard(cfg):
@@ -57,6 +57,15 @@ MAX_TOKENS_WRONG = 6
 MAX_TOKENS_RIGHT = 8
 
 
+def _archive_name(path: Path) -> Path:
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest, n = path.with_name(f"{path.stem}.{stamp}{path.suffix}"), 1
+    while dest.exists():
+        n += 1
+        dest = path.with_name(f"{path.stem}.{stamp}-{n}{path.suffix}")
+    return dest
+
+
 def _now() -> str:
     return datetime.datetime.now().isoformat(timespec="seconds")
 
@@ -79,7 +88,15 @@ def _load(cfg) -> dict:
         try:
             g.update(json.loads(p.read_text(encoding="utf-8")))
         except (OSError, ValueError):
-            pass  # 文件损坏时从空词表开始；原始记录 corrections.jsonl 仍在
+            # 文件损坏时从空词表开始，但先把坏文件另存一份：否则下一次保存就把它覆盖了，学到的内容再也找不回
+            bad = p.with_name(f"glossary.damaged-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+            try:
+                if not bad.exists():
+                    p.replace(bad)
+            except OSError:
+                pass
+            from . import activity
+            activity.error(cfg, "读取学习记录", f"glossary.json 已损坏，已另存为 {bad.name}，先从空词表开始（原始记录 corrections.jsonl 还在）")
     return g
 
 
@@ -91,8 +108,8 @@ def log_event(cfg, kind: str, **fields) -> None:
     line = json.dumps({"ts": _now(), "type": kind, **fields}, ensure_ascii=False)
     with _guard(cfg):
         path = _dir(cfg) / "corrections.jsonl"
-        if path.exists() and path.stat().st_size > ROTATE_BYTES:
-            path.replace(path.with_name("corrections.1.jsonl"))
+        if path.exists() and path.stat().st_size > ROTATE_BYTES:   # 滚动：旧的改名存档（带时间，永不覆盖、不删除）
+            path.replace(_archive_name(path))
         with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 

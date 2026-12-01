@@ -174,10 +174,33 @@ def apply_reidentification(out_dir: Path, plan: dict, cfg) -> None:
     np.savez(npz, **plan["clusters"])
 
 
+BACKUP_FILES = ("transcript.json", "transcript.md", "transcript.txt", "embeddings.npz", "embeddings.npz.bak", "notes.json")
+
+
+def backup_previous(out_dir: Path):
+    """重新转写前，把这个目录里会被覆盖的东西复制到 backups/<时间>/（每次一份，永不覆盖）。没有旧内容返回 None"""
+    out_dir = Path(out_dir)
+    files = [out_dir / n for n in BACKUP_FILES if (out_dir / n).is_file()]
+    files += [p for p in out_dir.glob("*.md") if p.name != "transcript.md"] + list(out_dir.glob("*.refs.json"))
+    if not (out_dir / "transcript.json").is_file():
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest, n = out_dir / "backups" / stamp, 1
+    while dest.exists():
+        n += 1
+        dest = out_dir / "backups" / f"{stamp}-{n}"
+    dest.mkdir(parents=True)
+    for f in files:
+        shutil.copy2(f, dest / f.name)
+    if (out_dir / "history").is_dir():
+        shutil.copytree(out_dir / "history", dest / "history")
+    return dest
+
+
 def process(src, cfg, backend=None, language=None, num_speakers=None, min_speakers=None,
             max_speakers=None, title=None, recorded=None, progress=print) -> Path:
     """转写一条录音。progress(str) 收到当前阶段的说明（界面用它显示进度）。
-    如果这条录音之前转写过，旧的 transcript.json 会先备份为 transcript.json.bak，避免覆盖你的修改。"""
+    如果这条录音之前转写过，旧的转写稿（含你的修改）、声纹、撤销记录会先整份备份到 backups/<时间>/，不会被覆盖。"""
     src = Path(src).expanduser().resolve()
     backend = backend or cfg["backend"]
     language = language or cfg["language"]
@@ -233,6 +256,9 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         }
         T.ensure_ids(data)
         out_dir.mkdir(parents=True, exist_ok=True)
+        saved = backup_previous(out_dir)   # 下面会覆盖 embeddings.npz 和 transcript.json：先把以前的整份留底
+        if saved:
+            progress(f"这条录音以前转写过：原来的转写稿和你的修改已备份到 {saved.relative_to(out_dir)}")
 
         progress("提取声纹…")
         try:
@@ -246,10 +272,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
     db = VoiceDB(cfg["db_path"])
     data = apply_identification(out_dir, data, db, cfg)
 
-    old = out_dir / "transcript.json"
-    if old.exists():
-        shutil.copy2(old, out_dir / "transcript.json.bak")
-    shutil.rmtree(out_dir / "history", ignore_errors=True)  # 重新转写之后，旧的撤销记录对不上了
+    shutil.rmtree(out_dir / "history", ignore_errors=True)  # 重新转写之后，旧的撤销记录对不上了（已在 backups/ 里留底）
     try:  # 网页播放用的小体积副本
         to_playback(src, out_dir / "audio.m4a")
         data["audio"] = "audio.m4a"

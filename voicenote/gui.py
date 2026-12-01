@@ -9,6 +9,7 @@ import json
 import mimetypes
 import re
 import sys
+import time
 import traceback
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import config as C
-from . import learning, library, llm, notes, store
+from . import activity, learning, library, llm, notes, store
 from . import transcript as T
 from .jobs import JobManager
 
@@ -29,6 +30,7 @@ AUDIO_TYPES = {".m4a": "audio/mp4", ".mp4": "audio/mp4", ".mp3": "audio/mpeg", "
 LANG_RE = re.compile(r"^(auto|multi|[a-z]{2,3}(-[A-Za-z]{2,4})?)$")
 
 JOBS = JobManager()
+STARTUP_WARNINGS = []   # 启动时发现的数据问题（数据放在程序目录里、升级前备份失败…），界面打开时显示
 
 # 设置页可修改的项：{键: (类型, 可选值)}。secret 类的值不会发给浏览器，只告诉它“是否已设置”
 SETTINGS = {
@@ -84,6 +86,38 @@ def apply_settings(body: dict) -> None:
         updates[key] = value
     if updates:
         C.save_config(updates)
+
+
+# 每个接口在日志里叫什么。KEY_OPS 里的成功了也记一条；其余的只在出错时记
+OP_LABELS = {
+    "h_state": "读取状态", "h_recordings": "刷新录音列表", "h_sync": "同步 iCloud 录音", "h_upload": "上传录音",
+    "h_transcribe": "加入转录队列", "h_jobs": "读取转录进度", "h_transcripts": "读取转写稿列表", "h_transcript": "打开转写稿",
+    "h_speaker": "修改说话人", "h_utterance": "修改句子", "h_reidentify": "重新识别声纹", "h_identify_rest": "识别其余句子",
+    "h_llm_review": "AI 核对", "h_title": "修改录音名称", "h_note": "读取摘要 / 教练", "h_note_check": "勾选行动项",
+    "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
+    "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
+}
+KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
+_SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
+               "undo": "撤销", "redo": "重做", "summary": "生成会议摘要", "coach": "生成教练"}
+
+
+def _op_info(name: str, path: str, groups: list) -> dict:
+    """这个请求在日志里怎么写：{name, label, tid}"""
+    label = OP_LABELS.get(name)
+    if name in ("h_structure", "h_undo", "h_generate"):
+        label = _SUB_LABELS.get(groups[-1], name)
+    tid = groups[0] if path.startswith("/api/transcripts/") and groups else ""
+    return {"name": name, "label": label or path, "tid": tid}
+
+
+def _title_of(cfg, tid: str) -> str:
+    if not tid:
+        return ""
+    try:
+        return T.load(store.resolve_dir(cfg, tid)).get("title") or tid
+    except Exception:
+        return tid
 
 
 def known_people(cfg: dict) -> list:
@@ -174,6 +208,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _dispatch(self, method):
+        self._op, self.log_msg, self._t0 = None, None, time.time()
         try:
             if not self._allowed(method):
                 self.close_connection = True
@@ -195,26 +230,53 @@ class Handler(BaseHTTPRequestHandler):
                 if m == method:
                     hit = re.fullmatch(pattern, path)
                     if hit:
-                        fn(self, query, *[unquote(g) if g is not None else "" for g in hit.groups()])
+                        groups = [unquote(g) if g is not None else "" for g in hit.groups()]
+                        self._op = _op_info(fn.__name__, path, groups)
+                        fn(self, query, *groups)
+                        self._log_ok()
                         return
+            self._log_fail(f"没有这个接口：{method} {path}")
             self._error(404, "not found")
         except (BrokenPipeError, ConnectionResetError):
             pass  # 浏览器中途取消（比如拖动播放进度条），不是错误
         except store.NotFound as e:
+            self._log_fail(str(e))   # 先记日志再回复：界面显示报错时，日志里已经有了
             self._safe_error(404, str(e))
         except store.MergeConflict as e:
-            self._json({"error": str(e), "conflict": e.info}, 409)
+            self._json({"error": str(e), "conflict": e.info}, 409)   # 只是请用户确认要不要合并，不算报错
         except store.Stale as e:
+            self._log_fail(str(e))
             self._json({"error": str(e), "stale": True}, 409)
         except llm.LLMNotConfigured as e:
+            self._log_fail(str(e))
             self._safe_error(400, str(e))
         except llm.LLMError as e:
+            self._log_fail(str(e))
             self._safe_error(502, str(e))
         except ValueError as e:
+            self._log_fail(str(e))
             self._safe_error(400, str(e))
+        except Exception as e:
+            traceback.print_exc(file=sys.stderr)
+            self._log_fail(f"内部错误 {type(e).__name__}: {e}")
+            self._safe_error(500, "内部错误，详情见「日志」或运行 voicenote 的终端")
+
+    # ---------------------------------------------------------------- 日志
+    def _log_ok(self):
+        op = self._op
+        if op and op["name"] in KEY_OPS:
+            cfg = C.load_config()
+            activity.log(cfg, op["label"], self.log_msg or "完成", target=_title_of(cfg, op["tid"]),
+                         secs=time.time() - self._t0)
+
+    def _log_fail(self, message: str):
+        """出错的请求都记一条（被拒绝的跨站请求不记，免得别的网页能往日志里灌东西）"""
+        op = self._op or {"label": "请求", "tid": ""}
+        try:
+            cfg = C.load_config()
+            activity.error(cfg, op["label"], message, target=_title_of(cfg, op["tid"]), secs=time.time() - self._t0)
         except Exception:
             traceback.print_exc(file=sys.stderr)
-            self._safe_error(500, "内部错误，详情见运行 voicenote 的终端")
 
     def _safe_error(self, code, msg):
         try:
@@ -227,13 +289,18 @@ class Handler(BaseHTTPRequestHandler):
         cfg = C.load_config()
         self._json({"llm_configured": bool(cfg.get("llm_api_key")), "backend": cfg["backend"],
                     "self_name": cfg["self_name"], "notes_language": cfg["notes_language"],
-                    "language": cfg["language"]})
+                    "language": cfg["language"], "warnings": list(STARTUP_WARNINGS)})
 
     def h_recordings(self, q):
         self._json(library.scan(C.load_config()))
 
     def h_sync(self, q):
-        self._json(library.scan(C.load_config(), download=True, mark_seen=True))
+        cfg = C.load_config()
+        res = library.scan(cfg, download=True, mark_seen=True)
+        self.log_msg = f"共 {len(res['items'])} 条录音，{res.get('new_count', 0)} 条新的、未转录"
+        for w in res.get("warnings") or []:   # 同步中的问题（找不到文件夹、下载失败）单独记成报错
+            activity.error(cfg, "同步 iCloud 录音", w)
+        self._json(res)
 
     def h_upload(self, q):
         cfg = C.load_config()
@@ -264,6 +331,7 @@ class Handler(BaseHTTPRequestHandler):
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
+        self.log_msg = f"{dest.name}（{size / 1048576:.1f} MB）"
         self._json({"ok": True, "name": dest.name})
 
     def h_transcribe(self, q):
@@ -293,6 +361,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 todo.append(it)
         created = JOBS.submit(todo, backend=backend, language=language, num_speakers=n or None)
+        names = "、".join(j["title"] for j in created[:10]) + ("…" if len(created) > 10 else "")
+        self.log_msg = f"{len(created)} 条" + (f"：{names}" if names else "") + \
+            (f"（跳过 {len(skipped)} 条：" + "；".join(sorted({x['reason'] for x in skipped})) + "）" if skipped else "") + \
+            (f"，引擎 {backend}" if backend else "")
         self._json({"created": len(created), "skipped": skipped})
 
     def h_jobs(self, q):
@@ -340,15 +412,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_reidentify(self, q, tid):
         self._body_json()
-        self._json(store.reidentify(C.load_config(), tid))
+        res = store.reidentify(C.load_config(), tid)
+        self.log_msg = f"{len(res.get('changes') or [])} 位说话人有变化" + \
+            (f"；提醒：{'；'.join(str(w) for w in res['warnings'])}" if res.get("warnings") else "")
+        self._json(res)
 
     def h_identify_rest(self, q, tid):
         body = self._body_json()
-        self._json(store.identify_rest(C.load_config(), tid, body.get("upto")))
+        res = store.identify_rest(C.load_config(), tid, body.get("upto"))
+        self.log_msg = (f"参照 {res.get('references', 0)} 句，检查 {res.get('checked', 0)} 句，改了 {len(res.get('changes') or [])} 句，"
+                        f"拿不准 {res.get('uncertain', 0)} 句")
+        self._json(res)
 
     def h_llm_review(self, q, tid):
         self._body_json()
-        self._json(store.llm_review(C.load_config(), tid))
+        res = store.llm_review(C.load_config(), tid)
+        st = res.get("stats") or {}
+        self.log_msg = (f"整理 {st.get('changed', 0)} 句，多断出 {st.get('split', 0)} 句，删掉 {st.get('removed', 0)} 句；"
+                        f"按学习记录修正 {len(res.get('fixes') or [])} 句")
+        self._json(res)
 
     def h_undo(self, q, tid, op):
         self._body_json()
@@ -365,9 +447,11 @@ class Handler(BaseHTTPRequestHandler):
         if kind == "summary":
             lang = body.get("language") or cfg["notes_language"]
             res = notes.generate(cfg, d, "summary", lang)
+            self.log_msg = f"{notes.LANGS.get(lang, lang)}，模型 {cfg.get('llm_model')}"
         else:  # 教练没有语言选项：按你说的话决定
             me = T.sanitize_name(body["me"]) if str(body.get("me") or "").strip() else ""
             res = notes.generate(cfg, d, "coach", me=me)
+            self.log_msg = f"分析「{res['meta'].get('speaker', me)}」的发言，模型 {cfg.get('llm_model')}"
             if me and me != cfg["self_name"]:
                 C.save_config({"self_name": me})  # 生成成功后才记住“分析谁的发言”
         self._json({**res, "notes": notes.status(d, T.load(d))})
@@ -440,8 +524,39 @@ class Handler(BaseHTTPRequestHandler):
         self._json(settings_view(C.load_config()))
 
     def h_put_settings(self, q):
-        apply_settings(self._body_json())
-        self._json(settings_view(C.load_config()))
+        body = self._body_json()
+        before = C.load_config()
+        apply_settings(body)
+        after = C.load_config()
+        changed = []
+        for k in body:   # 只记改了哪几项；密钥只写“已更新 / 已清除”，不写值
+            if before.get(k) == after.get(k):
+                continue
+            if SETTINGS[k][0] == "secret":
+                changed.append(f"{k}（{'已更新' if after.get(k) else '已清除'}）")
+            else:
+                changed.append(f"{k} = {after.get(k)}")
+        self.log_msg = "改了：" + "；".join(changed) if changed else "没有改动"
+        self._json(settings_view(after))
+
+    def h_get_activity(self, q):
+        cfg = C.load_config()
+        try:
+            limit = max(1, min(int((q.get("limit") or ["300"])[0]), 1000))
+        except ValueError:
+            limit = 300
+        self._json({"items": activity.recent(cfg, limit, errors_only=(q.get("errors") or [""])[0] == "1"),
+                    "path": str(activity._dir(cfg) / "activity.jsonl")})
+
+    def h_post_activity(self, q):
+        """界面里自己发现的报错（比如音频播放不了），没有经过服务器，由界面报上来"""
+        body = self._body_json()
+        msg = body.get("message")
+        if not isinstance(msg, str) or not msg.strip():
+            raise ValueError("message 不能为空")
+        op = body.get("op") if isinstance(body.get("op"), str) else ""
+        activity.error(C.load_config(), ("界面：" + op.strip())[:60] if op.strip() else "界面", msg)
+        self._json({"ok": True})
 
 
 ROUTES = [
@@ -469,6 +584,8 @@ ROUTES = [
     ("POST", r"/api/learning/rules", Handler.h_rules),
     ("GET", r"/api/settings", Handler.h_get_settings),
     ("PUT", r"/api/settings", Handler.h_put_settings),
+    ("GET", r"/api/activity", Handler.h_get_activity),
+    ("POST", r"/api/activity", Handler.h_post_activity),
 ]
 
 

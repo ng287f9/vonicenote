@@ -75,12 +75,14 @@ def load_config() -> dict:
 
 def save_config(updates: dict) -> None:
     """把修改合并写进配置文件（只写用户改过的键；文件权限 600，因为里面有 API key）"""
-    current = {}
-    if CONFIG_PATH.exists():
-        current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    current.update(updates)
+    from .transcript import file_lock
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, CONFIG_PATH)
+    with file_lock(CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")):   # 读—改—写期间，别的进程不能同时改
+        current = {}
+        if CONFIG_PATH.exists():
+            current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        current.update(updates)
+        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CONFIG_PATH)

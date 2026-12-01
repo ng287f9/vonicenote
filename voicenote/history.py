@@ -4,6 +4,7 @@
 只保存会被修改的部分（句子、说话人、录音名），最多保留最近 MAX 步。
 改说话人时还会连同声纹库里相关的几行一起存下来，撤销时一并放回，错误的声纹不会留下。
 """
+import base64
 import copy
 import json
 import shutil
@@ -52,13 +53,32 @@ def _remove(d, seq: int) -> None:
     (_dir(d) / f"{seq:06d}.json").unlink(missing_ok=True)
 
 
-def push(d, label: str, snap: dict, db=None, learned=None) -> None:
+def capture_files(d, names=("embeddings.npz",)) -> dict:
+    """某些步骤还会改转写目录里的文件（比如声纹文件），连同这一步一起存下来，撤销时放回去。{文件名: base64}"""
+    out = {}
+    for name in names:
+        p = Path(d) / name
+        if p.is_file():
+            out[name] = base64.b64encode(p.read_bytes()).decode("ascii")
+    return out
+
+
+def restore_files(d, files: dict, names=("embeddings.npz",)) -> None:
+    for name in names:
+        p = Path(d) / name
+        if name in files:
+            p.write_bytes(base64.b64decode(files[name]))
+        elif p.exists():
+            p.unlink()
+
+
+def push(d, label: str, snap: dict, db=None, learned=None, files=None) -> None:
     """记一步新的修改（snap 是修改之前的样子）。新的修改会让“重做”失效。"""
     idx = _index(d)
     for seq in idx["redo"]:
         _remove(d, seq)
     idx["redo"] = []
-    idx["undo"].append(_write(d, idx, {"label": label, "snapshot": snap, "db": db, "learned": learned}))
+    idx["undo"].append(_write(d, idx, {"label": label, "snapshot": snap, "db": db, "learned": learned, "files": files}))
     while len(idx["undo"]) > MAX:
         _remove(d, idx["undo"].pop(0))
     _save_index(d, idx)

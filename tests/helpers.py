@@ -1,0 +1,141 @@
+"""测试用的小工具：隔离的配置目录、假的大模型服务、造一份转写稿。只用标准库。
+
+用法：python -m unittest discover -s tests -p "test_app_*.py" -v
+（tests/test_core.py 是需要 ffmpeg / numpy 的集成脚本，不在这里面。）
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+for _k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "ASSEMBLYAI_API_KEY", "DEEPGRAM_API_KEY", "HF_TOKEN"):
+    os.environ.pop(_k, None)   # 测试绝不能碰到真的大模型
+
+from voicenote import config as C  # noqa: E402
+from voicenote import transcript as T  # noqa: E402
+
+
+class FakeLLMServer:
+    """假的大模型服务（Anthropic Messages 格式）。handler(system, user) -> 返回字典（会被序列化成 JSON 文本）。
+    也可以返回 ("raw", 文本) 或 ("status", 状态码, 内容) 来模拟异常。"""
+
+    def __init__(self, handler):
+        self.calls = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                outer.calls.append(body)
+                if "messages" in body and body["messages"] and body.get("system") is not None:
+                    system, user = body["system"], body["messages"][0]["content"]
+                else:   # OpenAI 格式
+                    system, user = body["messages"][0]["content"], body["messages"][1]["content"]
+                out = handler(system, user)
+                status, stop = 200, "end_turn"
+                if isinstance(out, tuple) and out[0] == "status":
+                    status, payload = out[1], out[2]
+                elif isinstance(out, tuple) and out[0] == "raw":
+                    payload = {"content": [{"type": "text", "text": out[1]}], "stop_reason": "end_turn"}
+                elif isinstance(out, tuple) and out[0] == "truncated":
+                    payload = {"content": [{"type": "text", "text": out[1]}], "stop_reason": "max_tokens"}
+                else:
+                    text = json.dumps(out, ensure_ascii=False)
+                    payload = {"content": [{"type": "text", "text": text}], "stop_reason": stop,
+                               "choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.server = HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def tidy_handler(table=None):
+    """整理口语的假回复：table 里有的句子按 table 返回，其余原样加个句号。核对（Vocabulary 开头）返回没有改动"""
+    table = table or {}
+
+    def h(system, user):
+        if user.startswith("Lines:"):
+            items = []
+            for m in re.finditer(r"\[#(\d+)\] (.*)", user):
+                t = m.group(2)
+                items.append({"id": int(m.group(1)), "sentences": table.get(t, [t])})
+            return {"items": items}
+        return {"fixes": []}
+    return h
+
+
+class AppTestCase(unittest.TestCase):
+    """每个测试一个独立的配置和数据目录；默认不配置大模型"""
+
+    llm_server = None
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._old_config = C.CONFIG_PATH
+        C.CONFIG_PATH = self.tmp / "home" / "config.json"
+        self.write_config()
+        self.cfg = C.load_config()
+
+    def tearDown(self):
+        C.CONFIG_PATH = self._old_config
+        if self.llm_server:
+            self.llm_server.close()
+            self.llm_server = None
+        self._tmp.cleanup()
+
+    def write_config(self, **extra):
+        conf = {"output_dir": str(self.tmp / "out"), "db_path": str(self.tmp / "db.sqlite"),
+                "learning_dir": str(self.tmp / "learning"), "upload_dir": str(self.tmp / "up"),
+                "watch_dir": str(self.tmp / "memos"), "llm_tidy": False, "llm_proofread": False,
+                "self_name": "周瑜", "llm_model": "m", **extra}
+        C.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        C.CONFIG_PATH.write_text(json.dumps(conf), encoding="utf-8")
+        self.cfg = C.load_config()
+
+    def use_llm(self, handler, **extra):
+        self.llm_server = FakeLLMServer(handler)
+        self.write_config(llm_api_key="k", llm_base_url=self.llm_server.url, **extra)
+        return self.llm_server
+
+    def make(self, tid, texts, speakers=None, speaker_of=None, **extra):
+        """造一份转写稿，每句 10 秒一格。texts 里的元素可以是字符串，或带字段的 dict"""
+        d = self.tmp / "out" / tid
+        d.mkdir(parents=True, exist_ok=True)
+        utts = []
+        for i, t in enumerate(texts):
+            u = {"speaker": (speaker_of or (lambda i: "S1"))(i), "start": i * 10, "end": i * 10 + 8}
+            u.update(t if isinstance(t, dict) else {"text": t})
+            utts.append(u)
+        data = {"title": tid, "source": "x", "language": "zh", "recorded": "2026-11-30T07:00:00", "rev": 0,
+                "duration": len(texts) * 10, "created": "2026", "embedding_model": "m", "utterances": utts,
+                "speakers": speakers or {"S1": {"name": "周瑜", "confirmed": True}}, **extra}
+        T.save(d, data)
+        return d
+
+    def load(self, tid):
+        return T.load(self.tmp / "out" / tid)
+
+    def texts(self, tid):
+        return [u["text"] for u in self.load(tid)["utterances"]]

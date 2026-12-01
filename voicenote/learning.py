@@ -18,9 +18,29 @@ import re
 import threading
 from pathlib import Path
 
-from .transcript import CJK, join_text, write_atomic
+from .transcript import CJK, file_lock, join_text, write_atomic
 
-_LOCK = threading.RLock()
+ROTATE_BYTES = 5 << 20   # corrections.jsonl 超过 5MB 就滚动：旧的改名为 corrections.1.jsonl
+
+
+def _guard(cfg):
+    """学习记录的锁：线程锁 + 跨进程文件锁（命令行和网页同时运行时，“读—改—写”不会互相覆盖）"""
+    return file_lock(Path(cfg["learning_dir"]) / ".lock")
+
+
+def _tail_lines(path: Path, n: int) -> list:
+    """从文件尾部读最后 n 行，不用把整个文件读进来"""
+    if not path.exists():
+        return []
+    with open(path, "rb") as f:
+        f.seek(0, 2)
+        pos, block, data = f.tell(), 65536, b""
+        while pos > 0 and data.count(b"\n") <= n:
+            step = min(block, pos)
+            pos -= step
+            f.seek(pos)
+            data = f.read(step) + data
+    return data.decode("utf-8", "ignore").splitlines()[-n:]
 
 # 一个“词”：英文单词（含 can't / node.js / e-mail）、单个汉字、或单个其他符号
 _TOKEN = re.compile(r"[A-Za-z0-9]+(?:['’.\-][A-Za-z0-9]+)*|[\u4e00-\u9fff]|\S")
@@ -69,8 +89,12 @@ def _save(cfg, g: dict) -> None:
 
 def log_event(cfg, kind: str, **fields) -> None:
     line = json.dumps({"ts": _now(), "type": kind, **fields}, ensure_ascii=False)
-    with _LOCK, open(_dir(cfg) / "corrections.jsonl", "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    with _guard(cfg):
+        path = _dir(cfg) / "corrections.jsonl"
+        if path.exists() and path.stat().st_size > ROTATE_BYTES:
+            path.replace(path.with_name("corrections.1.jsonl"))
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
 
 
 # ---------------------------------------------------------------- 从改动里提炼词条
@@ -124,7 +148,7 @@ def mine_pairs(before: str, after: str) -> list:
 
 
 def mine_deleted(before: str, after: str) -> list:
-    """用户删掉的词（“嗯”“那个”“就是”这类口头语）：只取 1–2 个词、很短的纯删除"""
+    """用户删掉的词（“嗯”“那个”“就是”这类口头语）：只取最多 4 个词（6 个字符以内）的纯删除"""
     a, b = _tokens(before), _tokens(after)
     out = []
     for op, i1, i2, _, _ in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -164,13 +188,31 @@ def acronyms(text: str) -> list:
     return out
 
 
-def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str) -> dict:
+def undone_ai_pairs(fix: dict, current: str, new: str) -> list:
+    """你这次修改，是不是把大模型的某处改动改回去了？返回被你改回去的那些改动 [{"core_wrong","core_right",…}]。
+
+    fix 是 {"before": 大模型改之前的句子, "after": 改之后的句子}。大模型把 X 改成 Y，你又把 Y 改成 X，就算“否决”。
+    整句改回大模型改动之前的样子，也算（此时返回它的全部改动）。"""
+    ai = mine_pairs(fix.get("before", ""), fix.get("after", ""))
+    if not ai:
+        return []
+    if new.strip() == fix.get("before", "").strip():
+        return ai
+    mine = {(p["core_wrong"], p["core_right"]) for p in mine_pairs(current, new)}
+    return [a for a in ai if (a["core_right"], a["core_wrong"]) in mine]
+
+
+def learn_text_edit(cfg, transcript_id: str, index: int, speaker: str, before: str, after: str,
+                    skip_inverse_of=()) -> dict:
     """记录一次文字修改并更新词表。
     返回 {"pairs": 提炼出的词条 [{"wrong","right",…}], "acronyms": 新出现的英文缩写 [str], "deleted": 被你删掉的词 [str]}"""
     pairs = mine_pairs(before, after)
+    if skip_inverse_of:   # 你只是把大模型改错的地方改了回去，不能反过来学成“大模型的输出是错写法”
+        inv = {(a["core_right"], a["core_wrong"]) for a in skip_inverse_of}
+        pairs = [p for p in pairs if (p["core_wrong"], p["core_right"]) not in inv]
     deleted = mine_deleted(before, after)
     new_acr = [a for a in acronyms(after) if a not in acronyms(before)]
-    with _LOCK:
+    with _guard(cfg):
         log_event(cfg, "text_edit", transcript=transcript_id, index=index, speaker=speaker,
                   before=before, after=after, pairs=[[p["wrong"], p["right"]] for p in pairs], acronyms=new_acr, deleted=deleted)
         g = _load(cfg)
@@ -216,7 +258,7 @@ def adjust_pairs(cfg, pairs, delta: int, acronyms=(), deleted=()) -> None:
         pairs, acronyms, deleted = pairs.get("pairs", []), pairs.get("acronyms", []), pairs.get("deleted", [])
     if not pairs and not acronyms and not deleted:
         return
-    with _LOCK:
+    with _guard(cfg):
         g = _load(cfg)
         g["stats"]["text_edit"] = max(0, g["stats"].get("text_edit", 0) + delta)
         now = _now()
@@ -250,7 +292,7 @@ def adjust_pairs(cfg, pairs, delta: int, acronyms=(), deleted=()) -> None:
 
 def learn_speaker(cfg, kind: str, **fields) -> None:
     """kind: speaker_rename（整个说话人改名）| speaker_reassign（只改某一句）"""
-    with _LOCK:
+    with _guard(cfg):
         log_event(cfg, kind, **fields)
         g = _load(cfg)
         g["stats"][kind] = g["stats"].get(kind, 0) + 1
@@ -337,7 +379,7 @@ def llm_context(cfg) -> dict:
 
 def reject_fix(cfg, original: str, corrected: str, transcript_id: str = "") -> None:
     """用户把大模型改过的句子又改回了原样：记下来，以后核对时当作“不要这样改”的例子"""
-    with _LOCK:
+    with _guard(cfg):
         log_event(cfg, "llm_fix_rejected", transcript=transcript_id, original=original, corrected=corrected)
         g = _load(cfg)
         g["rejected"] = ([{"original": original[:200], "corrected": corrected[:200]}] + g.get("rejected", []))[:30]
@@ -346,11 +388,8 @@ def reject_fix(cfg, original: str, corrected: str, transcript_id: str = "") -> N
 
 def _recent_examples(cfg, limit=25) -> list:
     """最近的文字修改（改前 → 改后），只取真的改动了词的"""
-    p = Path(cfg["learning_dir"]) / "corrections.jsonl"
-    if not p.exists():
-        return []
     out = []
-    for line in reversed(p.read_text(encoding="utf-8").splitlines()[-400:]):
+    for line in reversed(_tail_lines(Path(cfg["learning_dir"]) / "corrections.jsonl", 400)):
         try:
             ev = json.loads(line)
         except ValueError:
@@ -364,7 +403,7 @@ def _recent_examples(cfg, limit=25) -> list:
 
 def tidy_hints(cfg, limit=30) -> list:
     """你经常删掉的词（出现 2 次以上），整理口语时提示给大模型"""
-    with _LOCK:
+    with _guard(cfg):
         g = _load(cfg)
     return [w for w, n in sorted(g.get("deleted", {}).items(), key=lambda kv: -kv[1]) if n >= 2][:limit]
 
@@ -372,7 +411,7 @@ def tidy_hints(cfg, limit=30) -> list:
 def proofread_context(cfg, max_chars=6000) -> dict:
     """给大模型核对转写用的“学习记录”：术语（含曾被听成什么样）、已生效的词条、最近的修改例子、被否决的改法。
     都没有时返回空 dict。总长度受 max_chars 限制，优先保留出现次数多的术语和最近的例子。"""
-    with _LOCK:
+    with _guard(cfg):
         g = _load(cfg)
         rules = [{"wrong": r["wrong"], "right": r["right"]} for r in _active_rules(cfg, g)][:60]
         terms = [{"term": t, "heard_as": g["variants"].get(t, [])[:5], "times": n}
@@ -395,18 +434,16 @@ def proofread_context(cfg, max_chars=6000) -> dict:
 
 # ---------------------------------------------------------------- 给界面看的
 def snapshot(cfg) -> dict:
-    with _LOCK:
+    with _guard(cfg):
         g = _load(cfg)
         active = {(r["wrong"], r["right"]) for r in _active_rules(cfg, g)}
         rules = sorted(g["rules"], key=lambda r: (-r["count"], r["wrong"]))
         recent = []
-        p = Path(cfg["learning_dir"]) / "corrections.jsonl"
-        if p.exists():
-            for line in p.read_text(encoding="utf-8").splitlines()[-30:]:
-                try:
-                    recent.append(json.loads(line))
-                except ValueError:
-                    pass
+        for line in _tail_lines(Path(cfg["learning_dir"]) / "corrections.jsonl", 30):
+            try:
+                recent.append(json.loads(line))
+            except ValueError:
+                pass
     return {
         "rules": [{**r, "active": (r["wrong"], r["right"]) in active} for r in rules],
         "terms": [[t, n, g["variants"].get(t, [])] for t, n in sorted(g["terms"].items(), key=lambda kv: -kv[1])[:60]],
@@ -420,7 +457,7 @@ def snapshot(cfg) -> dict:
 
 def rule_action(cfg, action: str, wrong: str, right: str, enabled: bool = None) -> None:
     """action: toggle | delete | add（手动添加的词条立即生效）| term（添加术语，wrong 可选：它曾被听成的样子）| term_delete"""
-    with _LOCK:
+    with _guard(cfg):
         g = _load(cfg)
         if action in ("term", "term_delete"):
             term = right.strip()
@@ -453,7 +490,7 @@ def rule_action(cfg, action: str, wrong: str, right: str, enabled: bool = None) 
             rule["manual"] = True
             g["terms"].setdefault(right.strip(), 1)
         elif rule is None:
-            raise KeyError("词条不存在")
+            raise ValueError("词条不存在")
         elif action == "toggle":
             rule["enabled"] = bool(enabled)
             rule.pop("reverted", None)

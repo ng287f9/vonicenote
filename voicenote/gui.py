@@ -204,6 +204,8 @@ class Handler(BaseHTTPRequestHandler):
             self._safe_error(404, str(e))
         except store.MergeConflict as e:
             self._json({"error": str(e), "conflict": e.info}, 409)
+        except store.Stale as e:
+            self._json({"error": str(e), "stale": True}, 409)
         except llm.LLMNotConfigured as e:
             self._safe_error(400, str(e))
         except llm.LLMError as e:
@@ -313,26 +315,27 @@ class Handler(BaseHTTPRequestHandler):
                                    merge=body.get("merge") is True)
         self._json(res)
 
-    def h_utterance(self, q, tid, idx):
+    # 路径里的数字是“句子编号 id”（不是第几句）；浏览器页面过期时，按位置会改到别的句子
+    def h_utterance(self, q, tid, uid):
         body, cfg = self._body_json(), C.load_config()
         if "text" in body:
-            res = store.edit_utterance(cfg, tid, int(idx), body["text"])
+            res = store.edit_utterance(cfg, tid, int(uid), body["text"], expect=body.get("expect"))
         elif "speaker_name" in body:
-            res = store.reassign_utterance(cfg, tid, int(idx), body["speaker_name"])
+            res = store.reassign_utterance(cfg, tid, int(uid), body["speaker_name"])
         else:
             raise ValueError("需要 text 或 speaker_name")
         self._json(res)
 
-    def h_structure(self, q, tid, idx, op):
+    def h_structure(self, q, tid, uid, op):
         body, cfg = self._body_json(), C.load_config()
         if op == "merge":
-            res = store.merge_with_previous(cfg, tid, int(idx))
+            res = store.merge_with_previous(cfg, tid, int(uid), prev=body.get("prev"))
         elif op == "delete":
-            res = store.delete_utterance(cfg, tid, int(idx))
+            res = store.delete_utterance(cfg, tid, int(uid))
         elif op == "proofread":
-            res = store.mark_proofread(cfg, tid, int(idx))
+            res = store.mark_proofread(cfg, tid, int(uid))
         else:
-            res = store.split_utterance(cfg, tid, int(idx), body.get("left"), body.get("right"))
+            res = store.split_utterance(cfg, tid, int(uid), body.get("left"), body.get("right"), expect=body.get("expect"))
         self._json(res)
 
     def h_reidentify(self, q, tid):

@@ -5,8 +5,11 @@
 - 被删掉的每一段，只能是“语气词”（嗯、呃、um、äh……加上你常删的词），或者紧挨着的重复（“我们我们”删掉一个）。
   删掉别的任何东西（包括“不”“没”“not”这类否定词、句子里的实词）都不采用，免得把意思改反；
 - 整句删掉，只允许整句全是语气词（“嗯”“呃 那个”）。
+- 模型除了加标点、断句，还顺手改了字（“三十”写成“30”、删了“就是说”、把“在”改成“再”）时，不整句放弃：
+  只取它加的标点和断句，套到原话上，原话的字一个不动（punctuate_only）。
 - 一句话被断成几句时，每一句的起止时间按字数比例估算（转写稿里没有逐词时间），可能差零点几秒。
 """
+import difflib
 import re
 
 from . import learning, llm
@@ -136,12 +139,107 @@ def check(old: str, sentences, hints=()) -> list | None:
     return pieces if _only_removes_allowed(old_n, new_n, fillers) else None
 
 
+_PUNCT = re.compile(r"[^\w\s]")
+_SENT_END = set("。！？!?.…；;")
+_CJK_PUNCT = set("，。！？、；：…“”‘’（）《》")
+MIN_ALIGN = 0.5   # 模型的结果和原话至少这么像，才拿它的标点（太不像说明它改写了，标点位置也不可信）
+
+
+def has_punct(text: str) -> bool:
+    return bool(_PUNCT.search(text))
+
+
+def punctuate_only(old: str, sentences) -> list | None:
+    """把模型加的标点和断句搬到原话上：原话的字（包括它要删的语气词、它改掉的字）一个不动，只加标点、按标点断开。
+    模型的结果和原话差太多时返回 None。原话里已有的标点保留，不会重复加。"""
+    if not isinstance(sentences, list):
+        return None
+    pieces = [str(x).strip() for x in sentences if str(x).strip()]
+    if not pieces or len(pieces) > MAX_PIECES:
+        return None
+    # 模型的“字”，以及每个字后面跟着的标点；模型在哪个字后面断句（只算以句末标点结尾的断句）；哪些字它写成了大写开头
+    mchars, after, brk, upper = [], {}, set(), set()
+    for p in pieces:
+        start = len(mchars)
+        for ch in p:
+            if _PUNCT.match(ch):
+                if mchars:
+                    after.setdefault(len(mchars) - 1, []).append(ch)
+            elif ch.isalnum():
+                if len(mchars) == start and ch.isupper():
+                    upper.add(len(mchars))
+                mchars.append(ch.lower())
+        tail = p.rstrip()[-1:]
+        if len(mchars) > start and tail in _SENT_END:
+            brk.add(len(mchars) - 1)
+    pos = [i for i, ch in enumerate(old) if ch.isalnum()]        # 原话里每个“字”在原话里的位置
+    ochars = [old[i].lower() for i in pos]
+    if not ochars or not mchars:
+        return None
+    sm = difflib.SequenceMatcher(None, ochars, mchars, autojunk=False)
+    if sm.ratio() < MIN_ALIGN:
+        return None
+    m2o = {}
+    for a_, b_, n in sm.get_matching_blocks():
+        for t in range(n):
+            m2o[b_ + t] = a_ + t
+    ins, cuts, caps, last = {}, set(), set(), -1
+    for j in range(len(mchars)):
+        k = m2o.get(j)
+        if k is not None:
+            last = k
+            if j in upper:
+                caps.add(pos[k])
+        if last < 0:
+            continue
+        at = pos[last]                          # 标点插在原话第 last 个字后面（模型改掉 / 删掉的字，跟着前一个对得上的字）
+        if j in after:
+            ins.setdefault(at, []).extend(after[j])
+        if j in brk:
+            cuts.add(at)
+    # 拼回去：原话逐字照抄，在对应位置插标点；原话那里本来就有标点就不插；断句放在那一串标点之后
+    out, cur, i, n_old = [], "", 0, len(old)
+    while i < n_old:
+        ch = old[i]
+        if ch.isspace() and cur and cur[-1] in _CJK_PUNCT:
+            i += 1                              # 中文标点后面原来的停顿空格去掉
+            continue
+        cur += ch.upper() if i in caps else ch
+        if i in ins or i in cuts:
+            here = i
+            j = i + 1
+            while j < n_old and old[j].isspace():
+                j += 1
+            k = j
+            while k < n_old and _PUNCT.match(old[k]):
+                k += 1
+            if k > j:                           # 原话这里已经有标点：照抄原来的，断句放在它后面
+                cur += old[j:k]
+                i = k
+            else:
+                if i in ins:
+                    cur += "".join(dict.fromkeys(ins[i]))
+                i += 1
+            if here in cuts and cur.strip() and cur.strip()[-1] in _SENT_END:   # 模型在这里断了句，而且这里是句末标点
+                out.append(cur.strip())
+                cur = ""
+            continue
+        i += 1
+    if cur.strip():
+        out.append(cur.strip())
+    out = [x for x in out if norm(x)]
+    if not out or norm("".join(out)) != norm(old):
+        return None
+    return out
+
+
 def _ask(cfg, system: str, chunk: list):
     return llm.complete_json(cfg, system, "Lines:\n" + "\n".join(t for _, t in chunk), max_tokens=MAX_TOKENS)
 
 
 def run(cfg, utts: list, skip=None, progress=None, failures=None, on_error=None) -> list:
-    """整理一份转写稿，返回 [{"index","id","before","sentences"}]（只是建议，还没写进转写稿）。
+    """整理一份转写稿，返回 [{"index","id","before","sentences","mode"}]（只是建议，还没写进转写稿）。
+    mode：tidy = 采用了模型的整理（删语气词 / 重复、加标点、断句）；punct = 模型还改了字，只采用了它的标点和断句。
     skip(u) 为真的句子不整理。progress(说明, 已完成块数, 总块数) 报告进度（只传一个参数也可以）。
 
     某一块问大模型失败（回复坏了、网关 502、超时……）时，先拆小再问，还不行就跳过那几句，接着做后面的
@@ -182,11 +280,12 @@ def run(cfg, utts: list, skip=None, progress=None, failures=None, on_error=None)
             seen.add(uid)
             old = utts[i]["text"]
             pieces = check(old, it.get("sentences"), hints)
-            if pieces is None:
+            mode = "tidy"
+            if pieces is None:   # 模型除了删语气词、加标点，还改了字：字不采用，只把它的标点和断句搬到原话上
+                pieces, mode = punctuate_only(old, it.get("sentences")), "punct"
+            if pieces is None or pieces == [old]:
                 continue
-            if pieces == [old]:
-                continue
-            plans.append({"index": i, "id": uid, "before": old, "sentences": pieces})
+            plans.append({"index": i, "id": uid, "before": old, "sentences": pieces, "mode": mode})
     left = batch.finish()
     if left and failures is None:
         raise batch.last

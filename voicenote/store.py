@@ -568,7 +568,8 @@ def _llm_review(cfg, rcfg, tid: str) -> dict:
             PROGRESS.get(tid, {}).update(step=step, msg=msg, done=done, total=total)
         return f
 
-    already = lambda u: u.get("tidy_ok") == u["text"]
+    # 整理过、之后没改过的句子不再整理。一个标点都没有的不算（上次模型没给出能用的结果），这次再试
+    already = lambda u: u.get("tidy_ok") == u["text"] and tidy.has_punct(u["text"])
     sent = {u["id"] for u in work if not already(u)}
     tidy_left, proof_left = [], []
     plans = tidy.run(rcfg, work, skip=already, failures=tidy_left, on_error=on_error("整理口语"),
@@ -592,7 +593,7 @@ def _llm_review(cfg, rcfg, tid: str) -> dict:
         n_fix = proofread.apply(utts, fixes)
         marked = 0
         for u in utts:   # 记下“整理过了”：下次 AI 核对跳过这些句子，除非你又改了它
-            if (u["id"] in tidied or u["id"] not in old_ids) and u.get("tidy_ok") != u["text"]:
+            if (u["id"] in tidied or u["id"] not in old_ids) and u.get("tidy_ok") != u["text"] and tidy.has_punct(u["text"]):
                 u["tidy_ok"] = u["text"]
                 marked += 1
         if n_fix or st["changed"] or st["removed"]:
@@ -607,6 +608,7 @@ def _llm_review(cfg, rcfg, tid: str) -> dict:
     if tidy_left or proof_left:
         skipped = {"tidy": len(tidy_left), "proofread": len(proof_left),
                    "reason": "；".join(f"{k}：{v}" for k, v in last.items())[:600]}
+    st["punct_only"] = sum(1 for p in plans if p.get("mode") == "punct")
     return {"data": get(cfg, tid), "fixes": fixes, "stats": st, "skipped": skipped, "model": rcfg["llm_model"],
             "already": len(old_ids) - len(sent),
             "examples": [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]}

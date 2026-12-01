@@ -381,6 +381,7 @@ async function splitAt(i, node) {
 }
 
 async function deleteUtt(i, node) {
+  if (document.activeElement !== node) await saveFocusedEdit();   // 正在改别的句子：先存，再删这一句
   node.dataset.skip = "1";
   try {
     const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/delete`);
@@ -390,13 +391,22 @@ async function deleteUtt(i, node) {
   } catch (e) { node.dataset.skip = ""; await fail(e); }
 }
 
+// 点 ⤴ ✕ 这些按钮时，光标还留在某一句里（按钮不抢焦点），那一句刚改的字还没保存。
+// 先把它存好，再合并 / 删除，否则页面重画，刚改的字（比如刚加的标点）就丢了。
+async function saveFocusedEdit() {
+  const a = document.activeElement;
+  if (a && a.matches && a.matches("#utts .txt") && !a.dataset.skip) await saveText(+a.dataset.i, a);
+  await S.pending;
+}
+
 async function mergePrev(i, node) {
   const us = S.cur.utterances;
   if (i < 1) return;
   if (us[i - 1].speaker !== us[i].speaker &&
       !confirm(`这两句不是同一个说话人。合并后算作上一句的说话人“${S.cur.speakers[us[i - 1].speaker].display}”。继续吗？`)) return;
+  await saveFocusedEdit();   // 光标在上一句、这一句或别的句子里都一样：先存
   const typed = node.textContent.replace(/\s+/g, " ").trim();
-  if (typed && typed !== (node.dataset.orig ?? us[i].text)) await saveText(i, node);   // 先保存还没保存的修改
+  if (typed && typed !== (node.dataset.orig ?? us[i].text)) await saveText(i, node);   // 这一句没聚焦但改过（少见）
   node.dataset.skip = "1";
   try {
     const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/merge`, { prev: S.cur.utterances[i - 1].id });
@@ -730,6 +740,7 @@ async function llmReview() {
     box.replaceChildren();
     const st = res.stats;
     box.append(el("p", { text: `整理口语：整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句；核对术语和缩写：改了 ${res.fixes.length} 句。` +
+      (st.punct_only ? `其中 ${st.punct_only} 句模型还顺手改了字，字没有采用，只加了它的标点和断句。` : "") +
       (res.already ? `（${res.already} 句上次已经整理过、之后没改，这次跳过）` : "") }));
     if (res.examples.length) {
       box.append(el("h3", { text: "整理口语" }));

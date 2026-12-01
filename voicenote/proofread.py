@@ -51,6 +51,21 @@ def accept(old: str, new: str) -> bool:
     return changed <= MAX_DIFF_CHARS
 
 
+def keep_punct(old: str, new: str) -> str:
+    """核对只该改错字。模型返回的句子如果比原句少了标点（AI 整理或你加的），把原句的标点按位置搬回去"""
+    from . import tidy
+    count = lambda t: len(tidy._PUNCT.findall(t))
+    if not new or count(new) >= count(old):
+        return new
+    pieces = tidy.punctuate_only(new, [old])
+    if not pieces:
+        return new
+    out = ""
+    for p in pieces:
+        out = T.join_text(out, p)
+    return out
+
+
 def _chunks(lines: list) -> list:
     out, cur, size = [], [], 0
     for ln in lines:
@@ -103,6 +118,8 @@ def run(cfg, utts: list, name_of=None, skip=None, progress=None, failures=None, 
             if i is None or uid in seen:
                 continue
             old, new = utts[i]["text"], f.get("text")
+            if isinstance(new, str):
+                new = keep_punct(old, new.strip())
             if accept(old, new):
                 seen.add(uid)
                 fixes.append({"index": i, "id": uid, "before": old, "after": new.strip(),

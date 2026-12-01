@@ -47,10 +47,6 @@ DEFAULTS = {
     "smooth_fragments": True,     # 转写后把少数几个词单独成句的碎片并回去
     "auto_apply_min_count": 2,     # 同一处改动出现几次后，自动应用到新的转写稿
     "gui_port": 8778,
-    # 删除 / 重命名「语音备忘录」里的录音（见 docs/voice-memos-delete-rename-spec.md）。默认关：在 Mac 上验收过再打开
-    "memos_control_enabled": False,
-    "memos_sync_title": True,      # 在 VoiceNote 里改了转写稿的录音名，同步改到「语音备忘录」
-    "memos_menu_names": {},        # 菜单项名称（非简体中文系统要改），例如 {"rename": "Rename", "delete": "Delete", "undo": "Undo", "file": "File", "edit": "Edit"}
 }
 
 ENV_KEYS = {

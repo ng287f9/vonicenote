@@ -116,7 +116,7 @@ def memo_metadata(d: Path) -> dict:
                 cols = {r[1] for r in con.execute("PRAGMA table_info(ZCLOUDRECORDING)")}
                 if "ZPATH" not in cols:
                     return {}
-                sel = ["ZPATH"] + [c for c in TITLE_COLUMNS + ("ZDATE", "ZDURATION", "ZEVICTIONDATE") if c in cols]
+                sel = ["ZPATH"] + [c for c in TITLE_COLUMNS + ("ZDATE", "ZDURATION") if c in cols]
                 out = {}
                 for row in con.execute(f"SELECT {', '.join(sel)} FROM ZCLOUDRECORDING"):
                     r = dict(zip(sel, row))
@@ -126,8 +126,6 @@ def memo_metadata(d: Path) -> dict:
                     title = next((str(r[c]).strip() for c in TITLE_COLUMNS if r.get(c) and str(r[c]).strip()), "")
                     if title:
                         rec["title"] = title
-                    if r.get("ZEVICTIONDATE") is not None:   # 在 App 里删除后会有值（实测：撤销后又变回空），即在「最近删除」里
-                        rec["deleted"] = True
                     if r.get("ZDATE") is not None:
                         rec["recorded"] = datetime.datetime.fromtimestamp(
                             float(r["ZDATE"]) + CORE_DATA_EPOCH).isoformat(timespec="seconds")
@@ -203,8 +201,6 @@ def scan(cfg, download=False, mark_seen=False) -> dict:
             if st.st_size == 0:
                 continue
             m = meta.get(p.name, {}) if origin == "icloud" else {}
-            if m.get("deleted"):
-                continue   # 已在语音备忘录里删除（在「最近删除」里），不再列出
             rid = rec_id_for(p)
             tdir = find_transcript_dir(cfg, rid)
             items.append({

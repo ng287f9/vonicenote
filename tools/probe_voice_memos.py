@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读探测（第 3 版：读到录音列表的每一行、选中状态、菜单项是否可用）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
+"""只读探测（第 4 版：修正第 3 版里 AppleScript 变量名 plain 是保留字的编译错误；菜单和窗口结构分开读）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
 
 它**不修改任何东西**：
 - 数据库：先复制到临时文件夹再读，原库不碰；
@@ -28,7 +28,7 @@ DIRS = [
     "~/Library/Application Support/com.apple.voicememos/Recordings",
 ]
 APP_PATHS = ["/System/Applications/VoiceMemos.app", "/Applications/VoiceMemos.app"]
-PROBE_VERSION = 3
+PROBE_VERSION = 4
 SHOW = "--show-titles" in sys.argv
 TITLES = set()   # 数据库里读到的录音标题、文件名：界面结构里出现时打码
 
@@ -137,128 +137,156 @@ def database():
             con.close()
 
 
-UI_SCRIPT = r'''
--- 只读：列出语音备忘录的菜单（含是否可用）和窗口结构（含哪一行被选中），不点击、不输入。
--- 所有读界面元素的语句都放在 tell application "System Events" 里。
+# 注意：AppleScript 的保留字很多（plain、text、window、name……），变量名撞上了会在“编译”时整段报错，一条都不会运行。
+# 所以这里所有变量和处理函数都用 x 开头；tests/test_app_probe.py 会检查这一点。
+# 菜单和窗口结构分成两段，各自运行：一段出错，另一段的结果仍然会输出。
 
-on info(e)
-	set r to "?"
-	set n to ""
-	set d to ""
-	set v to ""
-	set sel to ""
-	set ident to ""
-	set actText to ""
-	tell application "System Events"
-		try
-			set r to (role of e) as text
-		end try
-		try
-			set n to (name of e) as text
-		end try
-		try
-			set d to (description of e) as text
-		end try
-		try
-			set v to (value of e) as text
-		end try
-		try
-			set sel to (value of attribute "AXSelected" of e) as text
-		end try
-		try
-			set ident to (value of attribute "AXIdentifier" of e) as text
-		end try
-		try
-			set actNames to name of every action of e
-			set AppleScript's text item delimiters to ","
-			set actText to actNames as text
-			set AppleScript's text item delimiters to ""
-		end try
-	end tell
-	return {r, n, d, v, sel, ident, actText}
-end info
-
-on walk(e, depth, maxDepth)
-	set i to my info(e)
-	set r to item 1 of i
-	set n to item 2 of i
-	set d to item 3 of i
-	set v to item 4 of i
-	set sel to item 5 of i
-	set ident to item 6 of i
-	set actText to item 7 of i
-	set out to ""
-	-- 没有名字、没有说明的普通分组不打印（只占地方），但仍然往里读
-	set plain to (r is "AXGroup") and (d is "组" or d is "missing value" or d is "") and (n is "missing value") and (sel is "") and (ident is "")
-	if not plain then
-		set ind to ""
-		repeat depth times
-			set ind to ind & " "
-		end repeat
-		set out to ind & depth & " " & r & " | name=" & n & " | desc=" & d & " | value=" & v & " | selected=" & sel & " | id=" & ident & " | actions=" & actText & linefeed
-	end if
-	if depth < maxDepth then
-		set kids to {}
-		tell application "System Events"
-			try
-				set kids to UI elements of e
-			end try
-		end tell
-		set k to 0
-		repeat with c in kids
-			set k to k + 1
-			if k > 80 then
-				set out to out & "  ...（这一层只列前 80 个）" & linefeed
-				exit repeat
-			end if
-			set out to out & my walk(contents of c, depth + 1, maxDepth)
-		end repeat
-	end if
-	return out
-end walk
-
-with timeout of 170 seconds
+MENU_SCRIPT = r'''
+-- 只读：列出「文件」「编辑」菜单，标出灰色（不可用）的项。不点击。
+with timeout of 60 seconds
 	tell application id "com.apple.VoiceMemos" to activate
-	delay 2
-	set out to ""
-	set w to missing value
+	delay 1
+	set xOut to ""
 	tell application "System Events"
-		set procs to (every process whose bundle identifier is "com.apple.VoiceMemos")
-		if (count of procs) is 0 then return "找不到语音备忘录的进程"
-		set p to item 1 of procs
-		set out to "进程：" & ((name of p) as text) & linefeed & "窗口数：" & ((count of windows of p) as text) & linefeed
-		set out to out & "菜单（只列 文件 / 编辑，并标出灰色不可用的项）：" & linefeed
-		repeat with m in (menu bar items of menu bar 1 of p)
-			set mName to ""
+		set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+		if (count of xProcs) is 0 then return "找不到语音备忘录的进程"
+		set xProc to item 1 of xProcs
+		set xOut to "进程：" & ((name of xProc) as text) & linefeed & "窗口数：" & ((count of windows of xProc) as text) & linefeed
+		repeat with xMenu in (menu bar items of menu bar 1 of xProc)
+			set xMenuName to ""
 			try
-				set mName to (name of m) as text
+				set xMenuName to (name of xMenu) as text
 			end try
-			if mName is "文件" or mName is "编辑" or mName is "File" or mName is "Edit" then
-				set out to out & "  [" & mName & "]" & linefeed
+			if xMenuName is "文件" or xMenuName is "编辑" or xMenuName is "File" or xMenuName is "Edit" then
+				set xOut to xOut & "[" & xMenuName & "]" & linefeed
 				try
-					repeat with mi in (menu items of menu 1 of m)
+					repeat with xItem in (menu items of menu 1 of xMenu)
 						try
-							set miName to name of mi
-							set en to true
+							set xItemName to name of xItem
+							set xEnabled to true
 							try
-								set en to enabled of mi
+								set xEnabled to enabled of xItem
 							end try
-							if miName is not missing value then
-								set flag to ""
-								if en is false then set flag to "   （灰色，不可用）"
-								set out to out & "    " & (miName as text) & flag & linefeed
+							if xItemName is not missing value then
+								set xNote to ""
+								if xEnabled is false then set xNote to "   （灰色，不可用）"
+								set xOut to xOut & "  " & (xItemName as text) & xNote & linefeed
 							end if
 						end try
 					end repeat
 				end try
 			end if
 		end repeat
-		if (count of windows of p) > 0 then set w to window 1 of p
 	end tell
-	if w is not missing value then set out to out & "窗口结构（只列有名字 / 说明 / 选中状态的元素，数字是层级）：" & linefeed & my walk(w, 0, 22)
+	return xOut
 end timeout
-return out
 '''
+
+TREE_SCRIPT = r'''
+-- 只读：列出窗口里的元素（名字、说明、是否选中），不点击、不输入。
+on xReadInfo(xElem)
+	set xRole to "?"
+	set xName to ""
+	set xDesc to ""
+	set xValue to ""
+	set xSel to ""
+	set xId to ""
+	set xActs to ""
+	tell application "System Events"
+		try
+			set xRole to (role of xElem) as text
+		end try
+		try
+			set xName to (name of xElem) as text
+		end try
+		try
+			set xDesc to (description of xElem) as text
+		end try
+		try
+			set xValue to (value of xElem) as text
+		end try
+		try
+			set xSel to (value of attribute "AXSelected" of xElem) as text
+		end try
+		try
+			set xId to (value of attribute "AXIdentifier" of xElem) as text
+		end try
+		try
+			set xActNames to name of every action of xElem
+			set AppleScript's text item delimiters to ","
+			set xActs to xActNames as text
+			set AppleScript's text item delimiters to ""
+		end try
+	end tell
+	return {xRole, xName, xDesc, xValue, xSel, xId, xActs}
+end xReadInfo
+
+on xWalk(xElem, xDepth, xMax)
+	set xInfo to my xReadInfo(xElem)
+	set xRole to item 1 of xInfo
+	set xName to item 2 of xInfo
+	set xDesc to item 3 of xInfo
+	set xValue to item 4 of xInfo
+	set xSel to item 5 of xInfo
+	set xId to item 6 of xInfo
+	set xActs to item 7 of xInfo
+	set xOut to ""
+	-- 没有名字、没有说明的普通分组不打印（只占地方），但仍然往里读
+	set xIsBlank to false
+	if xRole is "AXGroup" and xName is "missing value" and xSel is "" and xId is "" then
+		if xDesc is "组" or xDesc is "missing value" or xDesc is "" then set xIsBlank to true
+	end if
+	if xIsBlank is false then
+		set xIndent to ""
+		repeat xDepth times
+			set xIndent to xIndent & " "
+		end repeat
+		set xOut to xIndent & (xDepth as text) & " " & xRole & " | name=" & xName & " | desc=" & xDesc & " | value=" & xValue & " | selected=" & xSel & " | id=" & xId & " | actions=" & xActs & linefeed
+	end if
+	if xDepth < xMax then
+		set xKids to {}
+		tell application "System Events"
+			try
+				set xKids to UI elements of xElem
+			end try
+		end tell
+		set xCount to 0
+		repeat with xKid in xKids
+			set xCount to xCount + 1
+			if xCount > 80 then
+				set xOut to xOut & "  ...（这一层只列前 80 个）" & linefeed
+				exit repeat
+			end if
+			set xOut to xOut & my xWalk(contents of xKid, xDepth + 1, xMax)
+		end repeat
+	end if
+	return xOut
+end xWalk
+
+with timeout of 170 seconds
+	tell application id "com.apple.VoiceMemos" to activate
+	delay 1
+	set xWin to missing value
+	tell application "System Events"
+		set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+		if (count of xProcs) is 0 then return "找不到语音备忘录的进程"
+		set xProc to item 1 of xProcs
+		if (count of windows of xProc) > 0 then set xWin to window 1 of xProc
+	end tell
+	if xWin is missing value then return "没有打开的窗口"
+	return my xWalk(xWin, 0, 22)
+end timeout
+'''
+
+
+def _run_applescript(label, script, timeout):
+    code, out, err = run(["osascript", "-e", script], timeout=timeout)
+    if code != 0:
+        print(f"{label}：读取失败：{err}")
+        if "1002" in err or "assistive" in err.lower() or "辅助" in err:
+            print("→ 需要给“终端”开「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能，打开“终端”后再运行一次")
+        return None
+    return out
 
 
 def ui():
@@ -266,11 +294,13 @@ def ui():
     if platform.system() != "Darwin":
         print("不是 macOS，跳过")
         return
-    code, out, err = run(["osascript", "-e", UI_SCRIPT], timeout=180)
-    if code != 0:
-        print("读取失败：", err)
-        if "1002" in err or "assistive" in err.lower() or "辅助" in err:
-            print("→ 需要给“终端”开「辅助功能」权限：系统设置 → 隐私与安全性 → 辅助功能，打开“终端”后再运行一次")
+    print("--- 菜单（「文件」「编辑」，灰色 = 现在不可用）---")
+    out = _run_applescript("菜单", MENU_SCRIPT, 90)
+    if out is not None:
+        print(out)
+    print("\n--- 窗口里的元素（数字是层级；selected=true 的是被选中的）---")
+    out = _run_applescript("窗口结构", TREE_SCRIPT, 200)
+    if out is None:
         return
     if not SHOW:   # 界面里会出现录音标题：只把录音标题打码，菜单、按钮名照实输出
         for t in sorted(TITLES, key=len, reverse=True):

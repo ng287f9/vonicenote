@@ -42,7 +42,8 @@ class FakeVoiceMemos:
         con.commit()
         con.close()
         self.focus = 0
-        self.focus_offset = 0          # 让界面“选歪”：显示的是别的行
+        self.focus_offset = 0          # 让界面“选歪”：显示的是别的行（只改显示；真实的选歪用 drop 模拟）
+        self.drop = set()              # 这些键码按了没有效果（模拟按键被别的程序抢走）
         self.focus_role = "AXButton"
         self.calls, self.keys, self.menu_clicks, self.writes = [], [], [], []
         self.undo_stack, self.editing, self.edit_title = [], False, None
@@ -85,16 +86,19 @@ class FakeVoiceMemos:
             u, t, d = vis[min(max(self.focus + self.focus_offset, 0), len(vis) - 1)]
             return "OK", [self.focus_role, f"{t}, 晚上8:23, 可使用听写文本", dur_text(d), "true"]
         if name == "key":
-            code = int(args[0])
-            self.keys.append(code)
-            if code == 125:
-                self.focus = min(self.focus + 1, len(vis) - 1)
-            elif code == 126:
-                self.focus = max(self.focus - 1, 0)
-            elif code == 53:
-                self.editing = False
-            elif code == 36 and self.editing:
-                self._commit_rename(vis)
+            for code in map(int, args):
+                self.keys.append(code)
+                if code in self.drop:
+                    continue
+                if code == 125:
+                    self.focus = min(self.focus + 1, len(vis) - 1)
+                elif code == 126:
+                    self.focus = max(self.focus - 1, 0)
+                elif code == 53:
+                    self.editing = False
+                elif code == 36 and self.editing:
+                    self._commit_rename(vis)
+                vis = self.visible()
             return "OK", []
         if name == "menu":
             menu, item, do = args
@@ -216,7 +220,7 @@ class DeleteTest(MemosCase):
         self.assertIn("VN测试A", names)
 
     def test_wrong_row_selected_means_nothing_is_deleted(self):
-        self.app.focus_offset = 1   # 界面选歪了一行
+        self.app.drop = {125}   # ↓ 全丢了：选中停在第一行，不是目标
         with self.assertRaises(mc.MemosError) as cm:
             self.m.delete(self.rid("VN测试B"))
         self.assertTrue(cm.exception.manual)
@@ -237,11 +241,21 @@ class DeleteTest(MemosCase):
         self.assertEqual([r[1] for r in self.app.state() if r[3] is not None], ["VN测试A"])
         self.assertEqual(len(self.clicks("删除")), 1)
 
+    def test_selection_moves_only_the_distance_when_current_row_is_known(self):
+        """界面上现在选中的是第 2 行（VN测试B），目标是第 3 行（VN测试A）：只按 1 次 ↓，不再回到顶重数"""
+        self.app.focus = 1
+        self.m.delete(self.rid("VN测试A"), dry_run=True)
+        self.assertEqual(self.app.keys, [125])
+        self.app.keys.clear()
+        self.m.delete(self.rid("VN测试C"), dry_run=True)   # 回到第 1 行：2 次 ↑
+        self.assertEqual(self.app.keys, [126, 126])
+
     def test_selection_gives_up_after_three_tries_without_writing(self):
-        self.app.focus_offset = 1
+        self.app.drop = {125}
         with self.assertRaises(mc.MemosError):
             self.m.delete(self.rid("VN测试B"))
-        self.assertEqual(self.app.keys.count(126), 3 * (len(ROWS) + 2))
+        # 第 1 次按相差的次数（0 次 ↑，1 次 ↓ 丢了）；第 2、3 次各回到顶（共 2 × (行数 + 2) 次 ↑）再往下
+        self.assertEqual(self.app.keys.count(126), 2 * (len(ROWS) + 2))
         self.assertEqual(self.clicks("删除"), [])
 
     def test_other_row_also_changed_is_undone(self):

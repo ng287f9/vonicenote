@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 }
 
 const S = {
-  memos: null, recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
+  memos: null, memosBusy: new Set(), recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
   ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
 };
@@ -196,8 +196,10 @@ function renderPending() {
     const name = el("span", { class: "name" + (canEdit ? " editable" : ""), text: r.title,
       title: canEdit ? "点击修改名称（会同步改「语音备忘录」里的名称）" : r.title });
     if (canEdit) name.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); startRename(r.title, name, title => memosRename(r, title)); });
-    const title = el("div", { class: "t" }, name, r.is_new ? el("span", { class: "badge new", text: "新" }) : null, trashButton(r));
-    const row = el("label", { class: "item" + (ok ? "" : " disabled") }, cb,
+    const working = S.memosBusy.has(r.id);
+    const title = el("div", { class: "t" }, name, r.is_new ? el("span", { class: "badge new", text: "新" }) : null,
+      working ? el("span", { class: "badge busy", text: "处理中…" }) : null, trashButton(r));
+    const row = el("label", { class: "item" + (ok ? "" : " disabled") + (working ? " working" : "") }, cb,
       el("div", { class: "body" }, title,
         el("div", { class: "m", text: meta }),
         ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" })));
@@ -279,6 +281,7 @@ const MEMOS_WARN = "操作期间程序会控制「语音备忘录」（按方向
 async function memosCall(r, what, path, body) {
   const info = `「${r.title}」（${fmtDate(r.recorded)}${r.duration ? "，" + fmtDur(r.duration) : ""}）`;
   const base = { ...body, expect_title: r.title, expect_recorded: r.recorded };
+  S.memosBusy.add(r.id); renderPending(); renderDone();   // 马上让这一行变灰，显示“处理中…”
   try {
     toast(`${what}${info}…${MEMOS_WARN}`);
     return await api("POST", path, base);
@@ -287,6 +290,9 @@ async function memosCall(r, what, path, body) {
     await api("POST", "/api/memos/open", {}).catch(() => {});
     if (!confirm(`没能自动选中这条录音：\n${e.message}\n\n改用人工确认：请在「语音备忘录」里点选 ${info}，选好后回到这里点“确定”继续。点“取消”放弃，什么都不会改。`)) throw new Error("已取消，没有改动");
     return await api("POST", path, { ...base, manual: true });
+  } finally {
+    S.memosBusy.delete(r.id);
+    renderPending(); renderDone();
   }
 }
 
@@ -351,10 +357,12 @@ function renderDone() {
       title: "点击修改名称（开启同步时，也会改「语音备忘录」里的名称）" });
     name.addEventListener("click", ev => { ev.stopPropagation(); startRename(t.title, name, title => renameTranscript(t, title), 120); });
     const rec = S.recordings.find(r => r.transcript_id === t.id);   // 这份转写稿对应的原录音（还在语音备忘录里才有）
-    const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : ""), onclick: () => openTranscript(t.id) },
+    const working = !!rec && S.memosBusy.has(rec.id);
+    const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : "") + (working ? " working" : ""), onclick: () => openTranscript(t.id) },
       el("div", { class: "body" },
         el("div", { class: "t" }, name, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
           S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null,
+          working ? el("span", { class: "badge busy", text: "处理中…" }) : null,
           rec ? trashButton(rec, t) : null),
         el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
         el("div", { class: "m", text: t.speakers.join("、") })));

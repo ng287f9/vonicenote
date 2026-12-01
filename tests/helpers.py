@@ -10,7 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,6 +31,7 @@ class FakeLLMServer:
     def __init__(self, handler):
         self.calls = []
         self.headers = []   # 每次请求的请求头（看用的是哪个 key）
+        self.local = threading.local()   # handler 里用 srv.local.body 读“这一次”的请求（并发时 calls[-1] 不一定是自己）
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -40,6 +41,7 @@ class FakeLLMServer:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.calls.append(body)
+                outer.local.body = body
                 outer.headers.append({k.lower(): v for k, v in self.headers.items()})
                 if "messages" in body and body["messages"] and body.get("system") is not None:
                     system, user = body["system"], body["messages"][0]["content"]
@@ -74,7 +76,8 @@ class FakeLLMServer:
                 except (BrokenPipeError, ConnectionResetError):
                     pass   # 客户端已经不等了（超时测试）
 
-        self.server = HTTPServer(("127.0.0.1", 0), H)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)   # 可以同时处理几个请求（测并发）
+        self.server.daemon_threads = True
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     @property

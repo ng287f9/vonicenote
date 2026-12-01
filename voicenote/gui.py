@@ -39,6 +39,7 @@ SETTINGS = {
     "llm_provider": ("choice", ("anthropic", "openai")), "llm_model": ("text", None),
     "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None), "llm_tidy": ("bool", None),
     "llm_max_output_tokens": ("int", (256, 200000)),
+    "llm_review_model": ("text", None), "llm_concurrency": ("int", (1, 16)), "llm_extra_body": ("json", None),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
 }
 
@@ -68,6 +69,20 @@ def apply_settings(body: dict) -> None:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} 必须是 true 或 false")
             updates[key] = value
+            continue
+        if kind == "json":
+            if not isinstance(value, str):
+                raise ValueError(f"{key} 必须是字符串")
+            v = value.strip()
+            if v:
+                try:
+                    obj = json.loads(v)
+                except ValueError:
+                    raise ValueError("「附加请求参数」不是合法的 JSON，例如 {\"thinking\": {\"type\": \"disabled\"}}") from None
+                if not isinstance(obj, dict):
+                    raise ValueError("「附加请求参数」必须是 JSON 对象（用 { } 括起来）")
+                v = json.dumps(obj, ensure_ascii=False)
+            updates[key] = v
             continue
         if kind == "int":
             lo, hi = choices
@@ -107,7 +122,7 @@ OP_LABELS = {
     "h_llm_review": "AI 核对", "h_title": "修改录音名称", "h_note": "读取摘要 / 教练", "h_note_check": "勾选行动项",
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
-    "h_llm_test": "测试大模型连接",
+    "h_llm_test": "测试大模型连接", "h_review_progress": "读取 AI 核对进度",
 }
 KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
 _SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
@@ -442,12 +457,16 @@ class Handler(BaseHTTPRequestHandler):
         self._body_json()
         res = store.llm_review(C.load_config(), tid)
         st = res.get("stats") or {}
-        self.log_msg = (f"整理 {st.get('changed', 0)} 句，多断出 {st.get('split', 0)} 句，删掉 {st.get('removed', 0)} 句；"
-                        f"按学习记录修正 {len(res.get('fixes') or [])} 句")
+        self.log_msg = (f"模型 {res.get('model')}：整理 {st.get('changed', 0)} 句，多断出 {st.get('split', 0)} 句，删掉 {st.get('removed', 0)} 句；"
+                        f"按学习记录修正 {len(res.get('fixes') or [])} 句" + (f"；{res['already']} 句上次已整理过，跳过" if res.get("already") else ""))
         sk = res.get("skipped")
         if sk:
             self.log_msg += f"。没有全部完成：{sk['tidy']} 句没整理、{sk['proofread']} 句没核对（{sk['reason']}）"
         self._json(res)
+
+    def h_review_progress(self, q, tid):
+        store.resolve_dir(C.load_config(), tid)
+        self._json(store.review_progress(tid))
 
     def h_undo(self, q, tid, op):
         self._body_json()
@@ -561,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         cfg = C.load_config()
         test = dict(cfg)
-        for key in ("llm_provider", "llm_model", "llm_base_url", "llm_api_key"):
+        for key in ("llm_provider", "llm_model", "llm_base_url", "llm_api_key", "llm_extra_body"):
             if key not in body:
                 continue
             v = body[key]
@@ -620,6 +639,7 @@ ROUTES = [
     ("POST", r"/api/transcripts/([^/]+)/reidentify", Handler.h_reidentify),
     ("POST", r"/api/transcripts/([^/]+)/identify-rest", Handler.h_identify_rest),
     ("POST", r"/api/transcripts/([^/]+)/llm-review", Handler.h_llm_review),
+    ("GET", r"/api/transcripts/([^/]+)/llm-review/progress", Handler.h_review_progress),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),

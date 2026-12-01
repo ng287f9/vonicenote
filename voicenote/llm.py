@@ -152,20 +152,29 @@ class Batch:
     - 网关看起来整个不可用时停下，后面的块不再去问、直接记为没做，免得干等：连续 max_streak 块被跳过、
       中间一次都没成功，或者失败的请求累计已经等了 max_fail_secs 秒；
     - key 不对、模型名错之类：直接抛出（拆小也没用）。
-    做完调用 finish()：一块都没成功就抛出最后的错误；否则返回没做成的那些块里的元素，由调用方告诉用户。"""
+    做完调用 finish()：一块都没成功就抛出最后的错误；否则返回没做成的那些块里的元素，由调用方告诉用户。
+
+    run_all() 同时问好几块（见 concurrency）：带思考的模型每块要几十秒，一块一块地问，一小时的会议要十几分钟。"""
 
     def __init__(self, max_depth=3, max_streak=3, max_fail_secs=180, on_error=None):
         self.max_depth, self.max_streak, self.max_fail_secs, self.on_error = max_depth, max_streak, max_fail_secs, on_error
         self.ok, self.streak, self.fail_secs, self.failed, self.last, self.stopped = 0, 0, 0.0, [], None, False
+        self._lock = threading.Lock()   # run_all 并发时，多个线程会同时更新上面这些计数
 
     def run(self, fn, chunk: list, depth: int = 0) -> list:
         """fn(块) 问一次大模型。返回 [(实际问的那一块, 结果), …]（拆开问时有好几对）"""
-        if self.stopped:
-            self.failed.extend(chunk)
-            return []
+        with self._lock:
+            if self.stopped:
+                self.failed.extend(chunk)
+                return []
         t0 = time.time()
         try:
             res = fn(chunk)
+        except LLMOutOfBudget:
+            # 思考把额度用完、调到上限也不够：拆小没用（每拆一次又要白等一轮思考），整份停下，告诉用户怎么改
+            with self._lock:
+                self.stopped = True
+            raise
         except LLMBadReply as e:
             if len(chunk) >= 2:
                 mid = len(chunk) // 2
@@ -175,37 +184,94 @@ class Batch:
         except LLMError as e:
             if not transient(e):
                 raise
-            self.fail_secs += time.time() - t0
-            if self.fail_secs > self.max_fail_secs:
+            with self._lock:
+                self.fail_secs += time.time() - t0
+                over = self.fail_secs > self.max_fail_secs
+            if over:
                 self._stop(chunk, e, f"出错的请求累计已等了 {self.fail_secs:.0f} 秒")
                 return []
             if len(chunk) >= 2 and depth < self.max_depth:
                 mid = len(chunk) // 2
                 return self.run(fn, chunk[:mid], depth + 1) + self.run(fn, chunk[mid:], depth + 1)
             self._skip(chunk, e)
-            self.streak += 1
-            if self.streak >= self.max_streak:
-                self._stop([], e, f"连续 {self.streak} 块都失败")
+            with self._lock:
+                self.streak += 1
+                streak = self.streak
+            if streak >= self.max_streak:
+                self._stop([], e, f"连续 {streak} 块都失败")
             return []
-        self.ok += 1
-        self.streak = 0
+        with self._lock:
+            self.ok += 1
+            self.streak = 0
         return [(chunk, res)]
 
+    def run_all(self, fn, chunks: list, concurrency: int = 1, done=None) -> list:
+        """问完所有块，返回 [(块, 结果), …]（按块的顺序）。
+        先单独问第一块：带思考的模型如果要调大输出额度，第一块就调好了，后面并发的请求直接用够用的额度，
+        不会几块同时白白失败一轮。之后最多 concurrency 块同时问。done(已完成块数, 总块数) 每做完一块调用一次。"""
+        if not chunks:
+            return []
+        total = len(chunks)
+        results = [None] * total
+        finished = [0]
+        lock = threading.Lock()
+
+        def one(k):
+            results[k] = self.run(fn, chunks[k])
+            with lock:
+                finished[0] += 1
+                n = finished[0]
+            if done:
+                done(n, total)
+
+        one(0)
+        rest = list(range(1, total))
+        if concurrency <= 1 or len(rest) <= 1:
+            for k in rest:
+                one(k)
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(concurrency, len(rest)), thread_name_prefix="voicenote-llm") as ex:
+                for f in [ex.submit(one, k) for k in rest]:
+                    f.result()   # 有不能处理的错误（key 不对等）就在这里抛出
+        return [pair for r in results for pair in (r or [])]
+
     def _skip(self, chunk, e):
-        self.failed.extend(chunk)
-        self.last = e
+        with self._lock:
+            self.failed.extend(chunk)
+            self.last = e
         if self.on_error and chunk:
             self.on_error(chunk, e)
 
     def _stop(self, chunk, e, why):
-        self.stopped = True
-        self._skip(chunk, type(e)(f"大模型接口看起来不可用（{why}），后面的不再尝试。最后一次：{e}", status=e.status, kind=e.kind))
+        with self._lock:
+            already = self.stopped
+            self.stopped = True
+        if not already:
+            self._skip(chunk, type(e)(f"大模型接口看起来不可用（{why}），后面的不再尝试。最后一次：{e}", status=e.status, kind=e.kind))
+        else:
+            self._skip(chunk, e)
 
     def finish(self) -> list:
         """全部做完后调用。一块都没成功就抛出最后的错误；否则返回没做成的那些块里的元素"""
         if self.failed and self.ok == 0:
             raise self.last
         return list(self.failed)
+
+
+def review_cfg(cfg) -> dict:
+    """AI 核对 / 转写后自动整理用的配置：「AI 核对用的模型」填了就用它（这是机械的活，不带思考的快模型更合适），
+    没填就和摘要用同一个模型"""
+    m = (cfg.get("llm_review_model") or "").strip()
+    return {**cfg, "llm_model": m} if m else cfg
+
+
+def concurrency(cfg) -> int:
+    """同时向大模型发几个请求（设置里的 llm_concurrency，默认 4）"""
+    try:
+        return max(1, min(int(cfg.get("llm_concurrency") or 4), 16))
+    except (TypeError, ValueError):
+        return 4
 
 
 def check_configured(cfg) -> None:
@@ -215,12 +281,47 @@ def check_configured(cfg) -> None:
         raise LLMNotConfigured("请在“设置”里填写 llm_model")
 
 
-_BUDGET = {}             # (接口, 地址, 模型) → 这一轮运行里已经知道够用的 max_tokens（推理模型往往要比 4096 大得多）
+_BUDGET = {}             # (接口, 地址, 模型) → 已经知道够用的 max_tokens（推理模型往往要比 4096 大得多）
 _BUDGET_LOCK = threading.Lock()
+_BUDGET_LOADED = [False]
+BUDGET_FILE = "llm_budget.json"   # 在配置目录里：重启程序后不用再白白失败一次才调大
+
+
+def _budget_path():
+    from . import config as C
+    return C.CONFIG_PATH.parent / BUDGET_FILE
+
+
+def _load_budget() -> None:
+    if _BUDGET_LOADED[0]:
+        return
+    _BUDGET_LOADED[0] = True
+    try:
+        for row in json.loads(_budget_path().read_text(encoding="utf-8")):
+            _BUDGET.setdefault(tuple(row["key"]), int(row["max_tokens"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+
+def _save_budget() -> None:
+    try:
+        p = _budget_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps([{"key": list(k), "max_tokens": v} for k, v in _BUDGET.items()], ensure_ascii=False), encoding="utf-8")
+        tmp.replace(p)
+    except OSError:
+        pass
 
 
 def _budget_key(cfg) -> tuple:
     return (cfg.get("llm_provider", "anthropic"), (cfg.get("llm_base_url") or "").rstrip("/"), cfg.get("llm_model", ""))
+
+
+def _reported_limit(text: str):
+    """网关报错里说的“这次请求的上限”（比如 “the request's limit was 4096 tokens”）"""
+    m = re.search(r"limit (?:was|is|of)\s*(\d{2,7})\s*tokens", text, re.I)
+    return int(m.group(1)) if m else None
 
 
 def _cap(cfg) -> int:
@@ -243,6 +344,7 @@ def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float
     key = _budget_key(cfg)
     cap = _cap(cfg)
     with _BUDGET_LOCK:
+        _load_budget()
         budget = max(max_tokens, _BUDGET.get(key, 0)) if escalate else max_tokens
     budget = min(budget, max(cap, max_tokens))
     tried_down = False
@@ -253,6 +355,13 @@ def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float
             thinking = isinstance(e, LLMOutOfBudget)
             if not escalate or not (thinking or grow_on_truncate):
                 raise
+            said = _reported_limit(str(e))
+            if thinking and said and said < budget:
+                # 网关说“这次的上限是 4096”，可我们发的是更大的：网关没理会 max_tokens，调大没用
+                raise LLMOutOfBudget(
+                    f"网关没有按我们发的 max_tokens={budget}，而是按它自己的 {said} 个 token 截断，模型在思考上就用完了。"
+                    f"请在网关（比如 WorkBuddy）那边调大输出上限，或在「设置」里给「AI 核对用的模型」填一个不带思考的模型，"
+                    f"或在「附加请求参数」里关掉思考。接口原话：{e}", status=e.status, kind="budget") from e
             if budget >= cap:
                 raise LLMOutOfBudget(
                     (f"大模型把 {budget} 个 token 的输出额度都用在了思考上，没有给出完整回答" if thinking
@@ -277,7 +386,9 @@ def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float
 def _note(cfg, msg: str, budget: int) -> None:
     """调整输出额度时记住新的额度（这个模型后面的请求直接用），并记一笔日志"""
     with _BUDGET_LOCK:
+        _load_budget()
         _BUDGET[_budget_key(cfg)] = budget
+        _save_budget()
     try:
         from . import activity
         activity.log(cfg, "大模型输出额度", msg)
@@ -285,14 +396,35 @@ def _note(cfg, msg: str, budget: int) -> None:
         pass
 
 
+_PROTECTED = {"model", "messages", "system", "max_tokens", "max_completion_tokens", "stream"}
+
+
+def extra_body(cfg) -> dict:
+    """设置里的「附加请求参数」（JSON 对象），原样加进每个请求，比如关掉思考：
+    {"thinking": {"type": "disabled"}}、{"enable_thinking": false}、{"reasoning_effort": "low"}（看服务商支持哪种）。
+    model / messages / max_tokens 这些由程序决定，不能覆盖"""
+    raw = cfg.get("llm_extra_body")
+    if not raw:
+        return {}
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise LLMNotConfigured("「附加请求参数」不是合法的 JSON") from None
+    if not isinstance(raw, dict):
+        raise LLMNotConfigured("「附加请求参数」必须是 JSON 对象，比如 {\"thinking\": {\"type\": \"disabled\"}}")
+    return {k: v for k, v in raw.items() if k not in _PROTECTED}
+
+
 def _complete_once(cfg, system: str, user: str, max_tokens: int, timeout: float, retries: int) -> str:
     provider = cfg.get("llm_provider", "anthropic")
+    extra = extra_body(cfg)
     key, model = cfg["llm_api_key"], cfg["llm_model"]
     if provider == "anthropic":
         base = (cfg.get("llm_base_url") or "").rstrip("/")
         url = f"{base}/v1/messages" if base else ANTHROPIC_URL
         res = _post(url, {"x-api-key": key, "anthropic-version": "2023-06-01"},
-                    {"model": model, "max_tokens": max_tokens, "system": system,
+                    {**extra, "model": model, "max_tokens": max_tokens, "system": system,
                      "messages": [{"role": "user", "content": user}]}, timeout, retries)
         if not isinstance(res, dict) or not isinstance(res.get("content"), list):
             raise LLMError(f"无法解析大模型返回：{str(res)[:300]}", kind="format")
@@ -305,7 +437,7 @@ def _complete_once(cfg, system: str, user: str, max_tokens: int, timeout: float,
             raise LLMTruncated("大模型的输出被截断了（超过 max_tokens）")
     elif provider == "openai":
         base = (cfg.get("llm_base_url") or OPENAI_BASE).rstrip("/")
-        body = {"model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+        body = {**extra, "model": model, "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "max_tokens": max_tokens}   # 不传的话，输出上限由服务商默认（有的只有 4096），长一点的 JSON 会被截断
         try:
             res = _post(f"{base}/chat/completions", {"Authorization": f"Bearer {key}"}, body, timeout, retries)

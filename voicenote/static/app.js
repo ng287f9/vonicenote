@@ -103,6 +103,7 @@ function fmtDur(sec) {
   const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
   return h ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
+const fmtSecs = sec => sec >= 60 ? `${Math.floor(sec / 60)} 分 ${Math.round(sec % 60)} 秒` : `${Math.max(1, Math.round(sec))} 秒`;
 const fmtDate = iso => (iso || "").slice(0, 16).replace("T", " ");
 const fmtSize = b => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1024))} KB`;
 const spkNum = id => parseInt(String(id).replace(/\D/g, ""), 10) || 0;
@@ -707,14 +708,29 @@ async function llmReview() {
   if (active && active.isContentEditable) active.blur();
   await S.pending;
   try {
-    const res = await busy($("#btn-review"), "AI 核对中…", () => withLock("AI 核对进行中，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-review`, {})));
+    const tid = S.cur.id;
+    const res = await busy($("#btn-review"), "AI 核对中…", () => withLock("AI 核对进行中，暂时不能编辑（做完会自动放开）", async () => {
+      // 每 1.5 秒看一下进度：做到第几块、用了多久（带思考的模型每块要几十秒，没有进度会以为卡住了）
+      const timer = setInterval(async () => {
+        try {
+          const p = await api("GET", `/api/transcripts/${enc(tid)}/llm-review/progress`);
+          if (!p.running || !S.locked) return;
+          const pct = p.total ? `，${Math.round(p.done / p.total * 100)}%` : "";
+          const left = p.total && p.done ? `，预计还要 ${fmtSecs(p.elapsed / p.done * (p.total - p.done))}` : "";
+          $("#lock-banner").textContent = `AI 核对进行中（${p.model}）：${p.msg}${pct}，已用 ${fmtSecs(p.elapsed)}${left}。暂时不能编辑，做完会自动放开`;
+          $("#btn-review").textContent = p.total ? `AI 核对中 ${p.done}/${p.total}…` : "AI 核对中…";
+        } catch (_) { /* 只是进度，读不到就算了 */ }
+      }, 1500);
+      try { return await api("POST", `/api/transcripts/${enc(tid)}/llm-review`, {}); } finally { clearInterval(timer); }
+    }));
     S.cur = res.data;
     rerenderUtterances([]);
     $("#reid-title").textContent = "AI 核对的结果";
     const box = $("#reid-body");
     box.replaceChildren();
     const st = res.stats;
-    box.append(el("p", { text: `整理口语：整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句；核对术语和缩写：改了 ${res.fixes.length} 句。` }));
+    box.append(el("p", { text: `整理口语：整理了 ${st.changed} 句，多断出 ${st.split} 句，整句删掉 ${st.removed} 句；核对术语和缩写：改了 ${res.fixes.length} 句。` +
+      (res.already ? `（${res.already} 句上次已经整理过、之后没改，这次跳过）` : "") }));
     if (res.examples.length) {
       box.append(el("h3", { text: "整理口语" }));
       for (const x of res.examples.slice(0, 30)) box.append(el("div", { class: "recent", text: `${x.before}\n→ ${x.after}` }));
@@ -1064,6 +1080,9 @@ const SETTINGS_UI = [
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
   ["llm_api_key", "secret", "大模型 API key", ""],
+  ["llm_review_model", "text", "AI 核对用的模型（可选）", "AI 核对、转写后的自动整理用这个模型；留空就和摘要用同一个。这是机械的活（删语气词、加标点、核对术语），不带“思考”的快模型更合适，快很多"],
+  ["llm_concurrency", "int", "同时请求数", "AI 核对时同时向大模型发几个请求（1–16，默认 4）。网关报 429（太频繁）时调小"],
+  ["llm_extra_body", "text", "附加请求参数（可选，JSON）", "原样加进每个请求，比如关掉思考：{\"thinking\": {\"type\": \"disabled\"}}，或 {\"enable_thinking\": false}，或 {\"reasoning_effort\": \"low\"}（看服务商支持哪种；不支持的可能报 400，用「测试连接」试）"],
   ["llm_max_output_tokens", "int", "最大输出额度（token）", "带“思考”的模型（如 DeepSeek 推理模型）可能把输出额度全用在思考上、没有回答。遇到时会自动从 4096 调大，最多到这个数；接口不接受这么大时会自动退到它允许的上限"],
   ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删语气词和重复，不改别的）；需要上面的大模型已配置。注意：配置了大模型后默认开启，转写完成就会把这份转写稿的文字发给大模型服务；不想自动发送就关掉"],
   ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录。同样会把转写稿文字和你的修改记录发给大模型服务；不想自动发送就关掉"],
@@ -1081,7 +1100,7 @@ async function openSettings() {
       let input;
       if (kind === "bool") input = el("input", { type: "checkbox", checked: !!cur[key] });
       else if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
-      else if (kind === "int") input = el("input", { type: "number", min: "256", step: "1024", value: cur[key] ?? "" });
+      else if (kind === "int") input = el("input", { type: "number", min: key === "llm_concurrency" ? "1" : "256", step: key === "llm_concurrency" ? "1" : "1024", value: cur[key] ?? "" });
       else if (kind === "secret") input = el("input", { type: "password", autocomplete: "off", placeholder: cur[key].set ? "已设置（留空表示不修改）" : "未设置" });
       else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
       input.dataset.key = key;
@@ -1098,7 +1117,7 @@ function llmTestRow() {
   const btn = el("button", { type: "button", class: "ghost small-btn", id: "llm-test" }, "测试连接");
   btn.addEventListener("click", async () => {
     const body = {};
-    for (const k of ["llm_provider", "llm_model", "llm_base_url", "llm_api_key"]) {
+    for (const k of ["llm_provider", "llm_model", "llm_base_url", "llm_api_key", "llm_extra_body"]) {
       const input = $(`#settings-fields [data-key="${k}"]`);
       if (input) body[k] = input.value;
     }

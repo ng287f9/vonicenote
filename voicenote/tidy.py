@@ -136,20 +136,16 @@ def check(old: str, sentences, hints=()) -> list | None:
 
 
 def _ask(cfg, system: str, chunk: list):
-    """问模型。输出被截断 / 不是合法 JSON 时，把这一块拆成两半分别问（拆到只剩一句还不行才放弃）"""
-    try:
-        return llm.complete_json(cfg, system, "Lines:\n" + "\n".join(t for _, t in chunk), max_tokens=MAX_TOKENS)
-    except llm.LLMBadReply:
-        if len(chunk) < 2:
-            raise
-        mid = len(chunk) // 2
-        a, b = _ask(cfg, system, chunk[:mid]), _ask(cfg, system, chunk[mid:])
-        return {"items": ((a or {}).get("items") or []) + ((b or {}).get("items") or [])}
+    return llm.complete_json(cfg, system, "Lines:\n" + "\n".join(t for _, t in chunk), max_tokens=MAX_TOKENS)
 
 
-def run(cfg, utts: list, skip=None, progress=None) -> list:
+def run(cfg, utts: list, skip=None, progress=None, failures=None, on_error=None) -> list:
     """整理一份转写稿，返回 [{"index","id","before","sentences"}]（只是建议，还没写进转写稿）。
-    skip(u) 为真的句子不整理。"""
+    skip(u) 为真的句子不整理。
+
+    某一块问大模型失败（回复坏了、网关 502、超时……）时，先拆小再问，还不行就跳过那几句，接着做后面的
+    （见 llm.Batch）。跳过的句子的序号放进 failures（传了列表的话）；不传 failures 时，有句子没做成就抛出错误。
+    一句都没做成时总是抛出错误。on_error(那几行, 错误) 在每次跳过时调用。"""
     llm.check_configured(cfg)
     T.ensure_ids({"utterances": utts})
     hints = learning.tidy_hints(cfg)
@@ -166,28 +162,34 @@ def run(cfg, utts: list, skip=None, progress=None) -> list:
     plans = []
     extra = ("\nThe user usually deletes these words when they proof-read (treat them as fillers when they are used as fillers): "
              + ", ".join(hints) + ".\n") if hints else "\n"
+    batch = llm.Batch(on_error=on_error)
     for n, chunk in enumerate(chunks, 1):
         if progress:
             progress(f"大模型整理口语、加标点…（{n}/{len(chunks)}）")
-        by_id = {utts[i]["id"]: i for i, _ in chunk}
-        res = _ask(cfg, SYSTEM + extra, chunk)
-        seen = set()
-        for it in (res.get("items") if isinstance(res, dict) else None) or []:
-            try:
-                uid = int(it["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            i = by_id.get(uid)
-            if i is None or uid in seen:
-                continue
-            seen.add(uid)
-            old = utts[i]["text"]
-            pieces = check(old, it.get("sentences"), hints)
-            if pieces is None:
-                continue
-            if pieces == [old]:
-                continue
-            plans.append({"index": i, "id": uid, "before": old, "sentences": pieces})
+        for part, res in batch.run(lambda c: _ask(cfg, SYSTEM + extra, c), chunk):
+            by_id = {utts[i]["id"]: i for i, _ in part}
+            seen = set()
+            for it in (res.get("items") if isinstance(res, dict) else None) or []:
+                try:
+                    uid = int(it["id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                i = by_id.get(uid)
+                if i is None or uid in seen:
+                    continue
+                seen.add(uid)
+                old = utts[i]["text"]
+                pieces = check(old, it.get("sentences"), hints)
+                if pieces is None:
+                    continue
+                if pieces == [old]:
+                    continue
+                plans.append({"index": i, "id": uid, "before": old, "sentences": pieces})
+    left = batch.finish()
+    if left and failures is None:
+        raise batch.last
+    if failures is not None:
+        failures.extend(i for i, _ in left)
     return plans
 
 

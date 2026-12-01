@@ -18,7 +18,10 @@ for _k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "ASSEMBLYAI_API
     os.environ.pop(_k, None)   # 测试绝不能碰到真的大模型
 
 from voicenote import config as C  # noqa: E402
+from voicenote import llm as _llm  # noqa: E402
 from voicenote import transcript as T  # noqa: E402
+
+_llm.RETRY_WAIT = 0   # 测试里重试不用等
 
 
 class FakeLLMServer:
@@ -43,6 +46,14 @@ class FakeLLMServer:
                 else:   # OpenAI 格式
                     system, user = body["messages"][0]["content"], body["messages"][1]["content"]
                 out = handler(system, user)
+                if isinstance(out, tuple) and out[0] == "drop":   # 不回复就断开（模拟网关中途掐断）
+                    self.close_connection = True
+                    self.connection.shutdown(2)
+                    return
+                if isinstance(out, tuple) and out[0] == "sleep":   # 拖很久才回复（模拟网关 / 模型很慢）
+                    import time
+                    time.sleep(out[1])
+                    out = out[2]
                 status, stop = 200, "end_turn"
                 if isinstance(out, tuple) and out[0] == "status":
                     status, payload = out[1], out[2]
@@ -55,10 +66,13 @@ class FakeLLMServer:
                     payload = {"content": [{"type": "text", "text": text}], "stop_reason": stop,
                                "choices": [{"message": {"content": text}, "finish_reason": "stop"}]}
                 data = json.dumps(payload).encode()
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass   # 客户端已经不等了（超时测试）
 
         self.server = HTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.server.serve_forever, daemon=True).start()

@@ -203,7 +203,7 @@
 | M1 | `next_id` 只增不减，删除 / 合并掉的 id 和别名都不再复用；老转写稿第一次用当时的位置作为 id。 | `test_app_tidy::IdsTest`、`test_app_store`（拆分、撤销后不复用） |
 | M2 | 每份转写稿一把锁，慢计算在锁外做，提交时再核对。 | `test_app_store::test_other_transcript_not_blocked_during_slow_review`（一份在 AI 核对时，别的稿子和同一份的普通修改都不被卡住） |
 | M3 | OpenAI 兼容接口发送 `max_tokens`（接口要求时改用 `max_completion_tokens` 重试）；输出被截断识别为 `LLMTruncated`，整理分块缩小到 1200 字，被截断或 JSON 不合法时把这一块对半拆开重问。 | `test_app_llm`、`test_app_tidy::RunTest`（用假服务）。**没有用真实的 OpenAI / Anthropic 接口试过** |
-| M4 | 新增 `tests/test_app_*.py`（只用标准库）和 `.github/workflows/tests.yml`；`tests/test_core.py` 清掉环境里的 API key 并关闭大模型步骤，改用句子 id。 | 90 项测试在本地通过。**CI 本身还没有跑过**（要合并或推送后才会触发）；**`test_core.py` 需要 numpy + ffmpeg，沙箱里跑不了，改动只做了语法检查** |
+| M4 | 新增 `tests/test_app_*.py`（只用标准库）和 `.github/workflows/tests.yml`；`tests/test_core.py` 清掉环境里的 API key 并关闭大模型步骤，改用句子 id。 | 90 项测试在本地通过。CI（GitHub Actions，Python 3.10 和 3.12）在 PR #15 上已通过；**`test_core.py` 需要 numpy + ffmpeg，沙箱里跑不了，改动只做了语法检查** |
 | M5 | 没有改默认值（配置了 key 后，整理和核对仍默认开启），但在 README 新增“隐私”一节、设置页两项的说明里都写明会把转写稿文字发给大模型，以及怎么关。 | 文字改动，无自动化验证。如果你希望默认关闭，是一行配置的事，请告诉我 |
 | M6 | `list_transcripts` 按文件修改时间缓存，只重新解析改过的稿子；学习记录从文件尾部读，`corrections.jsonl` 超过 5MB 自动滚动。 | `test_app_store::ListCacheTest`、`test_app_learning::LogTest`。没有做大数据量的压测 |
 | L1 | `rule_action` 对未知操作 / 不存在的词条抛 `ValueError`（接口返回 400）。 | `test_app_learning`、`test_app_gui` |
@@ -217,4 +217,4 @@
 
 **整改中顺带发现并修掉的**：横幅最初放在转写区下方，转写很长时看不到，已移到固定在顶部的标题栏里。
 
-**仍然没有验证的**：真实的转写（Whisper / pyannote / AssemblyAI / Deepgram）、声纹提取与识别、真实大模型的输出质量；`tests/test_core.py`；Python 3.10（沙箱只有 3.11，CI 矩阵里包含 3.10）。
+**仍然没有验证的**：真实的转写（Whisper / pyannote / AssemblyAI / Deepgram）、声纹提取与识别、真实大模型的输出质量；`tests/test_core.py`。

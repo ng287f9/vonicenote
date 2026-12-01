@@ -162,6 +162,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _json(self, obj, code=200):
+        if code < 300:
+            self._log_ok()   # 先记日志再回复：界面一收到结果去看日志，就已经有这一条
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"))
 
     def _error(self, code, msg):
@@ -208,7 +210,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _dispatch(self, method):
-        self._op, self.log_msg, self._t0 = None, None, time.time()
+        self._op, self._op_seen, self.log_msg, self._t0 = None, None, None, time.time()
         try:
             if not self._allowed(method):
                 self.close_connection = True
@@ -231,7 +233,7 @@ class Handler(BaseHTTPRequestHandler):
                     hit = re.fullmatch(pattern, path)
                     if hit:
                         groups = [unquote(g) if g is not None else "" for g in hit.groups()]
-                        self._op = _op_info(fn.__name__, path, groups)
+                        self._op = self._op_seen = _op_info(fn.__name__, path, groups)
                         fn(self, query, *groups)
                         self._log_ok()
                         return
@@ -263,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------------------------------------------------------------- 日志
     def _log_ok(self):
-        op = self._op
+        op, self._op = self._op, None   # 每个请求只记一次
         if op and op["name"] in KEY_OPS:
             cfg = C.load_config()
             activity.log(cfg, op["label"], self.log_msg or "完成", target=_title_of(cfg, op["tid"]),
@@ -271,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _log_fail(self, message: str):
         """出错的请求都记一条（被拒绝的跨站请求不记，免得别的网页能往日志里灌东西）"""
-        op = self._op or {"label": "请求", "tid": ""}
+        op = self._op or getattr(self, "_op_seen", None) or {"label": "请求", "tid": ""}
         try:
             cfg = C.load_config()
             activity.error(cfg, op["label"], message, target=_title_of(cfg, op["tid"]), secs=time.time() - self._t0)

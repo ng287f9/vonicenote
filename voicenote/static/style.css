@@ -304,3 +304,4 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .trash:hover:not(:disabled) { background: #fdecea; border: 0; }
 #side:has(#done-block.folded) #pending-list { max-height: 60vh; }   /* 已转录收起后，待转录多占些地方 */
 .item.working { opacity: .55; pointer-events: none; }
+.badge.gone { color: var(--dim); border-style: dashed; white-space: nowrap; }

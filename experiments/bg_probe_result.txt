@@ -1,0 +1,17 @@
+开始: ['VN测试A', 'VN测试B', 'VN测试C']
+
+[1] 把 Finder 调到前台。最前面： Finder
+[2] 读行（不激活）：
+    VN测试B, 晚上8:22, 可使用听写文本 | selected=false
+    最前面： DeepSeek Harness
+[3] 用 AX 设置 AXSelected=true（不激活）：
+    设置成功 selected=false
+    最前面： DeepSeek Harness
+[4] 读「重新命名…」菜单是否可用（不激活）：
+    重新命名… enabled=false
+    最前面： DeepSeek Harness
+[5] 若没选上：试 AXPress（可能触发播放，之后会暂停）：
+    AXPress 已执行 selected=true
+    最前面： DeepSeek Harness
+
+结束: ['VN测试A', 'VN测试B', 'VN测试C']

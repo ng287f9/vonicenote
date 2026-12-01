@@ -363,7 +363,8 @@ function renderDone() {
         el("div", { class: "t" }, name, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
           S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null,
           working ? el("span", { class: "badge busy", text: "处理中…" }) : null,
-          rec ? trashButton(rec, t) : null),
+          rec ? trashButton(rec, t) : (S.memos && S.memos.supported && S.recordings.length
+            ? el("span", { class: "badge gone", text: "原录音已删除", title: "这份转写稿对应的原录音已经不在「语音备忘录」里（在“最近删除”里，或文件没了），所以没有删除按钮。转写稿还在。" }) : null)),
         el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
         el("div", { class: "m", text: t.speakers.join("、") })));
     box.append(row);

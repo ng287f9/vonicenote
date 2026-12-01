@@ -386,6 +386,12 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, note["markdown"].encode("utf-8"), "text/markdown; charset=utf-8",
                    {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(f"{title}.{suffix}.md")})
 
+    def h_note_check(self, q, tid, lang):
+        """在摘要里勾选 / 取消勾选一条行动项（直接写回 summary.<语言>.md）"""
+        cfg, body = C.load_config(), self._body_json()
+        d = store.resolve_dir(cfg, tid)
+        self._json(notes.set_check(d, lang, body.get("line"), body.get("checked"), body.get("expect")))
+
     def h_audio(self, q, tid):
         cfg = C.load_config()
         d = store.resolve_dir(cfg, tid)
@@ -457,6 +463,7 @@ ROUTES = [
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
+    ("POST", r"/api/transcripts/([^/]+)/note/summary/(zh|en)/check", Handler.h_note_check),
     ("GET", r"/api/transcripts/([^/]+)/audio", Handler.h_audio),
     ("GET", r"/api/learning", Handler.h_learning),
     ("POST", r"/api/learning/rules", Handler.h_rules),

@@ -802,6 +802,7 @@ function renderPanel(kind) {
   const box = panelEl(kind);
   box.hidden = false;
   $(".note-name", box).textContent = kind === "summary" ? `会议摘要 · ${p.lang === "zh" ? "中文" : "English"}` : `教练 · ${p.me}`;
+  $("#reftip").hidden = true;
   $(".note-view", box).replaceChildren(renderMd(p.md, p.refs));
   $(".note-download", box).href = `/api/transcripts/${enc(S.cur.id)}/note/${kind}${kind === "summary" ? "/" + p.lang : ""}?download=1`;
   setPanelCollapsed(kind, false);
@@ -849,7 +850,7 @@ function refNumber(ch) {
 function refNode(ch, refs) {
   const n = refNumber(ch);
   const uid = refs[String(n)];
-  const node = el("span", { class: "ref", "data-n": n, tabindex: "0", text: ch });
+  const node = el("span", { class: "ref", "data-n": n, tabindex: "0", text: String(n || ch) });
   if (uid === undefined) node.classList.add("dead");
   else node.dataset.uid = uid;
   return node;
@@ -878,18 +879,28 @@ const SECTION_CLASS = ["s1", "s2", "s3", "s4", "s5"];
 
 function renderMd(md, refs = {}) {
   const root = document.createDocumentFragment();
-  let box = root, list = null, secs = 0, afterH1 = false;
+  let box = root, stack = [], secs = 0, afterH1 = false;
   const add = node => { box.append(node); };
-  const item = (cls, ...kids) => {
-    if (!list) { list = el("ul"); add(list); }
-    list.append(el("li", { class: cls }, ...kids));
+  // 列表项按缩进（每两个空格一层）嵌套：更深的一层放进上一项里面
+  const item = (level, cls, ...kids) => {
+    while (stack.length && stack[stack.length - 1].level > level) stack.pop();
+    if (!stack.length || stack[stack.length - 1].level < level) {
+      const ul = el("ul", { class: level ? "sub" : "" });
+      const parent = stack.length ? stack[stack.length - 1].ul.lastElementChild : null;
+      (parent || box).append(ul);
+      stack.push({ level, ul });
+    }
+    const li = el("li", { class: cls }, ...kids);
+    stack[stack.length - 1].ul.append(li);
+    return li;
   };
-  for (const raw of md.split("\n")) {
-    const line = raw.replace(/\s+$/, "");
+  const lines = md.split("\n");
+  for (let n = 0; n < lines.length; n++) {
+    const line = lines[n].replace(/\s+$/, "");
     let m;
-    if (!line.trim()) { list = null; continue; }
+    if (!line.trim()) { stack = []; continue; }
     if ((m = line.match(/^(#{1,3})\s+(.*)$/))) {
-      list = null;
+      stack = [];
       const level = m[1].length;
       if (level === 2) {
         if (/^(引用原文|Sources)$/.test(m[2].trim())) break;   // 原文清单在文件里；界面里用鼠标悬停看
@@ -899,17 +910,22 @@ function renderMd(md, refs = {}) {
       add(el("h" + level, {}, inline(m[2], refs)));
       afterH1 = level === 1;
     }
-    else if (/^---+$/.test(line)) { list = null; box = root; add(el("hr")); }
+    else if (/^---+$/.test(line)) { stack = []; box = root; add(el("hr")); }
     else if ((m = line.match(/^>\s?(.*)$/))) {
-      list = null;
+      stack = [];
       add(el("blockquote", { class: afterH1 ? "meta" : "callout" }, inline(m[1], refs)));
       afterH1 = false;
     }
-    else if ((m = line.match(/^- \[( |x)\]\s+(.*)$/))) item("task", el("input", { type: "checkbox", disabled: true, checked: m[1] === "x" }), " ", inline(m[2], refs));
-    else if ((m = line.match(/^[-*]\s+(.*)$/))) item("", inline(m[1], refs));
-    else if ((m = line.match(/^\*\*(.+)\*\*$/))) { list = null; add(el("h4", {}, inline(m[1], refs))); }
-    else if ((m = line.match(/^_(.+)_$/))) { list = null; box = root; add(el("p", { class: "muted small", text: m[1] })); }
-    else { list = null; add(el("p", {}, inline(line, refs))); }
+    else if ((m = line.match(/^(\s*)- \[( |x)\]\s+(.*)$/))) {
+      const done = m[2] === "x";
+      const box_ = el("input", { type: "checkbox", class: "task-check", "data-line": n, checked: done, title: "标记完成 / 取消" });
+      const li = item(Math.floor(m[1].length / 2), "task" + (done ? " done" : ""), box_, el("span", { class: "task-text" }, ...inline(m[3], refs)));
+      if (done) li.dataset.done = "1";
+    }
+    else if ((m = line.match(/^(\s*)[-*]\s+(.*)$/))) item(Math.floor(m[1].length / 2), "", ...inline(m[2], refs));
+    else if ((m = line.match(/^\*\*(.+)\*\*$/))) { stack = []; add(el("h4", {}, inline(m[1], refs))); }
+    else if ((m = line.match(/^_(.+)_$/))) { stack = []; box = root; add(el("p", { class: "muted small", text: m[1] })); }
+    else { stack = []; add(el("p", {}, inline(line, refs))); }
   }
   return root;
 }
@@ -941,6 +957,7 @@ function initRefs() {
       tip.style.top = `${b.bottom + 8 + h > window.innerHeight ? Math.max(8, b.top - h - 8) : b.bottom + 8}px`;
     });
     view.addEventListener("mouseout", ev => { if (find(ev)) tip.hidden = true; });
+    view.addEventListener("change", ev => { if (ev.target.matches("input.task-check")) toggleTask(ev.target); });
     view.addEventListener("click", ev => {
       const r = find(ev);
       if (r && r.dataset.uid !== undefined && S.cur.has_audio) {
@@ -952,6 +969,25 @@ function initRefs() {
       if (t) { ev.preventDefault(); if (S.cur.has_audio) seekToTime(+t.dataset.sec, true); }
     });
   }
+}
+
+// 行动项的勾选框：状态直接写进摘要文件（刷新、复制、下载都带着）。失败就还原，不让界面和文件对不上
+async function toggleTask(box) {
+  const p = S.panels.summary;
+  if (!p) return;
+  const line = +box.dataset.line, checked = box.checked;
+  const li = box.closest("li");
+  li.classList.toggle("done", checked);
+  box.disabled = true;
+  try {
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/note/summary/${p.lang}/check`,
+      { line, checked, expect: p.md.split("\n")[line] });
+    p.md = res.markdown;
+  } catch (e) {
+    box.checked = !checked;
+    li.classList.toggle("done", !checked);
+    toast(e.message, true);
+  } finally { box.disabled = false; }
 }
 
 async function copyNote(kind) {
@@ -1129,6 +1165,7 @@ function init() {
     $(".note-copy", box).addEventListener("click", () => copyNote(kind));
     $(".note-regen", box).addEventListener("click", () => {
       const p = S.panels[kind];
+      if (kind === "summary" && /^\s*- \[x\]/m.test(p.md) && !confirm("重新生成会得到一份新的摘要，已经勾选“完成”的行动项会丢失。继续吗？")) return;
       if (kind === "summary") $("#notes-lang").value = p.lang;
       else if (p.me) $("#me").value = p.me;
       showNote(kind, true, { autoCollapse: false });

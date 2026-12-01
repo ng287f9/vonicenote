@@ -2,6 +2,9 @@
 
 - 摘要里每条结论、决策、行动项、待解决问题后面带圆圈数字 ①②…，对应转写稿里的原话（可以有多条）。
   数字相同的是同一句话；文件末尾有“引用原文”列表，界面里把鼠标放到圆圈上就能看到原话。
+- 层次：每条决策、行动项、待解决问题、摘要要点都可以带若干条“子要点”（details，条件、依据、数量等细节），
+  写成 Markdown 里缩进两格的子列表；子要点各有自己的出处。
+- 行动项是 `- [ ]` 任务；界面里可以勾选“已完成”，结果直接写回 summary.<语言>.md（见 set_check）。
 - 文件保存在转写目录里：summary.zh.md / summary.en.md / coach.md，
   以及记录“数字 → 第几句话”的 *.refs.json 和记录生成时转写稿版本的 notes.json
   （转写稿之后又被改过，界面会提示“可重新生成”）。
@@ -9,6 +12,7 @@
 """
 import datetime
 import json
+import re
 import threading
 from pathlib import Path
 
@@ -20,6 +24,7 @@ LANGS = {"zh": "简体中文", "en": "English"}
 KINDS = ("summary", "coach")
 _LOCK = threading.Lock()
 MAX_REFS_PER_ITEM = 4
+MAX_DETAILS = 6   # 每条最多几条子要点
 
 # 摘要里各块的顺序（Notion 会议纪要：先看概要，再看结论和待办）
 SECTION_ORDER = ("summary", "decisions", "action_items", "open_questions")
@@ -62,39 +67,19 @@ Rules:
 """ + _COMMON_RULES + """
 - Write every value (except "refs") in {lang}.
 - Use null for any owner or due date that is not stated.
-- decisions: only things that were explicitly agreed or settled.
-- action_items: concrete tasks someone committed to or was asked to do. owner is a person's name as it appears in the transcript.
+- decisions: only things that were explicitly agreed or settled. Put the headline in "decision" and the specifics (scope, numbers, conditions, reasons) in "details".
+- action_items: concrete tasks someone committed to or was asked to do. owner is a person's name as it appears in the transcript; if no name is given, use the side or role as far as the transcript shows it (for example "Customer" or "Sales rep") and say that the name is not stated; use null only if nothing is known. Put the main task in "task"; put prerequisites, approvals, dependencies and deadlines' reasons in "details".
 - open_questions: questions that were raised but not answered, and unresolved issues.
-- summary: 2 to 6 topics in the order discussed, each with 1 to 5 short points. overview is 1 to 2 sentences.
-- refs: for EVERY overview, point, decision, action item and open question, list the numbers N of the transcript lines that directly support it (1 to {max_refs} lines, the most direct ones; an item can need several). Only use numbers that exist in the transcript.
+- summary: 2 to 6 topics in the order discussed, each with 1 to 5 short points. A point can have "details" for the specifics under it. overview is 1 to 2 sentences.
+- details: 0 to {max_details} short sub-points per item. They must add information that is not already in the headline; do not repeat it. Do not nest deeper than one level.
+- refs: for EVERY overview, point, decision, action item, open question AND each detail, list the numbers N of the transcript lines that directly support it (1 to {max_refs} lines, the most direct ones; an item can need several). A headline may have an empty list only if its details carry the evidence. Only use numbers that exist in the transcript.
 JSON schema:
 {{"title": "short descriptive meeting title",
  "overview": {{"text": "1-2 sentence overview", "refs": [12, 15]}},
- "summary": [{{"topic": "...", "points": [{{"text": "...", "refs": [3]}}]}}],
- "decisions": [{{"decision": "...", "context": "optional short reason or null", "refs": [20, 21]}}],
- "action_items": [{{"owner": "name or null", "task": "...", "due": "date text or null", "refs": [31]}}],
- "open_questions": [{{"question": "...", "owner": "name or null", "refs": [40]}}]}}"""
-
-COACH_SYSTEM = """You are a communication coach for {name}, a professional who speaks Chinese, English and sometimes German at work, often switching between them. You receive only {name}'s own utterances, each starting with [#N HH:MM:SS], with the preceding remark of someone else shown for context. Help {name} express themselves better.
-Evaluate each utterance along these dimensions:
-- fluency: is the sentence complete, smooth and logically connected? false starts, run-ons, dangling clauses, missing links between ideas.
-- word_choice: are the words accurate and idiomatic for what they mean? wrong or vague words, literal translation from another language, wrong collocations, mixed-language words that could be cleaner.
-- appropriateness: is the tone, register and directness suitable for the situation and the listener (too blunt, too hedged, too casual, unclear request)?
-- grammar: errors in grammar, tense, articles, agreement, word order (for English and German); 病句 in Chinese.
-- concision: wordy, repeated or poorly structured; the main point is buried.
-Rules:
-""" + _COMMON_RULES + """
-- First give an overall assessment and overall suggestions. Then list, in chronological order, every sentence that has a real problem (skip sentences that are fine; a long utterance can yield several entries). Do not pad: only real problems.
-- Do not blame {name} for obvious speech-recognition mistakes; focus on how they phrase things.
-- "original" must be copied exactly from the transcript line N (only the problematic part). "better" must be in the SAME language as the original (if the original mixes languages naturally, keep a natural mix).
-- Language of the commentary: write "overall" in {overall_lang}. For each sentence entry, write "issues" and "why" in the language of that sentence: Chinese sentence -> Chinese, English sentence -> English, German sentence -> English.
-- Be specific, kind and direct. Explain the reason for every suggestion.
-JSON schema:
-{{"overall": {{"assessment": "2-4 sentence overall evaluation",
-  "strengths": ["..."], "main_issues": ["recurring problems, most important first"],
-  "suggestions": ["concrete, actionable advice"]}},
- "sentences": [{{"index": 12, "original": "...", "dimensions": ["fluency", "word_choice"],
-   "issues": ["what exactly is wrong"], "better": "rewritten version", "why": "reason"}}]}}"""
+ "summary": [{{"topic": "...", "points": [{{"text": "...", "refs": [3], "details": [{{"text": "...", "refs": [4]}}]}}]}}],
+ "decisions": [{{"decision": "...", "context": "optional short reason or null", "refs": [20], "details": [{{"text": "...", "refs": [21]}}]}}],
+ "action_items": [{{"owner": "name, role or null", "task": "...", "due": "date text or null", "refs": [31], "details": [{{"text": "...", "refs": [32]}}]}}],
+ "open_questions": [{{"question": "...", "owner": "name or null", "refs": [40], "details": [{{"text": "...", "refs": [41]}}]}}]}}"""
 
 
 class NoteError(ValueError):
@@ -149,6 +134,16 @@ def _list(x) -> list:
 
 def _s(x) -> str:
     return "" if x is None else str(x).strip()
+
+
+def _detail_lines(item: dict, refs, indent: int = 1) -> list:
+    """一条的子要点，写成缩进的子列表。模型给字符串、字典都接受；空的丢掉，最多 MAX_DETAILS 条"""
+    out = []
+    for d in _list(item.get("details")):
+        d = _obj(d, "text")
+        if _s(d.get("text")):
+            out.append(f"{'  ' * indent}- {_s(d['text'])}{refs.mark(d.get('refs'))}")
+    return out[:MAX_DETAILS]
 
 
 def _obj(x, key: str) -> dict:
@@ -213,7 +208,7 @@ def _generate(cfg, system, user_for_chunk, chunks):
     parts = [llm.complete_json(cfg, system, user_for_chunk(c, i + 1, len(chunks))) for i, c in enumerate(chunks)]
     merge = ("Below are partial results produced from consecutive parts of the same recording. Merge them into ONE "
              "result with the same JSON schema: remove duplicates, keep the order, keep the most important items, "
-             "and keep every item's refs (take the union when you merge items).\n\n"
+             "and keep every item's details and refs (take the union when you merge items).\n\n"
              + json.dumps(parts, ensure_ascii=False))
     return llm.complete_json(cfg, system, merge)
 
@@ -259,6 +254,7 @@ def _render_summary(res: dict, data: dict, lang: str, rev: int):
                     p = _obj(p, "text")
                     if _s(p.get("text")):
                         out.append(f"- {_s(p['text'])}{refs.mark(p.get('refs'))}")
+                        out += _detail_lines(p, refs)
                 out.append("")
             if not topics and not _s(ov.get("text")):
                 out += [L["none"], ""]
@@ -267,6 +263,7 @@ def _render_summary(res: dict, data: dict, lang: str, rev: int):
             for d in items:
                 ctx = f" ({_s(d.get('context'))})" if _s(d.get("context")) else ""
                 out.append(f"- {_s(d.get('decision'))}{ctx}{refs.mark(d.get('refs'))}")
+                out += _detail_lines(d, refs)
             out += ([""] if items else [f"- {L['none']}", ""])
         elif sec == "action_items":
             items = [_obj(a, "task") for a in _list(res.get("action_items")) if a]
@@ -274,12 +271,14 @@ def _render_summary(res: dict, data: dict, lang: str, rev: int):
                 owner = _s(a.get("owner")) or L["owner_tbd"]
                 due = f" ({L['due']}: {_s(a.get('due'))})" if _s(a.get("due")) else ""
                 out.append(f"- [ ] **{owner}**: {_s(a.get('task'))}{due}{refs.mark(a.get('refs'))}")
+                out += _detail_lines(a, refs)
             out += ([""] if items else [f"- {L['none']}", ""])
         else:
             items = [_obj(q, "question") for q in _list(res.get("open_questions")) if q]
             for q in items:
                 who = f" ({_s(q.get('owner'))})" if _s(q.get("owner")) else ""
                 out.append(f"- {_s(q.get('question'))}{who}{refs.mark(q.get('refs'))}")
+                out += _detail_lines(q, refs)
             out += ([""] if items else [f"- {L['none']}", ""])
     out += _sources_section(refs, data, L)
     out += ["---", f"_{L['generated']} · {L['rev'].format(n=rev)}_", ""]
@@ -392,7 +391,7 @@ def generate(cfg, tdir, kind: str, lang: str = "", me: str = "") -> dict:
     if kind == "summary":
         lines = [f"[#{u['id']} {T.fmt_ts(u['start'])}] {T.display_name(data, u['speaker'])}: {u['text']}"
                  for u in data["utterances"]]
-        system = SUMMARY_SYSTEM.format(lang=LANGS[lang], max_refs=MAX_REFS_PER_ITEM)
+        system = SUMMARY_SYSTEM.format(lang=LANGS[lang], max_refs=MAX_REFS_PER_ITEM, max_details=MAX_DETAILS)
         res = _generate(cfg, system, _summary_user(data, cfg, lang), _chunks(lines, limit))
         md, refs = _render_summary(res, data, lang, rev)
     else:
@@ -430,6 +429,35 @@ def read(tdir, kind: str, lang: str = ""):
     except (OSError, ValueError):
         refs = {}
     return {"markdown": p.read_text(encoding="utf-8"), "refs": refs}
+
+
+_TASK_LINE = re.compile(r"^(\s*- \[)( |x)(\] .*)$")
+
+
+def set_check(tdir, lang: str, line: int, checked: bool, expect: str) -> dict:
+    """把摘要里第 line 行（从 0 数）的行动项标为已完成 / 未完成，直接改写 summary.<语言>.md。
+    expect 是界面上看到的那一行；和文件里现在的不一样（比如刚重新生成过），就拒绝，不改错行。
+    返回 {"markdown", "line": 改后的这一行}。"""
+    lang = _check("summary", lang)
+    if not isinstance(line, int) or isinstance(line, bool) or line < 0:
+        raise NoteError("行号不对")
+    if not isinstance(checked, bool):
+        raise NoteError("checked 必须是 true 或 false")
+    p = Path(tdir) / note_file("summary", lang)
+    with _LOCK:
+        if not p.is_file():
+            raise NoteError("还没有生成摘要")
+        lines = p.read_text(encoding="utf-8").split("\n")
+        m = _TASK_LINE.match(lines[line]) if line < len(lines) else None
+        if not m:
+            raise NoteError("这一行不是行动项，摘要可能已经重新生成，请刷新")
+        seen = _TASK_LINE.match(str(expect or "").strip())   # 只比较勾选框以外的内容：连点两下、请求带的是旧状态也不会误拒
+        if not seen or seen.group(3).strip() != m.group(3).strip() or seen.group(1).strip() != m.group(1).strip():
+            raise NoteError("摘要刚刚被改过（可能重新生成了），请刷新后再勾选")
+        lines[line] = f"{m.group(1)}{'x' if checked else ' '}{m.group(3)}"
+        text = "\n".join(lines)
+        T.write_atomic(p, text)
+    return {"markdown": text, "line": lines[line]}
 
 
 def status(tdir, data: dict) -> dict:

@@ -28,6 +28,7 @@ DIRS = [
     "~/Library/Application Support/com.apple.voicememos/Recordings",
 ]
 APP_PATHS = ["/System/Applications/VoiceMemos.app", "/Applications/VoiceMemos.app"]
+PROBE_VERSION = 2
 SHOW = "--show-titles" in sys.argv
 TITLES = set()   # 数据库里读到的录音标题、文件名：界面结构里出现时打码
 
@@ -247,7 +248,7 @@ def ui():
 
 
 if __name__ == "__main__":
-    print("VoiceNote：语音备忘录只读探测。不会修改任何录音或数据库。")
+    print(f"VoiceNote：语音备忘录只读探测（第 {PROBE_VERSION} 版）。不会修改任何录音或数据库。")
     system_info()
     database()   # 先读数据库：拿到录音标题，界面输出里才能把它们打码
     ui()

@@ -173,6 +173,7 @@ python -m unittest discover -s tests -p "test_app_*.py"
 - 报错和「日志」里会写出网关返回的原话、试了几次、请求多大、最后一次等了多久，方便判断：
   - 几秒内就 502：上游拒绝或出错。
   - 等了几十秒才 502 / 504：网关超时。
+- **带“思考”的模型**（DeepSeek 推理模型、o 系列等）可能把输出额度全用在思考上，回答是空的。有的网关会把这报成 502，比如 WorkBuddy 的原话：“an empty reply … the whole output spent on reasoning”。程序认出这种情况后不会原样重试，而是自动把 `max_tokens` 调大：整理口语、核对从 4096 起，每次 ×4；摘要、教练从 16384 起，回答被截断时 ×2。最多调到设置里的「最大输出额度」（`llm_max_output_tokens`，默认 32768）。接口说“max_tokens 太大”时，退到它允许的上限。这个模型够用的额度会记住，后面的请求直接用。每次调整都写进「日志」。
 - 请求的 User-Agent 是 `VoiceNote/<版本>`，不是默认的 `Python-urllib`。有的网关会对默认的 Python-urllib 限流或另作处理。
 
 ## 已知限制

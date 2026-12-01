@@ -35,6 +35,7 @@ DEFAULTS = {
     "llm_api_key": "",
     "llm_base_url": "",            # 留空 = 各家官方地址
     "llm_max_input_chars": 60000,  # 单次发给模型的转写稿字数上限，超出时分段处理
+    "llm_max_output_tokens": 32768,  # 带“思考”的模型把输出额度用完时，max_tokens 最多自动调到多大
     "notes_language": "zh",        # 摘要 / 教练的默认语言：zh | en
     "sentence_match_threshold": 0.5,  # 逐句判断说话人：相似度至少多高才改
     "sentence_match_margin": 0.05,    # 逐句判断说话人：最像的和第二像的至少差多少

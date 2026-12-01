@@ -4,6 +4,8 @@
 - openai：OpenAI 兼容的 /chat/completions（填 llm_base_url 即可接 DeepSeek、Moonshot、本地 Ollama 等）
 """
 import json
+import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -27,6 +29,21 @@ class LLMBadReply(LLMError):
 
 class LLMTruncated(LLMBadReply):
     """输出被 max_tokens 截断。调用方应该把输入拆小再试，而不是拿残缺的 JSON 去解析"""
+
+
+class LLMOutOfBudget(LLMTruncated):
+    """带“思考”的模型（DeepSeek 推理模型、o 系列、Claude extended thinking……）把输出额度全用在思考上了，
+    没有给出（完整的）回答。把 max_tokens 调大再问才有用；把输入拆小往往没用。complete() 会自动调大"""
+
+
+# 网关 / 接口用文字说明“思考把额度用完了、回复是空的”（比如 WorkBuddy：an empty reply … the whole output spent on reasoning）
+_BUDGET_TEXT = re.compile(r"reasoning|thinking|empty (?:reply|response|content|answer)|answered nothing|spent on|cut at (?:its )?length", re.I)
+# 接口说 max_tokens 太大了（比如 DeepSeek：the valid range of max_tokens is [1, 8192]）
+_TOO_LARGE = re.compile(
+    r"(?:max_tokens|max_completion_tokens|max_output_tokens)[^.;\n]{0,80}?"
+    r"(?:too large|too big|too high|exceeds?|exceeded|greater than|larger than|maximum allowed|must be (?:<=|less|at most|between)|at most|\d\s*>\s*\d)"
+    r"|(?:too large|exceeds?|exceeded|greater than|larger than|valid range of)[^.;\n]{0,40}?(?:max_tokens|max_completion_tokens|max_output_tokens)",
+    re.I)
 
 
 ANTHROPIC_URL = "https://api.anthropic.com/v1/messages"
@@ -73,6 +90,9 @@ def _post(url: str, headers: dict, body: dict, timeout=300, retries=3) -> dict:
                 if len(secret) >= 8:
                     detail = detail.replace(secret, "***")
             last = LLMError(f"大模型接口返回 HTTP {e.code}：{detail}{_where(attempt, kb, t0)}", status=e.code, kind="http")
+            if _BUDGET_TEXT.search(detail) and not _TOO_LARGE.search(detail):
+                # 思考把输出额度用完了：原样重试结果一样，交给 complete() 调大 max_tokens
+                raise LLMOutOfBudget(str(last), status=e.code, kind="budget") from None
             if e.code not in RETRY_STATUS:
                 raise last from None
             if time.time() - t0 > SLOW_FAIL:   # 等了很久才报 5xx：多半是网关自己超时了，同样大的请求重试也一样，交给调用方拆小
@@ -195,9 +215,77 @@ def check_configured(cfg) -> None:
         raise LLMNotConfigured("请在“设置”里填写 llm_model")
 
 
-def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float = 300, retries: int = 3) -> str:
-    """发一次请求，返回模型的文本回复"""
+_BUDGET = {}             # (接口, 地址, 模型) → 这一轮运行里已经知道够用的 max_tokens（推理模型往往要比 4096 大得多）
+_BUDGET_LOCK = threading.Lock()
+
+
+def _budget_key(cfg) -> tuple:
+    return (cfg.get("llm_provider", "anthropic"), (cfg.get("llm_base_url") or "").rstrip("/"), cfg.get("llm_model", ""))
+
+
+def _cap(cfg) -> int:
+    try:
+        return max(256, int(cfg.get("llm_max_output_tokens") or 32768))
+    except (TypeError, ValueError):
+        return 32768
+
+
+def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float = 300, retries: int = 3,
+             escalate: bool = True, grow_on_truncate: bool = False) -> str:
+    """发一次请求，返回模型的文本回复。
+
+    带“思考”的模型可能把 max_tokens 全用在思考上、没有回答（LLMOutOfBudget）。这时自动把 max_tokens 调大
+    （×4，最多到 llm_max_output_tokens，默认 32768）再问；接口说“max_tokens 太大”时，退到它说的上限再试。
+    这个模型够用的额度会记住，后面的请求直接用，不再浪费一次。escalate=False 时不调（测试连接用）。
+    grow_on_truncate=True：普通的“回答太长被截断”也这样调大（摘要、教练要一次输出整份 JSON，没法拆小再问）。
+    不传时，普通截断直接抛 LLMTruncated，由调用方把输入拆小（整理口语、核对就是这样做的）。"""
     check_configured(cfg)
+    key = _budget_key(cfg)
+    cap = _cap(cfg)
+    with _BUDGET_LOCK:
+        budget = max(max_tokens, _BUDGET.get(key, 0)) if escalate else max_tokens
+    budget = min(budget, max(cap, max_tokens))
+    tried_down = False
+    while True:
+        try:
+            return _complete_once(cfg, system, user, budget, timeout, retries)
+        except LLMTruncated as e:
+            thinking = isinstance(e, LLMOutOfBudget)
+            if not escalate or not (thinking or grow_on_truncate):
+                raise
+            if budget >= cap:
+                raise LLMOutOfBudget(
+                    (f"大模型把 {budget} 个 token 的输出额度都用在了思考上，没有给出完整回答" if thinking
+                     else f"回答超过了 {budget} 个 token，被截断了")
+                    + f"（已经自动调到上限）。可以在「设置」里调大「最大输出额度」（现在是 {cap}），"
+                    f"或换一个不带思考 / 思考少一些的模型。接口原话：{e}", status=e.status, kind="budget") from e
+            new = min(budget * (4 if thinking else 2), cap)
+            why = "被思考用完了" if thinking else "不够（回答被截断）"
+            _note(cfg, f"{key[2]}：{budget} 个 token 的输出额度{why}，自动调到 {new} 再试", new)
+            budget = new
+        except LLMError as e:
+            if budget <= max_tokens or tried_down or not _TOO_LARGE.search(str(e)):
+                raise
+            # 调大之后，接口说 max_tokens 超出范围：退到它说的最大值（找不到数字就退回上一档）
+            nums = [int(n) for n in re.findall(r"\d{3,7}", str(e)) if max_tokens < int(n) < budget]
+            tried_down = True
+            new = max(nums) if nums else max(max_tokens, budget // 4)
+            _note(cfg, f"{key[2]}：接口不接受 max_tokens={budget}，改用 {new}", new)
+            cap = budget = new
+
+
+def _note(cfg, msg: str, budget: int) -> None:
+    """调整输出额度时记住新的额度（这个模型后面的请求直接用），并记一笔日志"""
+    with _BUDGET_LOCK:
+        _BUDGET[_budget_key(cfg)] = budget
+    try:
+        from . import activity
+        activity.log(cfg, "大模型输出额度", msg)
+    except Exception:
+        pass
+
+
+def _complete_once(cfg, system: str, user: str, max_tokens: int, timeout: float, retries: int) -> str:
     provider = cfg.get("llm_provider", "anthropic")
     key, model = cfg["llm_api_key"], cfg["llm_model"]
     if provider == "anthropic":
@@ -208,8 +296,12 @@ def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float
                      "messages": [{"role": "user", "content": user}]}, timeout, retries)
         if not isinstance(res, dict) or not isinstance(res.get("content"), list):
             raise LLMError(f"无法解析大模型返回：{str(res)[:300]}", kind="format")
-        text = "".join(b.get("text", "") for b in res["content"] if isinstance(b, dict) and b.get("type") == "text")
+        blocks = [b for b in res["content"] if isinstance(b, dict)]
+        text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        thought = any(b.get("type") in ("thinking", "redacted_thinking") for b in blocks)
         if res.get("stop_reason") == "max_tokens":
+            if thought or not text.strip():
+                raise LLMOutOfBudget(f"输出达到 max_tokens={max_tokens}，{'大部分用在了思考上' if thought else '没有回答'}", kind="budget")
             raise LLMTruncated("大模型的输出被截断了（超过 max_tokens）")
     elif provider == "openai":
         base = (cfg.get("llm_base_url") or OPENAI_BASE).rstrip("/")
@@ -218,16 +310,23 @@ def complete(cfg, system: str, user: str, max_tokens: int = 4096, timeout: float
         try:
             res = _post(f"{base}/chat/completions", {"Authorization": f"Bearer {key}"}, body, timeout, retries)
         except LLMError as e:
-            if "max_completion_tokens" not in str(e):   # 新一代模型要求改用这个参数名
+            if "max_completion_tokens" not in str(e) or isinstance(e, LLMOutOfBudget):   # 新一代模型要求改用这个参数名
                 raise
             body["max_completion_tokens"] = body.pop("max_tokens")
             res = _post(f"{base}/chat/completions", {"Authorization": f"Bearer {key}"}, body, timeout, retries)
         try:
-            text = res["choices"][0]["message"]["content"] or ""
-            truncated = res["choices"][0].get("finish_reason") == "length"
+            choice = res["choices"][0]
+            msg = choice["message"]
+            text = msg.get("content") or ""
+            truncated = choice.get("finish_reason") == "length"
         except (KeyError, IndexError, TypeError, AttributeError):
             raise LLMError(f"无法解析大模型返回：{str(res)[:300]}", kind="format") from None
+        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        details = usage.get("completion_tokens_details") if isinstance(usage.get("completion_tokens_details"), dict) else {}
+        thought = bool(msg.get("reasoning_content") or msg.get("reasoning") or (details.get("reasoning_tokens") or 0) > 0)
         if truncated:
+            if thought or not text.strip():
+                raise LLMOutOfBudget(f"输出达到 max_tokens={max_tokens}，{'大部分用在了思考上' if thought else '没有回答'}", kind="budget")
             raise LLMTruncated("大模型的输出被截断了（超过 max_tokens）")
     else:
         raise LLMNotConfigured(f"未知的 llm_provider：{provider}（可选：anthropic / openai）")
@@ -283,9 +382,12 @@ def ping(cfg, timeout: float = 30) -> dict:
     t0 = time.time()
     try:
         text = complete(cfg, "You are a connectivity check. Reply with the single word: OK", "ping",
-                        max_tokens=16, timeout=timeout, retries=1)
+                        max_tokens=16, timeout=timeout, retries=1, escalate=False)
         out.update(ok=True, reply=text.strip()[:80], message="连接正常，模型有回复")
-    except (LLMTruncated, LLMEmpty) as e:   # 回复被 16 个 token 的上限截断，或推理模型没来得及输出文字：接口本身是通的
+    except LLMOutOfBudget:   # 带思考的模型：16 个 token 全用在思考上了。接口本身是通的
+        out.update(ok=True, message="连接正常。这是带“思考”的模型：测试只给了 16 个 token，全用在思考上，所以没有文字回复。"
+                                    "真正使用时，额度不够会自动调大（最多到 llm_max_output_tokens）")
+    except (LLMTruncated, LLMEmpty) as e:   # 回复被 16 个 token 的上限截断：接口本身是通的
         out.update(ok=True, message=f"连接正常（{e}，测试时只给了很少的输出额度，这是正常的）")
     except LLMError as e:
         out.update(message=str(e), status=e.status, hint=_hint(e, cfg))
@@ -308,12 +410,12 @@ def extract_json(text: str):
         raise LLMBadReply(f"大模型返回的 JSON 无法解析：{e}") from None
 
 
-def complete_json(cfg, system: str, user: str, max_tokens: int = 4096):
+def complete_json(cfg, system: str, user: str, max_tokens: int = 4096, grow_on_truncate: bool = False):
     """要求模型返回 JSON；解析失败时带着错误再问一次"""
-    text = complete(cfg, system, user, max_tokens)   # 被截断会直接抛 LLMTruncated，不重试（重试结果一样）
+    text = complete(cfg, system, user, max_tokens, grow_on_truncate=grow_on_truncate)   # 被截断：见 complete()
     try:
         return extract_json(text)
     except LLMBadReply as first:
         text = complete(cfg, system, user + f"\n\n上一次的回复无法解析（{first}）。只输出一个合法的 JSON 对象，不要任何其他文字。",
-                        max_tokens)
+                        max_tokens, grow_on_truncate=grow_on_truncate)
         return extract_json(text)

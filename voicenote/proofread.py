@@ -63,9 +63,10 @@ def _chunks(lines: list) -> list:
     return out
 
 
-def run(cfg, utts: list, name_of=None, skip=None, progress=None) -> list:
+def run(cfg, utts: list, name_of=None, skip=None, progress=None, failures=None, on_error=None) -> list:
     """核对一份转写稿，返回 [{"index","id","before","after","reason"}]（只是建议，还没有写进转写稿）。
-    skip(u) 为真的句子不核对。没有学习记录时返回 []。"""
+    skip(u) 为真的句子不核对。没有学习记录时返回 []。
+    某一块失败时拆小再问、还不行就跳过（见 llm.Batch）；failures / on_error 的用法同 tidy.run。"""
     ctx = learning.proofread_context(cfg)
     if not ctx:
         return []
@@ -79,26 +80,36 @@ def run(cfg, utts: list, name_of=None, skip=None, progress=None) -> list:
         lines.append((i, f"[#{u['id']}] {name_of(u)}: {u['text']}"))
     fixes = []
     context = json.dumps(ctx, ensure_ascii=False)
+    batch = llm.Batch(on_error=on_error)
+
+    def ask(chunk):
+        user = f"Vocabulary and past corrections (JSON):\n{context}\n\nTranscript lines:\n" + "\n".join(t for _, t in chunk)
+        return llm.complete_json(cfg, SYSTEM, user, max_tokens=4096)
+
     for n, chunk in enumerate(_chunks(lines), 1):
         if progress:
             progress(f"大模型按学习记录核对…（{n}）")
-        by_id = {utts[i]["id"]: i for i, _ in chunk}
-        user = f"Vocabulary and past corrections (JSON):\n{context}\n\nTranscript lines:\n" + "\n".join(t for _, t in chunk)
-        res = llm.complete_json(cfg, SYSTEM, user, max_tokens=4096)
-        seen = set()
-        for f in (res.get("fixes") if isinstance(res, dict) else None) or []:
-            try:
-                uid = int(f["id"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            i = by_id.get(uid)
-            if i is None or uid in seen:
-                continue
-            old, new = utts[i]["text"], f.get("text")
-            if accept(old, new):
-                seen.add(uid)
-                fixes.append({"index": i, "id": uid, "before": old, "after": new.strip(),
-                              "reason": str(f.get("reason") or "")[:120]})
+        for part, res in batch.run(ask, chunk):
+            by_id = {utts[i]["id"]: i for i, _ in part}
+            seen = set()
+            for f in (res.get("fixes") if isinstance(res, dict) else None) or []:
+                try:
+                    uid = int(f["id"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                i = by_id.get(uid)
+                if i is None or uid in seen:
+                    continue
+                old, new = utts[i]["text"], f.get("text")
+                if accept(old, new):
+                    seen.add(uid)
+                    fixes.append({"index": i, "id": uid, "before": old, "after": new.strip(),
+                                  "reason": str(f.get("reason") or "")[:120]})
+    left = batch.finish()
+    if left and failures is None:
+        raise batch.last
+    if failures is not None:
+        failures.extend(i for i, _ in left)
     return fixes
 
 

@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 
 from . import history as H
-from . import learning, llm, proofread, tidy
+from . import activity, learning, llm, proofread, tidy
 from . import transcript as T
 
 _LOCKS = {}
@@ -519,16 +519,37 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
 def llm_review(cfg, tid: str) -> dict:
     """AI 核对：先整理口语（去语气词、停顿和重复，加标点并断句），再按学习记录核对术语和缩写。
     人工校对过的句子也在范围内；两步都是“只做很小的改动”（程序检查），整步可以撤销。
-    调用大模型很慢，在副本上算、锁外做；提交时每一句都核对“id 和文字还是原来那样”，对不上的跳过。"""
+    调用大模型很慢，在副本上算、锁外做；提交时每一句都核对“id 和文字还是原来那样”，对不上的跳过。
+
+    大模型接口中途出错（网关 502、超时……）时，出错的那几句先拆小重试，还不行就跳过，其余的照常做完、照常提交；
+    跳过了多少句、为什么，放在返回值的 "skipped" 里，并写进日志。再点一次 AI 核对可以补上（整理过的句子一般不会再变）。
+    一句都没做成时才报错。"""
     llm.check_configured(cfg)
     with _tlock(tid):
         d, data = _load_for_edit(cfg, tid)
+    title = data.get("title", tid)
     names = {s: T.display_name(data, s) for s in data["speakers"]}
     work = copy.deepcopy(data["utterances"])
     pool = T.IdPool(work, data.get("next_id", 0))   # 和提交时同样的起点，拆出来的新句子编号一致
-    plans = tidy.run(cfg, work)                     # 先整理口语（去语气词、重复，加标点、断句）
+    last = {}
+
+    def on_error(step):
+        def f(lines, e):
+            last[step] = str(e)
+            activity.error(cfg, f"AI 核对 · {step}", f"{len(lines)} 句没做成，已跳过：{e}", target=title)
+        return f
+
+    tidy_left, proof_left = [], []
+    plans = tidy.run(cfg, work, failures=tidy_left, on_error=on_error("整理口语"))   # 先整理口语（去语气词、重复，加标点、断句）
     work, _ = tidy.apply(work, plans, new_id=pool.take)
-    fixes = proofread.run(cfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]))   # 再按学习记录核对术语和缩写
+    try:   # 再按学习记录核对术语和缩写
+        fixes = proofread.run(cfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]),
+                              failures=proof_left, on_error=on_error("核对术语"))
+    except llm.LLMError as e:
+        if not (llm.transient(e) and plans):   # 整理已经有结果了：核对这一步整个失败，也先把整理的结果留下
+            raise
+        fixes, proof_left[:] = [], list(range(len(work)))
+        last["核对术语"] = str(e)
     with _tlock(tid):
         d, data = _load_for_edit(cfg, tid)
         before = H.snapshot(data)
@@ -539,7 +560,11 @@ def llm_review(cfg, tid: str) -> dict:
             _drop_empty_speakers(data)
             _commit(d, data, f"AI 核对（整理 {st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句；核对 {n_fix} 句）", before)
             learning.log_event(cfg, "llm_review", transcript=d.name, fixed=n_fix, **st)
-    return {"data": get(cfg, tid), "fixes": fixes, "stats": st,
+    skipped = None
+    if tidy_left or proof_left:
+        skipped = {"tidy": len(tidy_left), "proofread": len(proof_left),
+                   "reason": "；".join(f"{k}：{v}" for k, v in last.items())[:600]}
+    return {"data": get(cfg, tid), "fixes": fixes, "stats": st, "skipped": skipped,
             "examples": [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]}
 
 

@@ -433,6 +433,9 @@ class Handler(BaseHTTPRequestHandler):
         st = res.get("stats") or {}
         self.log_msg = (f"整理 {st.get('changed', 0)} 句，多断出 {st.get('split', 0)} 句，删掉 {st.get('removed', 0)} 句；"
                         f"按学习记录修正 {len(res.get('fixes') or [])} 句")
+        sk = res.get("skipped")
+        if sk:
+            self.log_msg += f"。没有全部完成：{sk['tidy']} 句没整理、{sk['proofread']} 句没核对（{sk['reason']}）"
         self._json(res)
 
     def h_undo(self, q, tid, op):

@@ -723,7 +723,14 @@ async function llmReview() {
       box.append(el("h3", { text: "核对（术语、缩写）" }));
       for (const c of res.fixes.slice(0, 30)) box.append(el("div", { class: "recent", text: `${c.before}\n→ ${c.after}${c.reason ? `（${c.reason}）` : ""}` }));
     }
-    if (!res.fixes.length && !res.examples.length) box.append(el("p", { class: "muted", text: "没有发现需要改的地方。" }));
+    if (res.skipped) {   // 大模型接口中途出错：做成的已经保存，没做成的告诉用户（报错一直显示，直到点 ✕）
+      const sk = res.skipped;
+      const msg = `AI 核对没有全部完成：${sk.tidy} 句没整理、${sk.proofread} 句没核对，其余的已经保存。可以再点一次「AI 核对」补上（已经整理过的句子一般不会再变；不满意可以撤销）。原因：${sk.reason}`;
+      box.prepend(el("p", { class: "warn", text: msg }));
+      const e = new Error(msg); e.status = 200;   // 服务器已经记进日志
+      showError(e);
+    }
+    if (!res.fixes.length && !res.examples.length && !res.skipped) box.append(el("p", { class: "muted", text: "没有发现需要改的地方。" }));
     else box.append(el("p", { class: "small muted", text: "改过的句子标「AI 核对」。不对的就改回去，它会记住；不放心可以点右上角“撤销”整批退回。" }));
     $("#dlg-reid").showModal();
   } catch (e) { await fail(e); }

@@ -1,0 +1,22 @@
+选中证据: AXButton|VN测试C, 晚上8:23, 可使用听写文本|11秒钟|true
+点删除: OK|删除
+点后窗口: windows=1 sheets=0 | 焦点: AXButton|VN测试B, 晚上8:22, 可使用听写文本|2秒钟|true
+数据库首次变化(秒): 0.5
+删除后 最终 vs 删除前:
+   ~ 24F34F19 VN测试A: {'Z_OPT': (12, 14)}
+   ~ 4266225D VN测试C: {'Z_OPT': (16, 19), 'ZEVICTIONDATE': (None, 817846685.272386)}
+   ~ E2106BC1 VN测试B: {'Z_OPT': (12, 14)}
+   表行数变化: {'ACHANGE': (156, 157), 'ATRANSACTION': (120, 121), 'ANSCKEVENT': (223, 225)}
+  3s 时点 vs 删除前: ["~ 24F34F19 VN测试A: {'Z_OPT': (12, 14)}"]
+  10s 时点 vs 删除前: ["~ 24F34F19 VN测试A: {'Z_OPT': (12, 14)}"]
+撤销菜单: OK|撤销
+点撤销: OK|撤销
+撤销后首次变化(秒): 0.5
+撤销后 vs 删除后:
+   ~ 4266225D VN测试C: {'Z_OPT': (19, 20), 'ZEVICTIONDATE': (817846685.272386, None)}
+   表行数变化: {'ACHANGE': (157, 158), 'ATRANSACTION': (121, 122), 'ANSCKEVENT': (225, 226)}
+撤销后 vs 删除前（应该一样才算完全恢复）:
+   ~ 24F34F19 VN测试A: {'Z_OPT': (12, 14)}
+   ~ 4266225D VN测试C: {'Z_OPT': (16, 20)}
+   ~ E2106BC1 VN测试B: {'Z_OPT': (12, 14)}
+   表行数变化: {'ACHANGE': (156, 158), 'ATRANSACTION': (120, 122), 'ANSCKEVENT': (223, 226)}

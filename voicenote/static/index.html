@@ -25,9 +25,9 @@
     <div id="sync-msg" class="muted small"></div>
   </section>
 
-  <section class="block">
+  <section class="block" id="pending-block">
     <div class="block-title">
-      <h2>待转录 <span id="pending-count" class="count"></span></h2>
+      <h2><button class="fold" aria-expanded="true" title="收起"></button>待转录 <span id="pending-count" class="count"></span></h2>
       <a href="#" id="select-all" class="small">全选</a>
     </div>
     <div class="opts small">
@@ -53,8 +53,8 @@
     <div id="jobs-list" class="list"></div>
   </section>
 
-  <section class="block grow">
-    <div class="block-title"><h2>已转录 <span id="done-count" class="count"></span></h2></div>
+  <section class="block grow" id="done-block">
+    <div class="block-title"><h2><button class="fold" aria-expanded="true" title="收起"></button>已转录 <span id="done-count" class="count"></span></h2></div>
     <input id="search" type="search" placeholder="搜索标题或说话人">
     <div id="done-list" class="list scroll"></div>
   </section>

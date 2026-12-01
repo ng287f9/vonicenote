@@ -1,0 +1,5 @@
+设置新名称: ABORT|焦点不是输入框:AXButton
+回车: OK
+数据库首次变化(秒): None
+   （没有变化）
+焦点: AXButton|VN测试B, 晚上8:22, 可使用听写文本|2秒钟|true

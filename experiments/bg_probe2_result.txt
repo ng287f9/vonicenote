@@ -1,0 +1,20 @@
+
+    VN测试B, 晚上8:22, 可使用听写文本 | selected=true
+    最前面： Finder
+    设置成功 selected=true
+    最前面： Finder
+    重新命名… enabled=false
+    最前面： Finder
+    AXPress 已执行 selected=true
+    最前面： Finder
+
+结束: ['VN测试A', 'VN测试B', 'VN测试C']
+Finder 在前台： Finder
+AXPress 选中 VN测试B： selected=true
+「重新命名…」： 重新命名… enabled=false | 「删除」： 删除 enabled=false
+最前面： Finder
+点「重新命名…」： 灰色：重新命名…
+最前面： Finder
+读输入框（找焦点输入框）： 没找到获得焦点的输入框
+写入 VN测试B2 + AXConfirm： 没找到获得焦点的输入框
+语音备忘录里： ['VN测试A', 'VN测试B', 'VN测试C'] | 最前面： Finder

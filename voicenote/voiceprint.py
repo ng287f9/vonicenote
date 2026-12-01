@@ -226,6 +226,15 @@ class VoiceDB:
         self.con.execute("DELETE FROM embeddings WHERE source=? AND speaker=?", (source, speaker))
         self.con.commit()
 
+    def remove_source(self, source) -> int:
+        """删除某份转写稿（source）留下的所有声纹。只清掉因此变成“一条声纹都没有”的人；返回删掉的声纹条数"""
+        ids = [r[0] for r in self.con.execute("SELECT DISTINCT person_id FROM embeddings WHERE source=?", (source,))]
+        n = self.con.execute("DELETE FROM embeddings WHERE source=?", (source,)).rowcount
+        for pid in ids:
+            self.con.execute("DELETE FROM people WHERE id=? AND id NOT IN (SELECT DISTINCT person_id FROM embeddings)", (pid,))
+        self.con.commit()
+        return n
+
     def add(self, name, vecs: np.ndarray, model, source, speaker):
         """标记/纠正：同一录音同一说话人的旧声纹会先被删除，再写入新的人名下"""
         self.remove_source_speaker(source, speaker)

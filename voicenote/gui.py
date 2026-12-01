@@ -123,8 +123,10 @@ OP_LABELS = {
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
     "h_llm_test": "测试大模型连接", "h_export": "导出转写稿", "h_review_progress": "读取 AI 核对进度",
+    "h_delete_transcript": "删除转写稿",
 }
-KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
+KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings",
+           "h_delete_transcript"}
 _SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
                "undo": "撤销", "redo": "重做", "summary": "生成会议摘要", "coach": "生成教练"}
 
@@ -477,6 +479,21 @@ class Handler(BaseHTTPRequestHandler):
         body = self._body_json()
         self._json(store.rename_title(C.load_config(), tid, body.get("title")))
 
+    def h_delete_transcript(self, q, tid):
+        """永久删除转写稿。只删转写稿，不碰「语音备忘录」里的录音"""
+        body = self._body_json()
+        if body.get("confirm") is not True:
+            raise ValueError("删除需要确认（confirm: true）")
+        cfg = C.load_config()
+        d = store.resolve_dir(cfg, tid)   # 先确认它存在
+        data = T.load(d)
+        title, rec_id = data.get("title") or tid, data.get("rec_id")
+        if rec_id and any(j["rec_id"] == rec_id and j["status"] in ("queued", "running") for j in JOBS.snapshot()):
+            raise ValueError("这条录音正在转录，等转录完成再删除")
+        res = store.delete_transcript(cfg, tid)
+        self.log_msg = f"永久删除了转写稿「{title}」（声纹 {res['voiceprints_removed']} 条）；录音没有动"
+        self._json(res)
+
     def h_generate(self, q, tid, kind):
         cfg, body = C.load_config(), self._body_json()
         d = store.resolve_dir(cfg, tid)
@@ -654,6 +671,7 @@ ROUTES = [
     ("GET", r"/api/transcripts/([^/]+)/llm-review/progress", Handler.h_review_progress),
     ("POST", r"/api/transcripts/([^/]+)/(undo|redo)", Handler.h_undo),
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
+    ("POST", r"/api/transcripts/([^/]+)/delete", Handler.h_delete_transcript),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
     ("POST", r"/api/transcripts/([^/]+)/note/summary/(zh|en)/check", Handler.h_note_check),
     ("GET", r"/api/transcripts/([^/]+)/export", Handler.h_export),

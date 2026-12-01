@@ -20,7 +20,7 @@ function el(tag, props, ...kids) {
 }
 
 const S = {
-  recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
+  busyDelete: new Set(), recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
   ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
 };
@@ -202,6 +202,86 @@ function renderPending() {
   updateTranscribeBtn();
 }
 
+// ------------------------------------------------------------------ 删除、重命名「语音备忘录」里的录音
+// 待转录 / 已转录可以分别整体收起，把空间让给另一边；记住上次的状态
+function setupFolds() {
+  for (const [id, key] of [["pending-block", "pending"], ["done-block", "done"]]) {
+    const block = document.getElementById(id), btn = block.querySelector(".fold");
+    const apply = on => {
+      block.classList.toggle("folded", on);
+      btn.setAttribute("aria-expanded", String(!on));
+      btn.title = on ? "展开" : "收起";
+    };
+    let saved = false;
+    try { saved = localStorage.getItem("vn.fold." + key) === "1"; } catch (_) { /* 隐私模式 */ }
+    apply(saved);
+    const toggle = () => {
+      const on = !block.classList.contains("folded");
+      apply(on);
+      try { localStorage.setItem("vn.fold." + key, on ? "1" : "0"); } catch (_) { /* 记不住就算了 */ }
+    };
+    block.querySelector("h2").addEventListener("click", toggle);   // 按钮在 h2 里，点按钮也会冒泡到这里（不要再给按钮单独绑定，会开关两次）
+  }
+}
+
+const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>';
+
+// 已转录列表：标题行最右边的红色垃圾桶（固定的图标，没有任何来自录音的内容）。只删转写稿，不动录音
+function transcriptTrash(t) {
+  const b = el("button", { class: "trash", title: "永久删除这份转写稿（不会动「语音备忘录」里的录音）", "aria-label": `删除「${t.title}」的转写稿` });
+  b.innerHTML = TRASH_SVG;
+  b.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); deleteTranscript(t); });
+  return b;
+}
+
+// 点标题：就地变成输入框。回车 = 确认，Esc 或点别处 = 取消
+function startRename(current, nameNode, commit, maxlength = 120) {
+  const input = el("input", { type: "text", class: "name-edit", value: current, maxlength: String(maxlength), "aria-label": "名称" });
+  let done = false;
+  const restore = () => { if (input.isConnected) input.replaceWith(nameNode); };
+  input.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); });
+  input.addEventListener("keydown", async ev => {
+    ev.stopPropagation();
+    if (ev.key === "Escape") { done = true; restore(); }
+    else if (ev.key === "Enter" && !ev.isComposing) {   // 输入法选字时的回车不算确认
+      ev.preventDefault();
+      const title = input.value.replace(/\s+/g, " ").trim();
+      done = true;
+      if (!title || title === current) { restore(); return; }
+      input.disabled = true;
+      await commit(title);
+    }
+  });
+  input.addEventListener("blur", () => { if (!done) restore(); });
+  nameNode.replaceWith(input);
+  input.focus();
+  input.select();
+}
+
+// 已转录列表里改名：只改转写稿的名称
+async function renameTranscript(t, title) {
+  try {
+    const res = await api("PATCH", `/api/transcripts/${enc(t.id)}/title`, { title });
+    if (S.cur && S.cur.id === t.id) { S.cur = res.data; $("#v-title").textContent = S.cur.title; refreshHistory(); }
+    toast(`名称已改为「${res.data.title}」`);
+  } catch (e) { showError(e, `重命名「${t.title}」`); }
+  refreshLists().catch(() => {});
+}
+
+// 永久删除转写稿。只删转写稿，录音不动
+async function deleteTranscript(t) {
+  const info = [`名称：${t.title}`, `时间：${fmtDate(t.recorded)}`, `时长：${fmtDur(t.duration)}`].join("\n");
+  if (!confirm(`永久删除这份转写稿？\n\n${info}\n\n文字、校对记录、摘要 / 教练、这份转写稿留下的声纹都会删除，无法恢复。「语音备忘录」里的录音不会动。`)) return;
+  S.busyDelete.add(t.id); renderDone();
+  try {
+    await api("POST", `/api/transcripts/${enc(t.id)}/delete`, { confirm: true });
+    if (S.cur && S.cur.id === t.id) { S.cur = null; $("#viewer").hidden = true; $("#welcome").hidden = false; $("#audio").removeAttribute("src"); }
+    toast(`已删除「${t.title}」的转写稿`);
+  } catch (e) { showError(e, `删除「${t.title}」`); }
+  finally { S.busyDelete.delete(t.id); }
+  refreshLists().catch(() => {});
+}
+
 function updateTranscribeBtn() {
   const n = S.selected.size;
   const b = $("#btn-transcribe");
@@ -230,10 +310,15 @@ function renderDone() {
   const box = $("#done-list");
   box.replaceChildren();
   for (const t of items) {
-    const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : ""), onclick: () => openTranscript(t.id) },
+    const name = el("span", { class: "name editable", text: t.title, title: "点击修改名称（只改转写稿的名称）" });
+    name.addEventListener("click", ev => { ev.stopPropagation(); startRename(t.title, name, title => renameTranscript(t, title)); });
+    const working = S.busyDelete.has(t.id);
+    const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : "") + (working ? " working" : ""), onclick: () => openTranscript(t.id) },
       el("div", { class: "body" },
-        el("div", { class: "t" }, t.title, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
-          S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null),
+        el("div", { class: "t" }, name, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
+          S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null,
+          working ? el("span", { class: "badge busy", text: "删除中…" }) : null,
+          transcriptTrash(t)),
         el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
         el("div", { class: "m", text: t.speakers.join("、") })));
     box.append(row);
@@ -1445,6 +1530,7 @@ function init() {
   initRefs();
   initPlayer();
   loadState();
+  setupFolds();
   refreshLists().catch(e => showError(e));
   pollJobs();
 }

@@ -693,6 +693,29 @@ def redo(cfg, tid: str) -> dict:
     return _step(cfg, tid, "redo", "undo")
 
 
+def delete_transcript(cfg, tid: str) -> dict:
+    """永久删除一份转写稿：整个目录（文字、校对历史、摘要 / 教练、压缩音频）和声纹库里这份转写稿留下的声纹。
+    不碰「语音备忘录」里的原录音，也不动学习记录（从你的修改里学到的规则、词条）。删了就找不回来。"""
+    import shutil
+    with _tlock(tid):
+        d = resolve_dir(cfg, tid)
+        root = Path(cfg["output_dir"]).resolve()
+        real = d.resolve()
+        if real.parent != root or real == root:   # 只删转写稿目录本身，不会因为符号链接之类删到别处
+            raise ValueError("这个目录不在转写稿文件夹里，不删除")
+        voiceprints = 0
+        if Path(cfg["db_path"]).exists():   # 没有声纹库就不要凭空创建一个
+            try:
+                from .voiceprint import VoiceDB
+                voiceprints = VoiceDB(cfg["db_path"]).remove_source(str(real))
+            except ImportError:
+                pass   # 没装 numpy：声纹库本来也用不了
+        title = T.load(d).get("title") or tid
+        shutil.rmtree(real)
+        _LIST_CACHE.pop(str(real / "transcript.json"), None)
+    return {"ok": True, "title": title, "voiceprints_removed": voiceprints}
+
+
 def rename_title(cfg, tid: str, title: str) -> dict:
     """修改录音名称（只改显示名，不动 iCloud 里的原文件）"""
     if not isinstance(title, str):

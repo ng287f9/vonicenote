@@ -1,0 +1,16 @@
+选中证据: AXButton|VN测试B, 晚上8:22, 可使用听写文本|2秒钟|true
+重命名菜单(不点): OK|重新命名…
+点重命名: OK|重新命名…
+焦点: AXButton|VN测试B, 晚上8:22, 可使用听写文本|2秒钟|true
+窗口里的输入框:
+AXTextField desc=文本栏 value=VN测试A focused=false
+AXTextField desc=文本栏 value=VN测试C focused=false
+AXTextField desc=文本栏 value=VN测试B focused=true
+AXTextField desc=文本栏 value=VN测试A focused=false
+AXTextField desc=文本栏 value=EDMO Sonderflughafen Oberpfaffenhofen focused=false
+AXTextField desc=文本栏 value=录音 2 focused=false
+AXTextField desc=文本栏 value=录音 focused=false
+AXTextField desc=文本栏 value=11 focused=false
+AXTextField desc=文本栏 value=Test focused=false
+AXTextField desc=文本栏 value=VN测试B focused=false
+AXTextField desc=标题、听写文本 value= focused=false

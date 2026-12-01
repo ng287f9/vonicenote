@@ -277,3 +277,30 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .lock-banner { margin: 8px 0 0; padding: 6px 12px; border-radius: 8px; background: var(--sel); color: var(--accent); font-size: 12.5px; }
 #viewer.locked .row-actions, #viewer.locked .who, #viewer.locked .undo-group button { pointer-events: none; opacity: .45; }
 #viewer.locked .utt .txt { cursor: not-allowed; }
+
+/* 待转录 / 已转录：整块收起 */
+.fold {
+  border: 0; background: none; padding: 0 4px 0 0; margin: 0; color: var(--dim); cursor: pointer; font-size: 12px; line-height: 1;
+}
+.fold::before { content: "▾"; display: inline-block; width: 12px; }
+.block.folded .fold::before { content: "▸"; }
+.block-title h2 { cursor: pointer; user-select: none; }
+.block.folded > :not(.block-title) { display: none; }
+.block.folded .block-title { margin-bottom: 0; }
+.block.folded .block-title a { display: none; }
+.block.grow.folded { flex: none; min-height: 0; }
+
+/* 待转录里的一行：录音名（点击改名）+ 最右边的红色垃圾桶 */
+.item .t { display: flex; align-items: center; gap: 4px; }
+.item .t .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.item .t .name.editable { cursor: text; border-bottom: 1px dashed transparent; }
+.item .t .name.editable:hover { border-bottom-color: var(--dim); }
+.item .t .badge { flex: none; }
+.name-edit { flex: 1; min-width: 0; font: inherit; font-weight: 600; padding: 1px 4px; }
+.trash {
+  margin-left: auto; flex: none; border: 0; background: none; color: #c62828; cursor: pointer;
+  padding: 2px 4px; border-radius: 6px; line-height: 0;
+}
+.trash:hover:not(:disabled) { background: #fdecea; border: 0; }
+#side:has(#done-block.folded) #pending-list { max-height: 60vh; }   /* 已转录收起后，待转录多占些地方 */
+.item.working { opacity: .55; pointer-events: none; }

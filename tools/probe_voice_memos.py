@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读探测：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
+"""只读探测（第 2 版：修正了读取界面时的 AppleScript 语法错误）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
 
 它**不修改任何东西**：
 - 数据库：先复制到临时文件夹再读，原库不碰；
@@ -116,6 +116,12 @@ def database():
                             v = mask(v)
                         rec[c] = v
                     print("  ", json.dumps(rec, ensure_ascii=False))
+                print("\n每条录音的名称字段（App 里显示的应该是其中一个）：")
+                have = [c for c in ("ZCUSTOMLABEL", "ZCUSTOMLABELFORSORTING", "ZENCRYPTEDTITLE") if c in cols]
+                for row in con.execute(f'SELECT {", ".join(have)} FROM "ZCLOUDRECORDING" ORDER BY {order}'):
+                    vals = dict(zip(have, row))
+                    same = len({str(v) for v in vals.values()}) == 1
+                    print("  ", {k: mask(v) for k, v in vals.items()}, "（三个字段相同）" if same else "")
                 for c in cols:   # 看哪些字段像“已删除 / 文件夹”标记
                     if any(k in c for k in ("EVICT", "DELET", "FOLDER", "TRASH", "FLAGS")):
                         vals = con.execute(f'SELECT "{c}", COUNT(*) FROM "ZCLOUDRECORDING" GROUP BY 1 ORDER BY 2 DESC LIMIT 6').fetchall()
@@ -131,89 +137,95 @@ def database():
 
 
 UI_SCRIPT = r'''
+-- 只读：列出语音备忘录的菜单和窗口结构，不点击、不输入。
+-- 所有读界面元素的语句都放在 tell application "System Events" 里（放在外面会报“预期是类名称”的语法错误）
+
 on describe(e, depth)
-    set ind to ""
-    repeat depth times
-        set ind to ind & "  "
-    end repeat
-    set r to "?"
-    set n to ""
-    set d to ""
-    set v to ""
-    set act to ""
-    try
-        set r to role of e as text
-    end try
-    try
-        set n to name of e as text
-    end try
-    try
-        set d to description of e as text
-    end try
-    try
-        set v to value of e as text
-    end try
-    try
-        set act to name of every action of e
-        set AppleScript's text item delimiters to ","
-        set act to act as text
-        set AppleScript's text item delimiters to ""
-    end try
-    return ind & r & " | name=" & n & " | desc=" & d & " | value=" & v & " | actions=" & act & linefeed
+	set ind to ""
+	repeat depth times
+		set ind to ind & "  "
+	end repeat
+	set r to "?"
+	set n to ""
+	set d to ""
+	set v to ""
+	set actText to ""
+	tell application "System Events"
+		try
+			set r to (role of e) as text
+		end try
+		try
+			set n to (name of e) as text
+		end try
+		try
+			set d to (description of e) as text
+		end try
+		try
+			set v to (value of e) as text
+		end try
+		try
+			set actNames to name of every action of e
+			set AppleScript's text item delimiters to ","
+			set actText to actNames as text
+			set AppleScript's text item delimiters to ""
+		end try
+	end tell
+	return ind & r & " | name=" & n & " | desc=" & d & " | value=" & v & " | actions=" & actText & linefeed
 end describe
 
 on walk(e, depth, maxDepth)
-    set out to my describe(e, depth)
-    if depth < maxDepth then
-        try
-            set kids to UI elements of e
-            set k to 0
-            repeat with c in kids
-                set k to k + 1
-                if k > 40 then
-                    set out to out & "  ...（只列前 40 个）" & linefeed
-                    exit repeat
-                end if
-                set out to out & my walk(c, depth + 1, maxDepth)
-            end repeat
-        end try
-    end if
-    return out
+	set out to my describe(e, depth)
+	if depth < maxDepth then
+		set kids to {}
+		tell application "System Events"
+			try
+				set kids to UI elements of e
+			end try
+		end tell
+		set k to 0
+		repeat with c in kids
+			set k to k + 1
+			if k > 40 then
+				set out to out & "  ...（只列前 40 个）" & linefeed
+				exit repeat
+			end if
+			set out to out & my walk(contents of c, depth + 1, maxDepth)
+		end repeat
+	end if
+	return out
 end walk
 
-tell application "VoiceMemos" to activate
-delay 2
-tell application "System Events"
-    set procName to ""
-    repeat with nm in {"VoiceMemos", "Voice Memos", "语音备忘录"}
-        if exists process nm then
-            set procName to nm as text
-            exit repeat
-        end if
-    end repeat
-    if procName is "" then return "找不到语音备忘录的进程"
-    tell process procName
-        set out to "进程：" & procName & linefeed & "窗口数：" & (count of windows) & linefeed
-        try
-            set out to out & "菜单栏：" & linefeed
-            repeat with m in menu bar items of menu bar 1
-                set out to out & "  " & (name of m as text) & linefeed
-            end repeat
-            try
-                set out to out & "  编辑菜单：" & linefeed
-                repeat with mi in menu items of menu 1 of menu bar item 4 of menu bar 1
-                    try
-                        set out to out & "    " & (name of mi as text) & linefeed
-                    end try
-                end repeat
-            end try
-        end try
-        if (count of windows) > 0 then
-            set out to out & "窗口结构：" & linefeed & my walk(window 1, 0, 9)
-        end if
-        return out
-    end tell
-end tell
+with timeout of 170 seconds
+	tell application id "com.apple.VoiceMemos" to activate
+	delay 2
+	set out to ""
+	set w to missing value
+	tell application "System Events"
+		set procs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+		if (count of procs) is 0 then return "找不到语音备忘录的进程"
+		set p to item 1 of procs
+		set out to "进程：" & ((name of p) as text) & linefeed & "窗口数：" & ((count of windows of p) as text) & linefeed
+		set out to out & "菜单：" & linefeed
+		repeat with m in (menu bar items of menu bar 1 of p)
+			set mName to ""
+			try
+				set mName to (name of m) as text
+			end try
+			set out to out & "  [" & mName & "]" & linefeed
+			try
+				repeat with mi in (menu items of menu 1 of m)
+					try
+						set miName to name of mi
+						if miName is not missing value then set out to out & "    " & (miName as text) & linefeed
+					end try
+				end repeat
+			end try
+		end repeat
+		if (count of windows of p) > 0 then set w to window 1 of p
+	end tell
+	if w is not missing value then set out to out & "窗口结构：" & linefeed & my walk(w, 0, 10)
+end timeout
+return out
 '''
 
 

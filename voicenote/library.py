@@ -23,6 +23,9 @@ VOICE_MEMO_DIRS = [
 ]
 SETTLE_SECONDS = 60  # 最近 60 秒内还在变化的文件视为仍在同步，暂不可选
 CORE_DATA_EPOCH = 978307200  # 语音备忘录数据库里的时间是从 2001-01-01 起算的秒数
+# 录音在 App 里显示的名称，按顺序取第一个有值的字段。语音备忘录 4.0（macOS 27）里，名称在 ZENCRYPTEDTITLE
+# （和排序用的 ZCUSTOMLABELFORSORTING 一样）；ZCUSTOMLABEL 只是录音时自动生成的日期。老版本只有 ZCUSTOMLABEL
+TITLE_COLUMNS = ("ZENCRYPTEDTITLE", "ZCUSTOMLABELFORSORTING", "ZCUSTOMLABEL")
 
 
 class LibraryError(RuntimeError):
@@ -113,15 +116,16 @@ def memo_metadata(d: Path) -> dict:
                 cols = {r[1] for r in con.execute("PRAGMA table_info(ZCLOUDRECORDING)")}
                 if "ZPATH" not in cols:
                     return {}
-                sel = ["ZPATH"] + [c for c in ("ZCUSTOMLABEL", "ZDATE", "ZDURATION") if c in cols]
+                sel = ["ZPATH"] + [c for c in TITLE_COLUMNS + ("ZDATE", "ZDURATION") if c in cols]
                 out = {}
                 for row in con.execute(f"SELECT {', '.join(sel)} FROM ZCLOUDRECORDING"):
                     r = dict(zip(sel, row))
                     if not r.get("ZPATH"):
                         continue
                     rec = {}
-                    if r.get("ZCUSTOMLABEL"):
-                        rec["title"] = str(r["ZCUSTOMLABEL"])
+                    title = next((str(r[c]).strip() for c in TITLE_COLUMNS if r.get(c) and str(r[c]).strip()), "")
+                    if title:
+                        rec["title"] = title
                     if r.get("ZDATE") is not None:
                         rec["recorded"] = datetime.datetime.fromtimestamp(
                             float(r["ZDATE"]) + CORE_DATA_EPOCH).isoformat(timespec="seconds")

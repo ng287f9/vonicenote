@@ -27,6 +27,7 @@ class FakeLLMServer:
 
     def __init__(self, handler):
         self.calls = []
+        self.headers = []   # 每次请求的请求头（看用的是哪个 key）
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -36,6 +37,7 @@ class FakeLLMServer:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 outer.calls.append(body)
+                outer.headers.append({k.lower(): v for k, v in self.headers.items()})
                 if "messages" in body and body["messages"] and body.get("system") is not None:
                     system, user = body["system"], body["messages"][0]["content"]
                 else:   # OpenAI 格式

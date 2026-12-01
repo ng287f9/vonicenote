@@ -214,6 +214,18 @@ form.dlg { display: flex; flex-direction: column; max-height: 86vh; margin: 0; }
 .field .hint { grid-column: 2; font-size: 11.5px; color: var(--dim); margin-top: -4px; }
 .dlg-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; padding: 12px 20px; border-top: 1px solid var(--line); flex-shrink: 0; }
 
+/* 设置里的“测试连接” */
+.llm-test { display: flex; gap: 10px; align-items: flex-start; }
+.llm-test > button { flex-shrink: 0; }
+.llm-test-result { flex: 1; min-width: 0; font-size: 13px; line-height: 1.5; word-break: break-word; }
+.llm-test-result:empty { display: none; }
+.llm-test-result.busy { color: var(--dim); }
+.llm-test-result.ok, .llm-test-result.bad { padding: 6px 10px; border-radius: 8px; }
+.llm-test-result.ok { background: rgba(22, 163, 74, .1); }
+.llm-test-result.ok strong { color: #16a34a; }
+.llm-test-result.bad { background: rgba(220, 38, 38, .08); }
+.llm-test-result.bad strong { color: var(--danger); }
+
 /* 日志 */
 .log-filter { display: inline-flex; align-items: center; gap: 4px; color: var(--dim); white-space: nowrap; }
 .small-btn { padding: 3px 10px; font-size: 12.5px; }

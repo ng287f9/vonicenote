@@ -96,6 +96,7 @@ OP_LABELS = {
     "h_llm_review": "AI 核对", "h_title": "修改录音名称", "h_note": "读取摘要 / 教练", "h_note_check": "勾选行动项",
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
+    "h_llm_test": "测试大模型连接",
 }
 KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
 _SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
@@ -541,6 +542,34 @@ class Handler(BaseHTTPRequestHandler):
         self.log_msg = "改了：" + "；".join(changed) if changed else "没有改动"
         self._json(settings_view(after))
 
+    def h_llm_test(self, q):
+        """用设置页里现在填的值（还没保存也行）测试大模型接口。API key 留空 = 用已保存的。不保存任何东西"""
+        body = self._body_json()
+        cfg = C.load_config()
+        test = dict(cfg)
+        for key in ("llm_provider", "llm_model", "llm_base_url", "llm_api_key"):
+            if key not in body:
+                continue
+            v = body[key]
+            if not isinstance(v, str):
+                raise ValueError(f"{key} 必须是字符串")
+            v = v.strip()
+            if key == "llm_api_key" and not v:
+                continue                      # 留空：用已保存的 key
+            if key == "llm_provider" and v not in SETTINGS["llm_provider"][1]:
+                raise ValueError("大模型接口只能是：" + "、".join(SETTINGS["llm_provider"][1]))
+            if key == "llm_base_url" and v and not re.match(r"^https?://", v):
+                raise ValueError("接口地址必须以 http:// 或 https:// 开头")
+            test[key] = v
+        res = llm.ping(test)
+        res["key_source"] = "填写的" if str(body.get("llm_api_key") or "").strip() else ("已保存的" if cfg.get("llm_api_key") else "无")
+        line = f"{res['provider']} / {res['model'] or '（未填模型）'} @ {res['url']}：{res['message']}"
+        if res["ok"]:
+            activity.log(cfg, "测试大模型连接", line, secs=res["ms"] / 1000)
+        else:
+            activity.error(cfg, "测试大模型连接", line + (f"（{res['hint']}）" if res["hint"] else ""), secs=res["ms"] / 1000)
+        self._json(res)
+
     def h_get_activity(self, q):
         cfg = C.load_config()
         try:
@@ -586,6 +615,7 @@ ROUTES = [
     ("POST", r"/api/learning/rules", Handler.h_rules),
     ("GET", r"/api/settings", Handler.h_get_settings),
     ("PUT", r"/api/settings", Handler.h_put_settings),
+    ("POST", r"/api/llm/test", Handler.h_llm_test),
     ("GET", r"/api/activity", Handler.h_get_activity),
     ("POST", r"/api/activity", Handler.h_post_activity),
 ]

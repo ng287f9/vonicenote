@@ -1077,9 +1077,44 @@ async function openSettings() {
       else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
       input.dataset.key = key;
       box.append(el("div", { class: "field" }, el("label", { text: label }), input, hint ? el("div", { class: "hint", text: hint }) : null));
+      if (key === "llm_api_key") box.append(llmTestRow());
     }
     $("#dlg-settings").showModal();
   } catch (e) { showError(e); }
+}
+
+// 设置里“测试连接”：用表单里现在填的大模型接口、名称、地址、key（还没保存也行；key 留空 = 用已保存的）发一句很短的话
+function llmTestRow() {
+  const out = el("div", { class: "llm-test-result", role: "status" });
+  const btn = el("button", { type: "button", class: "ghost small-btn", id: "llm-test" }, "测试连接");
+  btn.addEventListener("click", async () => {
+    const body = {};
+    for (const k of ["llm_provider", "llm_model", "llm_base_url", "llm_api_key"]) {
+      const input = $(`#settings-fields [data-key="${k}"]`);
+      if (input) body[k] = input.value;
+    }
+    btn.disabled = true;
+    out.className = "llm-test-result busy";
+    out.replaceChildren("正在连接…（最多等 30 秒）");
+    try {
+      const r = await api("POST", "/api/llm/test", body);
+      out.className = "llm-test-result " + (r.ok ? "ok" : "bad");
+      out.replaceChildren(...[
+        el("strong", { text: r.ok ? "✓ 连接正常" : "✗ 连接失败" }),
+        el("span", { class: "muted", text: `  ${r.ms} 毫秒` }),
+        el("div", { class: "small", text: r.ok ? (r.reply ? `模型回复：${r.reply}` : r.message) : r.message }),
+        r.hint ? el("div", { class: "small", text: `建议：${r.hint}` }) : null,
+        el("div", { class: "small muted", text: `${r.provider} · ${r.model || "（未填模型）"} · ${r.url} · 用的是${r.key_source} key` }),
+        el("div", { class: "small muted", text: "测试不会保存设置；改过的话，没问题再点「保存」。" })].filter(Boolean));
+    } catch (e) {   // 填的值本身不合格（比如地址不是 http 开头）：直接显示在这里
+      out.className = "llm-test-result bad";
+      out.replaceChildren(el("strong", { text: "✗ " }), e.message);
+    } finally {
+      btn.disabled = false;
+      out.scrollIntoView({ block: "nearest" });   // 结果可能在窗口可见范围以下：滚过去，不用自己拖
+    }
+  });
+  return el("div", { class: "field" }, el("label", { text: "" }), el("div", { class: "llm-test" }, btn, out));
 }
 
 async function saveSettings(ev) {

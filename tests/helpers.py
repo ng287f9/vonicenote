@@ -107,6 +107,7 @@ class AppTestCase(unittest.TestCase):
     llm_server = None
 
     def setUp(self):
+        _llm._BUDGET.clear()   # 每个测试从默认的输出额度开始
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
         self._old_config = C.CONFIG_PATH

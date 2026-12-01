@@ -38,6 +38,7 @@ SETTINGS = {
     "self_name": ("text", None), "notes_language": ("choice", tuple(notes.LANGS)),
     "llm_provider": ("choice", ("anthropic", "openai")), "llm_model": ("text", None),
     "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None), "llm_tidy": ("bool", None),
+    "llm_max_output_tokens": ("int", (256, 200000)),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
 }
 
@@ -67,6 +68,16 @@ def apply_settings(body: dict) -> None:
             if not isinstance(value, bool):
                 raise ValueError(f"{key} 必须是 true 或 false")
             updates[key] = value
+            continue
+        if kind == "int":
+            lo, hi = choices
+            try:
+                n = int(str(value).strip())
+            except ValueError:
+                raise ValueError(f"{key} 必须是整数") from None
+            if not lo <= n <= hi:
+                raise ValueError(f"{key} 应在 {lo} 到 {hi} 之间")
+            updates[key] = n
             continue
         if not isinstance(value, str):
             raise ValueError(f"{key} 必须是字符串")

@@ -1064,6 +1064,7 @@ const SETTINGS_UI = [
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
   ["llm_api_key", "secret", "大模型 API key", ""],
+  ["llm_max_output_tokens", "int", "最大输出额度（token）", "带“思考”的模型（如 DeepSeek 推理模型）可能把输出额度全用在思考上、没有回答。遇到时会自动从 4096 调大，最多到这个数；接口不接受这么大时会自动退到它允许的上限"],
   ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删语气词和重复，不改别的）；需要上面的大模型已配置。注意：配置了大模型后默认开启，转写完成就会把这份转写稿的文字发给大模型服务；不想自动发送就关掉"],
   ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录。同样会把转写稿文字和你的修改记录发给大模型服务；不想自动发送就关掉"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
@@ -1080,6 +1081,7 @@ async function openSettings() {
       let input;
       if (kind === "bool") input = el("input", { type: "checkbox", checked: !!cur[key] });
       else if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
+      else if (kind === "int") input = el("input", { type: "number", min: "256", step: "1024", value: cur[key] ?? "" });
       else if (kind === "secret") input = el("input", { type: "password", autocomplete: "off", placeholder: cur[key].set ? "已设置（留空表示不修改）" : "未设置" });
       else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
       input.dataset.key = key;

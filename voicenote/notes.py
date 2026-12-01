@@ -25,6 +25,9 @@ KINDS = ("summary", "coach")
 _LOCK = threading.Lock()
 MAX_REFS_PER_ITEM = 4
 MAX_DETAILS = 6   # 每条最多几条子要点
+# 摘要 / 教练要一次输出整份 JSON（没法拆小再问）。1 小时的会议摘要实测要 8000 多 token，所以起点给 16384；
+# 还不够时自动翻倍，最多到设置里的「最大输出额度」（llm_max_output_tokens）
+NOTE_MAX_TOKENS = 16384
 
 # 摘要里各块的顺序（Notion 会议纪要：先看概要，再看结论和待办）
 SECTION_ORDER = ("summary", "decisions", "action_items", "open_questions")
@@ -80,6 +83,28 @@ JSON schema:
  "decisions": [{{"decision": "...", "context": "optional short reason or null", "refs": [20], "details": [{{"text": "...", "refs": [21]}}]}}],
  "action_items": [{{"owner": "name, role or null", "task": "...", "due": "date text or null", "refs": [31], "details": [{{"text": "...", "refs": [32]}}]}}],
  "open_questions": [{{"question": "...", "owner": "name or null", "refs": [40], "details": [{{"text": "...", "refs": [41]}}]}}]}}"""
+
+
+COACH_SYSTEM = """You are a communication coach for {name}, a professional who speaks Chinese, English and sometimes German at work, often switching between them. You receive only {name}'s own utterances, each starting with [#N HH:MM:SS], with the preceding remark of someone else shown for context. Help {name} express themselves better.
+Evaluate each utterance along these dimensions:
+- fluency: is the sentence complete, smooth and logically connected? false starts, run-ons, dangling clauses, missing links between ideas.
+- word_choice: are the words accurate and idiomatic for what they mean? wrong or vague words, literal translation from another language, wrong collocations, mixed-language words that could be cleaner.
+- appropriateness: is the tone, register and directness suitable for the situation and the listener (too blunt, too hedged, too casual, unclear request)?
+- grammar: errors in grammar, tense, articles, agreement, word order (for English and German); 病句 in Chinese.
+- concision: wordy, repeated or poorly structured; the main point is buried.
+Rules:
+""" + _COMMON_RULES + """
+- First give an overall assessment and overall suggestions. Then list, in chronological order, every sentence that has a real problem (skip sentences that are fine; a long utterance can yield several entries). Do not pad: only real problems.
+- Do not blame {name} for obvious speech-recognition mistakes; focus on how they phrase things.
+- "original" must be copied exactly from the transcript line N (only the problematic part). "better" must be in the SAME language as the original (if the original mixes languages naturally, keep a natural mix).
+- Language of the commentary: write "overall" in {overall_lang}. For each sentence entry, write "issues" and "why" in the language of that sentence: Chinese sentence -> Chinese, English sentence -> English, German sentence -> English.
+- Be specific, kind and direct. Explain the reason for every suggestion.
+JSON schema:
+{{"overall": {{"assessment": "2-4 sentence overall evaluation",
+  "strengths": ["..."], "main_issues": ["recurring problems, most important first"],
+  "suggestions": ["concrete, actionable advice"]}},
+ "sentences": [{{"index": 12, "original": "...", "dimensions": ["fluency", "word_choice"],
+   "issues": ["what exactly is wrong"], "better": "rewritten version", "why": "reason"}}]}}"""
 
 
 class NoteError(ValueError):
@@ -203,14 +228,15 @@ def _meta_block(data: dict) -> str:
 
 def _generate(cfg, system, user_for_chunk, chunks):
     """分段处理长转写稿：每段各出一份 JSON，再合并成一份"""
+    ask = lambda user: llm.complete_json(cfg, system, user, max_tokens=NOTE_MAX_TOKENS, grow_on_truncate=True)
     if len(chunks) == 1:
-        return llm.complete_json(cfg, system, user_for_chunk(chunks[0], 1, 1))
-    parts = [llm.complete_json(cfg, system, user_for_chunk(c, i + 1, len(chunks))) for i, c in enumerate(chunks)]
+        return ask(user_for_chunk(chunks[0], 1, 1))
+    parts = [ask(user_for_chunk(c, i + 1, len(chunks))) for i, c in enumerate(chunks)]
     merge = ("Below are partial results produced from consecutive parts of the same recording. Merge them into ONE "
              "result with the same JSON schema: remove duplicates, keep the order, keep the most important items, "
              "and keep every item's details and refs (take the union when you merge items).\n\n"
              + json.dumps(parts, ensure_ascii=False))
-    return llm.complete_json(cfg, system, merge)
+    return ask(merge)
 
 
 def _sources_section(refs: Refs, data: dict, L: dict) -> list:

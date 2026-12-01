@@ -41,7 +41,16 @@ class JobManager:
                 self._jobs.append(job)
                 self._q.put(job)
                 created.append(dict(job))
-            self._jobs = self._jobs[-self._keep:]
+            # 只清理最旧的已结束任务；排队中、运行中的任务永远保留，界面才看得到它们的进度
+            extra = len(self._jobs) - self._keep
+            if extra > 0:
+                keep = []
+                for j in self._jobs:
+                    if extra > 0 and j["status"] in ("done", "failed"):
+                        extra -= 1
+                        continue
+                    keep.append(j)
+                self._jobs = keep
             if created and (self._worker is None or not self._worker.is_alive()):
                 self._worker = threading.Thread(target=self._loop, name="voicenote-worker", daemon=True)
                 self._worker.start()

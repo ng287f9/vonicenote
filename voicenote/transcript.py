@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import threading
 import unicodedata
 from pathlib import Path
 
@@ -13,6 +14,51 @@ def sanitize_name(name: str) -> str:
     声纹库、转写稿、导出目录统一使用这一个规范化结果。"""
     name = re.sub(r"[^\w\u4e00-\u9fff\-. ]+", "_", str(name)).lstrip(". ").strip()  # 不能以点开头：避免 ".." 之类
     return name[:60].strip() or "unknown"
+
+
+class FileLock:
+    """跨进程的文件锁（命令行和网页同时运行时，避免“读—改—写”互相覆盖）。
+    同一个线程里可以重复进入；不支持 fcntl 的系统（Windows）退化为只有进程内的锁。"""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._depth = 0
+        self._tl = threading.RLock()
+        self._fh = None
+
+    def __enter__(self):
+        self._tl.acquire()
+        if self._depth == 0:
+            try:
+                import fcntl
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._fh = open(self.path, "a+")
+                fcntl.flock(self._fh, fcntl.LOCK_EX)
+            except ImportError:
+                self._fh = None
+        self._depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self._depth -= 1
+        if self._depth == 0 and self._fh is not None:
+            try:
+                import fcntl
+                fcntl.flock(self._fh, fcntl.LOCK_UN)
+            finally:
+                self._fh.close()
+                self._fh = None
+        self._tl.release()
+
+
+_FILE_LOCKS = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def file_lock(path) -> FileLock:
+    key = str(Path(path).resolve())
+    with _FILE_LOCKS_GUARD:
+        return _FILE_LOCKS.setdefault(key, FileLock(path))
 
 
 def write_atomic(path, text: str) -> None:
@@ -99,6 +145,13 @@ FRAG_MAX_GAP = 3.0        # 碎片和相邻句同一个人说、间隔不超过 
 ISLAND_MAX_UNITS = 4      # “孤岛”：夹在同一个人两段话中间、很短的另一个人的几个词
 ISLAND_MAX_SECONDS = 1.2
 ISLAND_MAX_GAP = 1.5
+# 真正的应答（“对”“嗯”“yeah”），哪怕夹在别人话里也是另一个人说的，不能当成碎片并进去
+_BACKCHANNELS = {"对", "嗯", "嗯嗯", "好", "好的", "是", "是的", "行", "哦", "啊", "哈", "没错", "对对", "对的", "可以", "yes", "yeah", "yep",
+                 "ok", "okay", "right", "sure", "mhm", "hmm", "uh-huh", "ja", "jawohl", "genau", "gut"}
+
+
+def _is_backchannel(text: str) -> bool:
+    return re.sub(r"[\W_]+", "", text.lower()) in {re.sub(r"[\W_]+", "", w) for w in _BACKCHANNELS}
 
 
 def text_units(text: str) -> int:
@@ -118,6 +171,7 @@ def merge_fragments(utts: list) -> list:
     while i < len(out) - 1:
         a, b, c = out[i - 1], out[i], out[i + 1]
         if (a["speaker"] == c["speaker"] != b["speaker"] and text_units(b["text"]) <= ISLAND_MAX_UNITS
+                and not _is_backchannel(b["text"])
                 and b["end"] - b["start"] <= ISLAND_MAX_SECONDS and not _SENT_END.search(a["text"])
                 and b["start"] - a["end"] <= ISLAND_MAX_GAP and c["start"] - b["end"] <= ISLAND_MAX_GAP):
             a["end"] = c["end"]
@@ -148,21 +202,57 @@ def merge_fragments(utts: list) -> list:
 
 
 # ---------------------------------------------------------------- 句子编号
+def _used_ids(utts: list) -> set:
+    used = set()
+    for u in utts:
+        if isinstance(u.get("id"), int):
+            used.add(u["id"])
+        used.update(a for a in u.get("aliases", ()) if isinstance(a, int))
+    return used
+
+
+class IdPool:
+    """发句子编号：只增不减，编号用过就不再给别的句子（删掉、合并掉的也算用过）"""
+
+    def __init__(self, utts: list, next_id: int = 0):
+        used = _used_ids(utts)
+        self.next = max([next_id or 0] + [x + 1 for x in used])
+
+    def take(self) -> int:
+        n = self.next
+        self.next += 1
+        return n
+
+
+def take_id(data: dict) -> int:
+    """从转写稿里取一个新的句子编号（记在 data["next_id"]，保存后永远不会再给出同一个）"""
+    pool = IdPool(data["utterances"], data.get("next_id", 0))
+    n = pool.take()
+    data["next_id"] = pool.next
+    return n
+
+
 def ensure_ids(data: dict) -> bool:
     """给每句话一个不会变的编号 id。合并 / 拆分之后句子的位置会变，摘要里的引用靠 id 找回原话。
-    老转写稿没有 id 时，用当时的位置编号（和老摘要里的引用一致）。返回是否有改动。"""
+
+    老转写稿没有 id 时，第一次用当时的位置编号（和老摘要里的引用一致）；之后新句子的编号一律从
+    data["next_id"] 往后取，不会复用已删除、已合并掉的句子的编号。返回是否有改动。"""
     utts = data["utterances"]
     changed = False
-    used = {u["id"] for u in utts if isinstance(u.get("id"), int)}
-    nxt = max(used | {len(utts) - 1}) + 1 if used else len(utts)
-    for i, u in enumerate(utts):
+    if "next_id" not in data:
+        legacy = not any(isinstance(u.get("id"), int) for u in utts)
+        for i, u in enumerate(utts):
+            if not isinstance(u.get("id"), int):
+                u["id"] = i if legacy else None
+        data["next_id"] = max([len(utts)] + [x + 1 for x in _used_ids([u for u in utts if u.get("id") is not None])])
+        changed = True
+        for u in utts:
+            if u.get("id") is None:
+                u["id"] = take_id(data)
+        return True
+    for u in utts:
         if not isinstance(u.get("id"), int):
-            if i not in used:
-                u["id"] = i
-                used.add(i)
-            else:
-                u["id"] = nxt
-                nxt += 1
+            u["id"] = take_id(data)
             changed = True
     return changed
 

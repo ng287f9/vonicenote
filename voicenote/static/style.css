@@ -211,3 +211,8 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 #actions button.primary { font-size: 12px; font-weight: 500; padding: 4px 12px; background: var(--sel); color: var(--accent); border-color: var(--accent); }
 #actions button.primary:hover:not(:disabled) { background: var(--panel2); }
 #actions select { font-size: 12px; padding: 3px 8px; }
+
+/* 很慢的操作进行期间，转写区只读；横幅放在固定在顶部的标题栏里，转写再长也看得见 */
+.lock-banner { margin: 8px 0 0; padding: 6px 12px; border-radius: 8px; background: var(--sel); color: var(--accent); font-size: 12.5px; }
+#viewer.locked .row-actions, #viewer.locked .who, #viewer.locked .undo-group button { pointer-events: none; opacity: .45; }
+#viewer.locked .utt .txt { cursor: not-allowed; }

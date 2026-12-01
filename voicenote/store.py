@@ -3,6 +3,11 @@
   1. 写回 transcript.json（并重新生成 .md / .txt），rev 加 1
   2. 记入学习记录（learning.py）
   3. 改说话人时，把该说话人的声纹存进声纹库，下次自动认出
+
+并发规则（审查记录 H1 / M2）：
+- 句子一律按“句子编号 id”定位，不按“第几句”。浏览器里的页面可能已经过期（开了两个标签页、AI 核对改了断句……），
+  按位置会改到别的句子。修改请求还带上“我看到的这句话是什么样”，对不上就抛 Stale（HTTP 409），让界面刷新。
+- 每份转写稿一把锁；很慢的计算（大模型、逐句声纹）在锁外做，回来先核对版本号 rev，再在锁内提交。
 """
 import copy
 import json
@@ -14,13 +19,24 @@ from . import history as H
 from . import learning, llm, proofread, tidy
 from . import transcript as T
 
-_LOCK = threading.RLock()
+_LOCKS = {}
+_LOCKS_GUARD = threading.Lock()
 _ID_OK = re.compile(r"^[\w\-. ]+$")
 MAX_TEXT = 20000
 
 
+def _tlock(tid: str) -> threading.RLock:
+    """这份转写稿的锁（可重入）。不同转写稿互不影响，一份在做慢操作时，别的照常使用"""
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(tid, threading.RLock())
+
+
 class NotFound(KeyError):
     pass
+
+
+class Stale(Exception):
+    """界面上看到的和服务器上的对不上（别处改过了）。界面应该刷新，而不是硬改"""
 
 
 class MergeConflict(Exception):
@@ -41,42 +57,61 @@ def resolve_dir(cfg, tid: str) -> Path:
     return d
 
 
+_LIST_CACHE = {}   # transcript.json 路径 → (mtime_ns, size, 列表里要显示的那一条)。没改过的不用重新解析
+
+
 def list_transcripts(cfg) -> list:
     root = Path(cfg["output_dir"])
     out = []
     if not root.exists():
         return out
+    alive = set()
     for d in root.iterdir():
-        if not (d / "transcript.json").is_file():
+        f = d / "transcript.json"
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        key = str(f)
+        alive.add(key)
+        hit = _LIST_CACHE.get(key)
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+            out.append(hit[2])
             continue
         try:
             data = T.load(d)
         except (OSError, ValueError):
             continue
-        out.append({
+        entry = {
             "id": d.name, "title": data.get("title", d.name),
             "recorded": data.get("recorded") or data.get("created", ""),
             "created": data.get("created", ""), "duration": data.get("duration", 0),
             "language": data.get("language"),
             "speakers": [T.display_name(data, s) for s in sorted(data["speakers"], key=T.speaker_order)],
             "edited": int(data.get("rev", 0)) > 0,
-        })
+        }
+        _LIST_CACHE[key] = (st.st_mtime_ns, st.st_size, entry)
+        out.append(entry)
+    for key in [k for k in _LIST_CACHE if k not in alive and k.startswith(str(root))]:
+        del _LIST_CACHE[key]
     out.sort(key=lambda t: t["recorded"], reverse=True)
     return out
 
 
 def get(cfg, tid: str) -> dict:
-    with _LOCK:
+    with _tlock(tid):
         d = resolve_dir(cfg, tid)
         data = T.load(d)
         T.ensure_ids(data)
         moved = T.merge_same_name_speakers(data)  # 旧版本或命令行标记留下的“两个同名的人”，打开时自动并成一个
         if moved:
+            key = str(d.resolve())
+            for old, keep in moved.items():     # 声纹库里它们的声纹也改记到留下的那位名下，不留“幽灵”行
+                _db_rekey(cfg, key, old, keep)
             learning.log_event(cfg, "speakers_merged", transcript=d.name, moved=moved)
-        if moved:
             T.save(d, data)
+        data["history"] = H.status(d)
     data["id"] = d.name
-    data["history"] = H.status(d)
     data["has_audio"] = audio_path(d, data) is not None
     data.setdefault("languages", T.detect_languages(data["utterances"]))
     for s in data["speakers"]:
@@ -89,9 +124,9 @@ BROWSER_AUDIO = {".m4a", ".mp3", ".wav", ".aac", ".mp4"}
 
 def audio_path(d: Path, data: dict):
     """网页播放用的音频：优先用转写时存下的压缩副本，其次用原文件（浏览器能播的格式）"""
-    copy = d / data.get("audio", "audio.m4a")
-    if copy.is_file():
-        return copy
+    copy_ = d / data.get("audio", "audio.m4a")
+    if copy_.is_file():
+        return copy_
     src = Path(data.get("source", ""))
     if src.is_file() and src.suffix.lower() in BROWSER_AUDIO:
         return src
@@ -131,9 +166,9 @@ def _bump(data: dict) -> None:
     data["rev"] = int(data.get("rev", 0)) + 1
 
 
-def _commit(d: Path, data: dict, label: str, before: dict, db=None, learned=None) -> None:
+def _commit(d: Path, data: dict, label: str, before: dict, db=None, learned=None, files=None) -> None:
     """保存一次修改：先记下“改之前的样子”（供撤销），再写文件。before 是修改之前取的快照"""
-    H.push(d, label, before, db=db, learned=learned)
+    H.push(d, label, before, db=db, learned=learned, files=files)
     _bump(data)
     T.save(d, data)
 
@@ -157,10 +192,46 @@ def _db_apply(cfg, db) -> None:
     VoiceDB(cfg["db_path"]).replace_rows([tuple(p) for p in db["pairs"]], db["rows"])
 
 
+def _db_rekey(cfg, source: str, old: str, new: str) -> None:
+    try:
+        from .voiceprint import VoiceDB
+    except ImportError:
+        return
+    VoiceDB(cfg["db_path"]).rekey(source, old, new)
+
+
 def _clean_name(name) -> str:
     if not isinstance(name, str) or not name.strip():
         raise ValueError("名字不能为空")
     return T.sanitize_name(name)
+
+
+def _uid(v) -> int:
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise ValueError("句子编号不对")
+    return v
+
+
+def _find(data: dict, uid) -> int:
+    """按句子编号找第几句。编号是被合并掉的句子的别名时说明界面过期了；找不到就是没有这一句"""
+    uid = _uid(uid)
+    for i, u in enumerate(data["utterances"]):
+        if u.get("id") == uid:
+            return i
+    if T.utt_index_by_id(data, uid) is not None:
+        raise Stale("这一句已经被合并到别的句子里了，页面已过期，请刷新")
+    raise NotFound("没有这一句（可能已经被删掉了）")
+
+
+def _same(a: str, b: str) -> bool:
+    return " ".join(a.split()) == " ".join(b.split())
+
+
+def _load_for_edit(cfg, tid: str):
+    d = resolve_dir(cfg, tid)
+    data = T.load(d)
+    T.ensure_ids(data)
+    return d, data
 
 
 # ---------------------------------------------------------------- 修改
@@ -170,10 +241,8 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
     新名字如果已经是本稿里另一位说话人，默认不动，抛出 MergeConflict 让用户确认：
     合并后两个人的发言再也分不开，声纹也会存到同一个名字下。merge=True 表示用户已确认合并。"""
     new_name = _clean_name(new_name)
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
         if spk not in data["speakers"]:
             raise NotFound(f"没有说话人 {spk}")
         other = T.find_same_name(data, spk, new_name)
@@ -185,8 +254,9 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
             new_name = T.display_name(data, other)   # 合并时沿用已有的写法（大小写、空格），声纹库里也不会多出一个“新”的人
         old_name = T.display_name(data, spk)
         before = H.snapshot(data)
-        pairs = [(str(d.resolve()), spk)]
-        db_before = _db_capture(cfg, pairs) if (d / "embeddings.npz").exists() else None
+        key = str(d.resolve())
+        pairs = [(key, spk)] + ([(key, other)] if other else [])
+        db_before = _db_capture(cfg, pairs) if (d / "embeddings.npz").exists() or other else None
         stored = save_voiceprint(cfg, d, data, spk, new_name)
         m = data["speakers"][spk]
         m.clear()
@@ -195,6 +265,7 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
         if other:
             keep, old = sorted((spk, other), key=T.speaker_order)
             T.merge_speakers(data, old, keep)
+            _db_rekey(cfg, key, old, keep)   # 被并掉的那位的声纹改记到留下的名下
             merged = keep
         _commit(d, data, f"把「{old_name}」改名为「{new_name}」" + ("（合并成一个人）" if merged else ""), before, db=db_before)
         learning.learn_speaker(cfg, "speaker_rename", transcript=d.name, speaker=spk, **{"from": old_name},
@@ -202,14 +273,13 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
     return {"data": get(cfg, tid), "voiceprint_saved": stored, "merged_into": merged}
 
 
-def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
+def reassign_utterance(cfg, tid: str, uid: int, new_name: str) -> dict:
     """只改某一句话的说话人"""
     new_name = _clean_name(new_name)
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        u = _utt(data, index)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        index = _find(data, uid)
+        u = data["utterances"][index]
         old_spk = u["speaker"]
         old_name = T.display_name(data, old_spk)
         spk = _find_speaker(data, new_name)
@@ -238,8 +308,10 @@ def reassign_utterance(cfg, tid: str, index: int, new_name: str) -> dict:
     return {"data": get(cfg, tid)}
 
 
-def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
-    """修改一句话的文字。第一次修改时保留识别出的原文（asr），并把改动记入学习记录"""
+def edit_utterance(cfg, tid: str, uid: int, text: str, expect=None) -> dict:
+    """修改一句话的文字。第一次修改时保留识别出的原文（asr），并把改动记入学习记录。
+
+    expect：界面上这句话原来的文字。服务器上已经不是这样（别处改过 / AI 核对改过）就抛 Stale，不覆盖。"""
     if not isinstance(text, str):
         raise ValueError("text 必须是字符串")
     text = re.sub(r"\s*\n\s*", " ", text).strip()
@@ -247,17 +319,21 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         raise ValueError("文字不能为空")
     if len(text) > MAX_TEXT:
         raise ValueError("文字太长")
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        u = _utt(data, index)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        index = _find(data, uid)
+        u = data["utterances"][index]
         before = u["text"]
+        if expect is not None and not _same(str(expect), before):
+            raise Stale("这句话刚刚在别处被改过了（比如 AI 核对），你的修改没有保存。页面已刷新，请按新的内容再改。")
         if text == before:
             return {"data": get(cfg, tid), "learned": []}
         snap = H.snapshot(data)
-        # 把大模型改过的句子又改回识别原文：说明那样改不对，记下来，以后核对时不再这样改
-        reverted = bool(u.get("llm_fixed")) and text == u.get("asr")
+        # 大模型改过的地方，你又改了回去：说明那样改不对，记下来，以后核对时不再这样改；
+        # 而且不能反过来把“大模型的输出”学成错写法（审查记录 H3）
+        fix = u.get("llm_fixed") if isinstance(u.get("llm_fixed"), dict) else None
+        undone = learning.undone_ai_pairs(fix, before, text) if fix and "before" in fix else []
+        reverted = bool(undone) or (bool(u.get("llm_fixed")) and not (fix and "before" in fix) and text == u.get("asr"))
         u.setdefault("asr", before)
         u["text"] = text
         u["edited"] = True
@@ -265,11 +341,10 @@ def edit_utterance(cfg, tid: str, index: int, text: str) -> dict:
         u.pop("auto_fixed", None)  # 用户已经亲自确认过这句话
         if reverted:
             u.pop("llm_fixed", None)
-            u.pop("llm_tidy", None)
-            learning.reject_fix(cfg, original=text, corrected=before, transcript_id=d.name)
-            learned = {"pairs": [], "acronyms": [], "deleted": []}
-        else:
-            learned = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text)
+            learning.reject_fix(cfg, original=(fix or {}).get("before", text), corrected=(fix or {}).get("after", before),
+                                transcript_id=d.name)
+        learned = learning.learn_text_edit(cfg, d.name, index, T.display_name(data, u["speaker"]), before, text,
+                                           skip_inverse_of=undone)
         _commit(d, data, f"修改第 {index + 1} 句的文字", snap, learned=learned)
     in_pairs = {p["core_right"] for p in learned["pairs"]}
     notes = [f"{p['wrong']} → {p['right']}" for p in learned["pairs"]] + [f"术语 {a}" for a in learned["acronyms"] if a not in in_pairs] \
@@ -283,15 +358,17 @@ def _drop_empty_speakers(data: dict) -> None:
         del data["speakers"][spk]
 
 
-def merge_with_previous(cfg, tid: str, index: int) -> dict:
-    """把第 index 句并进上一句：文字接在一起，时间连起来，说话人按上一句算"""
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
+def merge_with_previous(cfg, tid: str, uid: int, prev=None) -> dict:
+    """把这一句并进上一句：文字接在一起，时间连起来，说话人按上一句算。
+    prev：界面上看到的“上一句”的编号；服务器上的上一句已经不是它，就抛 Stale。"""
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        index = _find(data, uid)
         utts = data["utterances"]
-        if not isinstance(index, int) or not 1 <= index < len(utts):
+        if index < 1:
             raise ValueError("这是第一句，前面没有可以合并的句子")
+        if prev is not None and utts[index - 1]["id"] != prev:
+            raise Stale("这一句的上一句已经变了，页面已过期，请刷新后再合并")
         before = H.snapshot(data)
         a, b = utts[index - 1], utts[index]
         a_text, b_text = a["text"], b["text"]
@@ -316,23 +393,31 @@ def merge_with_previous(cfg, tid: str, index: int) -> dict:
     return {"data": get(cfg, tid), "index": index - 1, "speaker_changed": speaker_changed}
 
 
-def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
+def split_utterance(cfg, tid: str, uid: int, left: str, right: str, expect=None) -> dict:
     """把一句话从中间断开。left / right 是界面里光标前后的文字。
-    转写稿里没有逐词时间，所以断点的时间按两边的说话量比例估算，可能差零点几秒。"""
+    转写稿里没有逐词时间，所以断点的时间按两边的说话量比例估算，可能差零点几秒。
+    expect：界面上这句话原来的文字。服务器上已经不是这样，就抛 Stale（页面过期了）。
+    不传 expect 时，left + right 必须就是服务器上这句话现在的文字（忽略空白）。传了的话，left + right
+    可以和它不同——表示拆分的同时顺手改了字。"""
     left, right = re.sub(r"\s+", " ", str(left or "")).strip(), re.sub(r"\s+", " ", str(right or "")).strip()
     if not left or not right:
         raise ValueError("请把光标放在句子中间再拆分")
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        u = _utt(data, index)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        index = _find(data, uid)
+        u = data["utterances"][index]
         before = u["text"]
+        squash = lambda t: re.sub(r"\s+", "", t)
+        if expect is not None:
+            if not _same(str(expect), before):
+                raise Stale("这句话刚刚在别处被改过了，页面已过期，请刷新后再拆分")
+        elif squash(left + right) != squash(before):
+            raise Stale("这句话刚刚在别处被改过了，页面已过期，请刷新后再拆分")
         snap = H.snapshot(data)
         wl, wr = max(T.text_units(left), 1), max(T.text_units(right), 1)
         cut = round(u["start"] + (u["end"] - u["start"]) * wl / (wl + wr), 2)
         cut = min(max(cut, u["start"]), u["end"])
-        new_id = max(x["id"] for x in data["utterances"]) + 1
+        new_id = T.take_id(data)
         second = {"id": new_id, "speaker": u["speaker"], "start": cut, "end": u["end"], "text": right}
         if u.get("spk_locked"):
             second["spk_locked"] = True
@@ -340,7 +425,6 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
             if u.get(key):
                 second[key] = u[key]
         u["end"], u["text"] = cut, left
-        squash = lambda t: re.sub(r"\s+", "", t)
         if squash(left + right) != squash(before):   # 拆分时顺手改了字
             u["edited"] = second["edited"] = True
         elif u.get("edited"):
@@ -353,13 +437,11 @@ def split_utterance(cfg, tid: str, index: int, left: str, right: str) -> dict:
     return {"data": get(cfg, tid), "index": index}
 
 
-def delete_utterance(cfg, tid: str, index: int) -> dict:
+def delete_utterance(cfg, tid: str, uid: int) -> dict:
     """删掉一句话（比如只有“嗯”“呃”之类停顿词的碎片）。可以用“撤销”找回。"""
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        _utt(data, index)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        index = _find(data, uid)
         before = H.snapshot(data)
         u = data["utterances"].pop(index)
         _drop_empty_speakers(data)
@@ -368,12 +450,23 @@ def delete_utterance(cfg, tid: str, index: int) -> dict:
     return {"data": get(cfg, tid), "index": min(index, len(data["utterances"]))}
 
 
+def mark_proofread(cfg, tid: str, uid: int) -> dict:
+    """人工点了某一句的文字：不管有没有修改，都标为“已校对”。只是一个标记，不进撤销记录，也不让摘要过期"""
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        u = data["utterances"][_find(data, uid)]
+        if not u.get("proofread"):
+            u["proofread"] = True
+            T.write_atomic(d / "transcript.json", json.dumps(data, ensure_ascii=False, indent=2))
+    return {"ok": True}
+
+
 def identify_rest(cfg, tid: str, upto: int) -> dict:
     """手工校对好前 upto 句的发言人之后，用这些句子的声纹，判断其余句子是谁说的。
 
     只改“谁说的”：文字、时间、断句都不变。前 upto 句，以及以前手工指定过发言人的句子，都作为参照（标为已校对）；
     其余句子里，当前说话人有参照的，逐句和各位说话人的参照声纹比较，够像、且明显比第二名像才改，拿不准的不动。
-    整步可以撤销。"""
+    整步可以撤销。逐句提取声纹很慢，在锁外做；回来发现转写稿被改过就放弃，请重试。"""
     from . import sentence_id
     if not isinstance(upto, int) or isinstance(upto, bool) or upto < 0:
         raise ValueError("请填写已校对到第几句")
@@ -381,21 +474,25 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
         from . import pipeline
     except ImportError:
         raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
         utts = data["utterances"]
         upto = min(upto, len(utts))
         locked = {i for i, u in enumerate(utts) if u.get("spk_locked")} | set(range(upto))
         if len({utts[i]["speaker"] for i in locked}) < 2:
             raise ValueError("已校对的句子里只有一位说话人，没法区分谁是谁。请把校对的范围再往后放一些，直到至少包含两位说话人。")
-        try:
-            res = pipeline.sentence_scores(d, data, cfg, locked, progress=lambda m: None)
-        except FileNotFoundError as e:
-            raise ValueError(str(e)) from None
-        except ImportError:
-            raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+        rev0, snapshot = data.get("rev", 0), copy.deepcopy(data)
+    try:
+        res = pipeline.sentence_scores(d, snapshot, cfg, locked, progress=lambda m: None)
+    except FileNotFoundError as e:
+        raise ValueError(str(e)) from None
+    except ImportError:
+        raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        if data.get("rev", 0) != rev0:
+            raise Stale("识别期间这份转写稿被改过了，结果已作废，请重试")
+        utts = data["utterances"]
         verdict = sentence_id.plan(utts, res["scores"], res["short"],
                                    float(cfg.get("sentence_match_threshold", sentence_id.DEFAULT_THRESHOLD)),
                                    float(cfg.get("sentence_match_margin", sentence_id.DEFAULT_MARGIN)))
@@ -421,28 +518,24 @@ def identify_rest(cfg, tid: str, upto: int) -> dict:
 
 def llm_review(cfg, tid: str) -> dict:
     """AI 核对：先整理口语（去语气词、停顿和重复，加标点并断句），再按学习记录核对术语和缩写。
-    人工校对过的句子也在范围内；两步都是“只做很小的改动”（程序检查），整步可以撤销。"""
+    人工校对过的句子也在范围内；两步都是“只做很小的改动”（程序检查），整步可以撤销。
+    调用大模型很慢，在副本上算、锁外做；提交时每一句都核对“id 和文字还是原来那样”，对不上的跳过。"""
     llm.check_configured(cfg)
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
     names = {s: T.display_name(data, s) for s in data["speakers"]}
-    work = copy.deepcopy(data["utterances"])   # 调用大模型很慢，在副本上算，期间不占着锁
-    plans = tidy.run(cfg, work)                # 先整理口语（去语气词、重复，加标点、断句）
-    work, _ = tidy.apply(work, plans)
-    T.ensure_ids({"utterances": work})
+    work = copy.deepcopy(data["utterances"])
+    pool = T.IdPool(work, data.get("next_id", 0))   # 和提交时同样的起点，拆出来的新句子编号一致
+    plans = tidy.run(cfg, work)                     # 先整理口语（去语气词、重复，加标点、断句）
+    work, _ = tidy.apply(work, plans, new_id=pool.take)
     fixes = proofread.run(cfg, work, name_of=lambda u: names.get(u["speaker"], u["speaker"]))   # 再按学习记录核对术语和缩写
-    with _LOCK:
-        data = T.load(d)
-        T.ensure_ids(data)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
         before = H.snapshot(data)
-        utts, st = tidy.apply(data["utterances"], plans)
-        T.ensure_ids({"utterances": utts})
+        utts, st = tidy.apply(data["utterances"], plans, new_id=lambda: T.take_id(data))
         n_fix = proofread.apply(utts, fixes)
         if n_fix or st["changed"] or st["removed"]:
             data["utterances"] = utts
-            T.ensure_ids(data)
             _drop_empty_speakers(data)
             _commit(d, data, f"AI 核对（整理 {st['changed']} 句，多断出 {st['split']} 句，删掉 {st['removed']} 句；核对 {n_fix} 句）", before)
             learning.log_event(cfg, "llm_review", transcript=d.name, fixed=n_fix, **st)
@@ -450,49 +543,37 @@ def llm_review(cfg, tid: str) -> dict:
             "examples": [{"before": p["before"], "after": " ".join(p["sentences"]) or "（整句删除）"} for p in plans][:40]}
 
 
-def mark_proofread(cfg, tid: str, index: int) -> dict:
-    """人工点了某一句的文字：不管有没有修改，都标为“已校对”。只是一个标记，不进撤销记录，也不让摘要过期"""
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        u = _utt(data, index)
-        if not u.get("proofread"):
-            u["proofread"] = True
-            T.write_atomic(d / "transcript.json", json.dumps(data, ensure_ascii=False, indent=2))
-    return {"ok": True}
-
-
 def reidentify(cfg, tid: str) -> dict:
     """用现在校对好的句子重新提取声纹、重新识别说话人。文字、时间、断句、谁说了哪一句都不变；
-    已经确认的名字不动，只刷新它们在声纹库里的声纹。整步可以撤销。"""
+    已经确认的名字不动，只刷新它们在声纹库里的声纹。整步可以撤销（声纹库里的行和声纹文件都会放回去）。"""
     try:
         from . import pipeline
     except ImportError:
         raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
-        T.ensure_ids(data)
-        try:
-            plan = pipeline.reidentify_current(d, data, cfg, progress=lambda m: None)
-        except FileNotFoundError as e:
-            raise ValueError(str(e)) from None
-        except ImportError:
-            raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        rev0, snapshot = data.get("rev", 0), copy.deepcopy(data)
+    try:
+        plan = pipeline.reidentify_current(d, snapshot, cfg, progress=lambda m: None)   # 很慢，在锁外做
+    except FileNotFoundError as e:
+        raise ValueError(str(e)) from None
+    except ImportError:
+        raise ValueError("缺少声纹相关的依赖，请先安装：pip install -e '.[local]'") from None
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)
+        if data.get("rev", 0) != rev0:
+            raise Stale("识别期间这份转写稿被改过了，结果已作废，请重试")
         before = H.snapshot(data)
         key = str(d.resolve())
         db_before = _db_capture(cfg, [(key, s) for s in data["speakers"]])
-        npz = d / "embeddings.npz"
-        npz_before = npz.read_bytes() if npz.exists() else None
+        files_before = H.capture_files(d)
         try:
             data["speakers"], data["embedding_model"] = plan["speakers"], plan["model"]
             pipeline.apply_reidentification(d, plan, cfg)
-            _commit(d, data, "重新识别声纹", before, db=db_before)
+            _commit(d, data, "重新识别声纹", before, db=db_before, files=files_before)
         except Exception:
             _db_apply(cfg, db_before)   # 中途出错：声纹库和声纹文件放回原样
-            if npz_before is not None:
-                npz.write_bytes(npz_before)
+            H.restore_files(d, files_before)
             raise
         learning.log_event(cfg, "reidentify", transcript=d.name, changes=plan["changes"])
     return {"data": get(cfg, tid), "changes": plan["changes"], "warnings": plan["warnings"]}
@@ -500,7 +581,7 @@ def reidentify(cfg, tid: str) -> dict:
 
 def _step(cfg, tid: str, src: str, dst: str) -> dict:
     """撤销（src=undo, dst=redo）或重做（src=redo, dst=undo）"""
-    with _LOCK:
+    with _tlock(tid):
         d = resolve_dir(cfg, tid)
         top = H.peek(d, src)
         if top is None:
@@ -511,16 +592,24 @@ def _step(cfg, tid: str, src: str, dst: str) -> dict:
         current = H.snapshot(data)
         db = entry.get("db")
         db_now = _db_capture(cfg, [tuple(p) for p in db["pairs"]]) if db else None
+        files = entry.get("files")
+        files_now = H.capture_files(d) if files is not None else None
         seen = {u["id"] for u in data["utterances"] if u.get("proofread")}
+        content_same = (entry["snapshot"].get("utterances") == data["utterances"]
+                        and entry["snapshot"].get("speakers") == data["speakers"])
         data.update(copy.deepcopy(entry["snapshot"]))
         for u in data["utterances"]:   # “已校对”只是标记：撤销别的修改时不要把它丢掉
             if u.get("id") in seen:
                 u["proofread"] = True
-        _bump(data)   # rev 只增不减：撤销之前生成的摘要会提示“可重新生成”，不会和别的版本混淆
+        if not content_same:   # 只是改了录音名的话，内容没变，已生成的摘要不该因此显示“过期”
+            _bump(data)   # rev 只增不减：撤销之前生成的摘要会提示“可重新生成”，不会和别的版本混淆
         T.save(d, data)
         _db_apply(cfg, db)
+        if files is not None:
+            H.restore_files(d, files)
         learning.adjust_pairs(cfg, entry.get("learned") or [], -1 if src == "undo" else 1)
-        H.move(d, src, seq, dst, {"label": entry["label"], "snapshot": current, "db": db_now, "learned": entry.get("learned")})
+        H.move(d, src, seq, dst, {"label": entry["label"], "snapshot": current, "db": db_now,
+                                  "learned": entry.get("learned"), "files": files_now})
         learning.log_event(cfg, src, transcript=d.name, label=entry["label"])
     return {"data": get(cfg, tid), "label": entry["label"]}
 
@@ -542,17 +631,10 @@ def rename_title(cfg, tid: str, title: str) -> dict:
         raise ValueError("录音名称不能为空")
     if len(title) > 120:
         raise ValueError("录音名称太长（最多 120 字）")
-    with _LOCK:
-        d = resolve_dir(cfg, tid)
-        data = T.load(d)
+    with _tlock(tid):
+        d, data = _load_for_edit(cfg, tid)   # 先补好句子编号：快照和现在的内容才能比较，撤销时也不会把编号弄乱
         if data.get("title") != title:
             H.push(d, "修改录音名称", H.snapshot(data))
             data["title"] = title  # 不影响内容，所以不增加 rev，已生成的摘要不会被标为过期
             T.save(d, data)
     return {"data": get(cfg, tid)}
-
-
-def _utt(data: dict, index) -> dict:
-    if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(data["utterances"]):
-        raise NotFound("没有这一句")
-    return data["utterances"][index]

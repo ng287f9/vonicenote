@@ -240,6 +240,11 @@ class VoiceDB:
             "(SELECT id FROM embeddings WHERE person_id=? ORDER BY id DESC LIMIT ?)", (pid, pid, MAX_PER_PERSON))
         self.con.commit()
 
+    def rekey(self, source, old, new) -> None:
+        """两位说话人并成一个人以后，把声纹库里 old 那几行改记到 new 名下（声纹还是同一个人的，不丢）"""
+        self.con.execute("UPDATE embeddings SET speaker=? WHERE source=? AND speaker=?", (new, source, old))
+        self.con.commit()
+
     def export_rows(self, pairs) -> list:
         """导出若干 (录音, 说话人) 在声纹库里的行，供“撤销”时放回去"""
         out = []

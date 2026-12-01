@@ -1,12 +1,19 @@
-"""离线测试：用假的转写/声纹替代模型，验证 标记→声纹库→自动识别→纠正→校准 全流程"""
+"""离线集成测试：用假的转写/声纹替代模型，验证 标记→声纹库→自动识别→纠正→校准 全流程。
+需要 numpy 和 ffmpeg，所以不在 CI 里自动跑：python tests/test_core.py
+（不依赖这两样的测试在 tests/test_app_*.py，CI 跑的是那些。）"""
 import json, os, subprocess, sys, tempfile, builtins
 from pathlib import Path
 import numpy as np
 
+# 绝不能碰到真的大模型：环境里有密钥时，转写流程会去调用它（审查记录 M4）
+for _k in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "LLM_API_KEY", "ASSEMBLYAI_API_KEY", "DEEPGRAM_API_KEY", "HF_TOKEN"):
+    os.environ.pop(_k, None)
+
 tmp = Path(tempfile.mkdtemp())
 os.environ["VOICENOTE_CONFIG"] = str(tmp / "cfg.json")
 (tmp / "cfg.json").write_text(json.dumps({"output_dir": str(tmp/"out"), "db_path": str(tmp/"db.sqlite"),
-                                          "learning_dir": str(tmp/"learning"), "upload_dir": str(tmp/"uploads")}))
+                                          "learning_dir": str(tmp/"learning"), "upload_dir": str(tmp/"uploads"),
+                                          "llm_api_key": "", "llm_tidy": False, "llm_proofread": False}))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from voicenote import pipeline, backends, cli, transcript as T
@@ -161,8 +168,9 @@ from voicenote import store, learning
 r = store.rename_speaker(cfg, d4.name, "S2", "Priya")
 assert r["voiceprint_saved"] and T.load(d4)["speakers"]["S2"]["confirmed"]
 assert ("Priya", ) in [(n,) for n, _, _ in VoiceDB(cfg["db_path"]).people()]
+uid = T.load(d4)["utterances"][0]["id"]    # 按句子编号修改，不是按位置
 for i in range(2):
-    store.edit_utterance(cfg, d4.name, 0, f"hello from Glenn {i}")   # 随便改一下
-store.edit_utterance(cfg, d4.name, 0, "hello from Glenn 你好")
-assert T.load(d4)["rev"] >= 3 and learning.snapshot(cfg)["stats"]["text_edit"] >= 3
+    store.edit_utterance(cfg, d4.name, uid, f"hello from Glenn {i}")   # 随便改一下
+store.edit_utterance(cfg, d4.name, uid, "hello from Glenn 你好")
+assert not cfg.get("llm_api_key") and T.load(d4)["rev"] >= 3 and learning.snapshot(cfg)["stats"]["text_edit"] >= 3
 print("ALL TESTS PASSED (part 2)")

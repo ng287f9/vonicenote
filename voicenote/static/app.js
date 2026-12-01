@@ -21,7 +21,7 @@ function el(tag, props, ...kids) {
 
 const S = {
   recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
-  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null,
+  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
 };
 
 // ------------------------------------------------------------------ 工具
@@ -33,7 +33,7 @@ async function api(method, url, body, raw) {
   const text = await r.text();
   let data = null;
   try { data = JSON.parse(text); } catch (_) { /* 不是 JSON（比如 md 文本） */ }
-  if (!r.ok) { const err = new Error((data && data.error) || text || r.statusText); err.data = data; throw err; }
+  if (!r.ok) { const err = new Error((data && data.error) || text || r.statusText); err.data = data; err.stale = !!(data && data.stale); throw err; }
   return data !== null ? data : text;
 }
 
@@ -59,6 +59,37 @@ const fmtSize = b => b > 1048576 ? `${(b / 1048576).toFixed(1)} MB` : `${Math.ma
 const spkNum = id => parseInt(String(id).replace(/\D/g, ""), 10) || 0;
 const colorOf = id => PALETTE[spkNum(id) % PALETTE.length];
 const speakerIds = () => Object.keys(S.cur.speakers).sort((a, b) => spkNum(a) - spkNum(b));
+
+// 页面上看到的和服务器上的对不上（别处改过、AI 核对改过断句……）：重新载入这份转写稿，别硬改
+async function reloadCurrent() {
+  const res = await api("GET", `/api/transcripts/${enc(S.cur.id)}`);
+  S.cur = res.data; S.notes = res.notes;
+  rerenderUtterances([]);
+}
+
+async function fail(e, typed) {
+  if (!e.stale) { toast(e.message, true); return; }
+  try { await reloadCurrent(); } catch (_) { /* 忽略 */ }
+  toast(e.message + (typed ? `（你输入的是：「${typed}」，可以复制后重新改）` : ""), true);
+}
+
+// 很慢的操作（AI 核对、识别声纹……）进行期间，转写区设为只读：这期间服务器会改句子，边改边存会对不上
+function setLocked(on, msg) {
+  S.locked = on;
+  const v = $("#viewer");
+  v.classList.toggle("locked", on);
+  $("#lock-banner").textContent = on ? msg : "";
+  $("#lock-banner").hidden = !on;
+  for (const t of document.querySelectorAll("#utts .txt")) t.contentEditable = on ? "false" : "true";
+  if (on && document.activeElement && document.activeElement.isContentEditable) document.activeElement.blur();
+}
+
+async function withLock(msg, fn) {
+  if (document.activeElement && document.activeElement.isContentEditable) document.activeElement.blur();
+  await S.pending;
+  setLocked(true, msg);
+  try { return await fn(); } finally { setLocked(false); }
+}
 
 async function busy(btn, label, fn) {
   const old = btn.textContent;
@@ -291,21 +322,22 @@ async function splitAt(i, node) {
   if (!left || !right) { toast("光标在句首或句尾，没法拆分；请放在句子中间", true); return; }
   node.dataset.skip = "1";   // 页面马上重画，这个输入框不要再触发“保存”
   try {
-    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/split`, { left, right });
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/split`,
+      { left, right, expect: node.dataset.orig ?? S.cur.utterances[i].text });
     S.cur = res.data;
     rerenderUtterances([i, i + 1]);
     toast("已拆成两句（断点的时间是估算的，可点播放核对）");
-  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+  } catch (e) { node.dataset.skip = ""; await fail(e); }
 }
 
 async function deleteUtt(i, node) {
   node.dataset.skip = "1";
   try {
-    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/delete`);
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/delete`);
     S.cur = res.data;
     rerenderUtterances([Math.max(0, res.index - 1)]);
     toast("已删除这一句", false, { label: "撤销", fn: () => stepHistory("undo") });
-  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+  } catch (e) { node.dataset.skip = ""; await fail(e); }
 }
 
 async function mergePrev(i, node) {
@@ -317,11 +349,11 @@ async function mergePrev(i, node) {
   if (typed && typed !== (node.dataset.orig ?? us[i].text)) await saveText(i, node);   // 先保存还没保存的修改
   node.dataset.skip = "1";
   try {
-    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/merge`);
+    const res = await api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[i].id}/merge`, { prev: S.cur.utterances[i - 1].id });
     S.cur = res.data;
     rerenderUtterances([res.index]);
     toast("已并入上一句");
-  } catch (e) { node.dataset.skip = ""; toast(e.message, true); }
+  } catch (e) { node.dataset.skip = ""; await fail(e); }
 }
 
 // 一句话可以同时有几个标签：已校对（人工点过 / 改过）、AI 核对（大模型核对或整理过）、已自动修正（按你以前的修改自动改的）
@@ -348,7 +380,7 @@ function smarkNode(u) {
 
 function utterRow(u, i) {
   const s = S.cur.speakers[u.speaker] || { display: u.speaker };
-  const txt = el("div", { class: "txt", contenteditable: "true", spellcheck: "false", "data-i": i, text: u.text });
+  const txt = el("div", { class: "txt", contenteditable: S.locked ? "false" : "true", spellcheck: "false", "data-i": i, text: u.text });
   txt.addEventListener("focus", () => {
     txt.dataset.orig = txt.textContent;
     markProofread(i);   // 人工点了这句文字：不管改不改，都算校对过
@@ -400,16 +432,17 @@ function markProofread(i) {
   if (!u || u.proofread || u.edited) return;
   u.proofread = true;
   updateMark(i);
-  api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}/proofread`, {}).catch(() => { /* 只是个标记，失败了下次点还会再记 */ });
+  api("POST", `/api/transcripts/${enc(S.cur.id)}/utterance/${u.id}/proofread`, {}).catch(() => { /* 只是个标记，失败了下次点还会再记 */ });
 }
 
 async function saveText(i, node) {
+  const uid = S.cur.utterances[i].id;      // 按句子编号定位，不按第几句（页面过期时按位置会改到别的句子）
   const orig = node.dataset.orig ?? S.cur.utterances[i].text;
   const text = node.textContent.replace(/\s+/g, " ").trim();
   if (text === orig) { node.textContent = orig; return; }
   if (!text) { node.textContent = orig; toast("文字不能为空", true); return; }
   try {
-    const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${i}`, { text });
+    const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${uid}`, { text, expect: orig });
     S.cur = res.data;
     node.dataset.orig = text;
     node.textContent = text;
@@ -419,7 +452,7 @@ async function saveText(i, node) {
     updateNoteStale();
     toast(res.rejected_fix ? "已保存。记下了：大模型这样改不对，以后不再这样改" : res.learned.length ? "已保存，已记住：" + res.learned.join("；") : "已保存");
     refreshTranscripts();
-  } catch (e) { node.textContent = orig; toast(e.message, true); }
+  } catch (e) { node.textContent = orig; await fail(e, text); }
 }
 
 // ------------------------------------------------------------------ 修改说话人
@@ -439,7 +472,7 @@ function openPopover(anchor, ctx) {
     const one = ctx.index !== undefined && scopeOne.checked;
     try {
       const res = one
-        ? await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${ctx.index}`, { speaker_name: name })
+        ? await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${S.cur.utterances[ctx.index].id}`, { speaker_name: name })
         : await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/speaker`, { speaker: ctx.speaker, name, merge });
       S.cur = res.data;
       closePopover();
@@ -625,7 +658,7 @@ async function llmReview() {
   if (active && active.isContentEditable) active.blur();
   await S.pending;
   try {
-    const res = await busy($("#btn-review"), "AI 核对中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-review`, {}));
+    const res = await busy($("#btn-review"), "AI 核对中…", () => withLock("AI 核对进行中，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/llm-review`, {})));
     S.cur = res.data;
     rerenderUtterances([]);
     $("#reid-title").textContent = "AI 核对的结果";
@@ -644,7 +677,7 @@ async function llmReview() {
     if (!res.fixes.length && !res.examples.length) box.append(el("p", { class: "muted", text: "没有发现需要改的地方。" }));
     else box.append(el("p", { class: "small muted", text: "改过的句子标「AI 核对」。不对的就改回去，它会记住；不放心可以点右上角“撤销”整批退回。" }));
     $("#dlg-reid").showModal();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { await fail(e); }
 }
 
 // 手工校对前面几句的发言人，再用它们的声纹逐句判断其余句子是谁说的
@@ -668,7 +701,7 @@ async function identifyRest(ev) {
   await S.pending;
   const btn = $("#btn-rest");
   try {
-    const res = await busy(btn, "识别中，请稍候…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/identify-rest`, { upto }));
+    const res = await busy(btn, "识别中，请稍候…", () => withLock("正在逐句识别发言人，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/identify-rest`, { upto })));
     S.cur = res.data;
     rerenderUtterances(res.changes.map(c => c.index));
     $("#reid-title").textContent = "识别结果";
@@ -684,7 +717,7 @@ async function identifyRest(ev) {
       box.append(el("p", { class: "small muted", text: "改过的句子旁边标着 ≈相似度。不放心就点右上角“撤销”，整批退回；对的句子，选一下它的名字就算确认。" }));
     }
     $("#dlg-reid").showModal();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { await fail(e); }
 }
 
 // 用现在校对好的句子重新提取声纹、重新识别说话人：文字和断句不变，已确认的名字不动，可以撤销
@@ -695,7 +728,7 @@ async function reidentify() {
   await S.pending;
   const btn = $("#btn-reid");
   try {
-    const res = await busy(btn, "识别中…", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/reidentify`, {}));
+    const res = await busy(btn, "识别中…", () => withLock("正在重新识别声纹，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/reidentify`, {})));
     S.cur = res.data;
     rerenderUtterances([]);
     const box = $("#reid-body");
@@ -715,7 +748,7 @@ async function reidentify() {
     if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, true);
     $("#reid-title").textContent = "重新识别声纹";
     $("#dlg-reid").showModal();
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { await fail(e); }
 }
 
 function refreshToggles() {
@@ -939,8 +972,8 @@ const SETTINGS_UI = [
   ["llm_model", "text", "大模型名称", ""],
   ["llm_base_url", "text", "接口地址（可选）", "例如 https://api.deepseek.com/v1；留空用官方地址"],
   ["llm_api_key", "secret", "大模型 API key", ""],
-  ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删不改）；需要上面的大模型已配置"],
-  ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录"],
+  ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删语气词和重复，不改别的）；需要上面的大模型已配置。注意：配置了大模型后默认开启，转写完成就会把这份转写稿的文字发给大模型服务；不想自动发送就关掉"],
+  ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录。同样会把转写稿文字和你的修改记录发给大模型服务；不想自动发送就关掉"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
   ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
   ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],

@@ -188,3 +188,33 @@
 3. **H3**：记录 AI 改动前的文字，正确识别“否决”；不从 AI 输出学习。
 4. **M1**：引入只增不减的 `next_id`。
 5. **M4**：把上面的复现写成测试，加 CI。之后再处理 M2、M3、M5、M6 和轻微问题。
+
+---
+
+## 整改情况
+
+整改在分支 `fix/opus-review-remediation`。“怎么验证的”一列里，`test_app_*` 是仓库里留下的测试（`python -m unittest discover -s tests -p "test_app_*.py"`，共 90 项，CI 里自动跑）；“浏览器”指用无头 Chrome + 假的大模型服务跑过的界面操作。
+
+| 编号 | 处理 | 怎么验证的 |
+|---|---|---|
+| H1 | 所有写操作改按句子 `id` 定位；请求带 `expect`（界面上看到的文字）/ `prev`（上一句 id），对不上返回 409 `stale`，界面自动刷新并把你输入的文字显示在提示里。AI 核对、识别其余句子、重新识别声纹期间界面锁定（顶部横幅 + 文字只读），服务器在慢计算回来后也会核对 `rev`。 | `test_app_store`（位置移动后仍改对、过期 `expect` 被拒、合并掉的 id 报过期、拆分 / 合并校验）、`test_app_gui`（409）；浏览器：别处删掉一句后再改仍落在正确的句子，别处改过同一句时不覆盖并刷新，AI 核对期间横幅显示、文字只读，结束后放开 |
+| H2 | 整理只允许删“语气词”（含你常删的词）或紧挨着的重复；“不 / 没 / not”等否定词不会被删，单个否定字的重复也不采用；人工校对过的句子仍在整理范围内，但同样受此限制。去掉了“like”。检查时不再用贪心对齐（`um I mean it works` 这类会误判），并设了状态上限防止超长句子卡住。 | `test_app_tidy`（审查记录里的复现：`我们不不同意` → 拒绝；丢掉否定词、改字、换序均拒绝；语气词和重复接受）；把检查改回旧逻辑后这些测试会失败 |
+| H3 | `llm_fixed` 现在保存 `before / after`；你把 AI 的改动改回去时，识别为“否决”，不再学成错写法，并记入“不要这样改”的例子。 | `test_app_learning`（`DC → DSG → DC` 场景：无 `DSG` 词条、无变体，`rejected` 有记录）；把 `skip_inverse_of` 去掉后测试会失败 |
+| M1 | `next_id` 只增不减，删除 / 合并掉的 id 和别名都不再复用；老转写稿第一次用当时的位置作为 id。 | `test_app_tidy::IdsTest`、`test_app_store`（拆分、撤销后不复用） |
+| M2 | 每份转写稿一把锁，慢计算在锁外做，提交时再核对。 | `test_app_store::test_other_transcript_not_blocked_during_slow_review`（一份在 AI 核对时，别的稿子和同一份的普通修改都不被卡住） |
+| M3 | OpenAI 兼容接口发送 `max_tokens`（接口要求时改用 `max_completion_tokens` 重试）；输出被截断识别为 `LLMTruncated`，整理分块缩小到 1200 字，被截断或 JSON 不合法时把这一块对半拆开重问。 | `test_app_llm`、`test_app_tidy::RunTest`（用假服务）。**没有用真实的 OpenAI / Anthropic 接口试过** |
+| M4 | 新增 `tests/test_app_*.py`（只用标准库）和 `.github/workflows/tests.yml`；`tests/test_core.py` 清掉环境里的 API key 并关闭大模型步骤，改用句子 id。 | 90 项测试在本地通过。**CI 本身还没有跑过**（要合并或推送后才会触发）；**`test_core.py` 需要 numpy + ffmpeg，沙箱里跑不了，改动只做了语法检查** |
+| M5 | 没有改默认值（配置了 key 后，整理和核对仍默认开启），但在 README 新增“隐私”一节、设置页两项的说明里都写明会把转写稿文字发给大模型，以及怎么关。 | 文字改动，无自动化验证。如果你希望默认关闭，是一行配置的事，请告诉我 |
+| M6 | `list_transcripts` 按文件修改时间缓存，只重新解析改过的稿子；学习记录从文件尾部读，`corrections.jsonl` 超过 5MB 自动滚动。 | `test_app_store::ListCacheTest`、`test_app_learning::LogTest`。没有做大数据量的压测 |
+| L1 | `rule_action` 对未知操作 / 不存在的词条抛 `ValueError`（接口返回 400）。 | `test_app_learning`、`test_app_gui` |
+| L2 | 撤销记录里带上 `embeddings.npz`，撤销 / 重做时放回；说话人合并后，声纹库里被并掉那位的行改记到留下的那位名下。 | `test_app_store::HistoryFilesTest`、`test_app_voicedb`（SQLite 部分）。**重新识别声纹的完整流程（需要 numpy / 真实声纹）没有运行过** |
+| L3 | `H.status` 放进锁内；打开时自动合并同名说话人的行为保留，写入学习记录，并把声纹库的行一起改记。 | 代码阅读 + `test_app_store` 间接覆盖 |
+| L4 | 任务列表只清理最旧的“已完成 / 失败”任务，排队和运行中的永远保留。 | `test_app_jobs` |
+| L5 | `save_config` 和学习记录的读-改-写加了跨进程文件锁。 | `test_app_jobs::ConfigTest`、`test_app_learning::test_concurrent_writers…`（多线程；跨进程的 `flock` 本身没有单独测） |
+| L6 | 过时的注释已改。 | — |
+| L7 | 撤销只在句子 / 说话人内容真的变了时才让 `rev` 加 1；改录音名称前先补好句子 id，使撤销改名不再被当成内容变化。（写测试时发现这一条原来的修法还不够。） | `test_app_store::test_title_undo_does_not_bump_rev` |
+| L8 | `merge_fragments` 的“孤岛”规则不再把“嗯 / 对 / OK”这类附和并进别人的话。 | `test_app_tidy::FragmentTest` |
+
+**整改中顺带发现并修掉的**：横幅最初放在转写区下方，转写很长时看不到，已移到固定在顶部的标题栏里。
+
+**仍然没有验证的**：真实的转写（Whisper / pyannote / AssemblyAI / Deepgram）、声纹提取与识别、真实大模型的输出质量；`tests/test_core.py`；Python 3.10（沙箱只有 3.11，CI 矩阵里包含 3.10）。

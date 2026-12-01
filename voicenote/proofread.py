@@ -4,7 +4,8 @@
 你每次改正都会被记下来（learning.py）；核对时把这些记录——术语、它们曾被听成什么样、最近的修改例子、
 你否决过的改法——一起交给大模型，让它按同样的规律去修正新的转写，并且举一反三。
 
-大模型只准“修正识别错误”：改动必须很小（程序会检查），你亲手改过的句子不碰，每处改动都标出来、能撤销。
+大模型只准“修正识别错误”：改动必须很小（程序会检查），每处改动都标出来、能撤销。
+你人工校对过的句子也在范围内；你把它的改动改回去，会被记成“不要这样改”（见 store.edit_utterance）。
 """
 import difflib
 import json
@@ -64,7 +65,7 @@ def _chunks(lines: list) -> list:
 
 def run(cfg, utts: list, name_of=None, skip=None, progress=None) -> list:
     """核对一份转写稿，返回 [{"index","id","before","after","reason"}]（只是建议，还没有写进转写稿）。
-    skip(u) 为真的句子不核对（比如你亲手改过的）。没有学习记录时返回 []。"""
+    skip(u) 为真的句子不核对。没有学习记录时返回 []。"""
     ctx = learning.proofread_context(cfg)
     if not ctx:
         return []
@@ -111,7 +112,7 @@ def apply(utts: list, fixes: list) -> int:
             continue
         u.setdefault("asr", f["before"])
         u["text"] = f["after"]
-        u["llm_fixed"] = {"reason": f["reason"]}
+        u["llm_fixed"] = {"reason": f["reason"], "before": f["before"], "after": f["after"]}   # 改动前后的句子，用来判断你是不是把它改回去了
         u.pop("auto_fixed", None)
         n += 1
     return n

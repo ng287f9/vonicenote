@@ -66,6 +66,7 @@ a { color: var(--accent); }
 .badge { font-size: 10.5px; padding: 0 6px; border-radius: 99px; border: 1px solid var(--line); margin-left: 4px; }
 .badge.new { color: var(--accent); border-color: var(--accent); }
 .badge.edited { color: var(--ok); border-color: var(--ok); }
+.badge.busy { color: var(--accent); border-color: var(--accent); }
 .job { border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12.5px; }
 .job.failed { border-color: var(--danger); }
 .job .err { color: var(--danger); word-break: break-word; }

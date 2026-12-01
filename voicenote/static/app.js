@@ -22,6 +22,7 @@ function el(tag, props, ...kids) {
 const S = {
   recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
+  ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
 };
 
 // ------------------------------------------------------------------ 工具
@@ -117,28 +118,59 @@ async function reloadCurrent() {
   rerenderUtterances([]);
 }
 
+// 慢事失败了：还在看这一份，按原来的方式处理（页面过期就刷新）；已经切走了，只报错，不动你正在看的录音
+async function opFailed(e, title, tid) {
+  if (S.cur && S.cur.id === tid) { await fail(e); return; }
+  showError(e, `「${title}」`);
+}
+
 async function fail(e, typed) {
   if (!e.stale) { showError(e); return; }
   try { await reloadCurrent(); } catch (_) { /* 忽略 */ }
   showError(e, "", typed ? `（你输入的是：「${typed}」，可以复制后重新改）` : "");
 }
 
-// 很慢的操作（AI 核对、识别声纹……）进行期间，转写区设为只读：这期间服务器会改句子，边改边存会对不上
-function setLocked(on, msg) {
+// 很慢的操作（AI 核对、识别声纹……）进行期间，**这一份**转写稿只读：这期间服务器会改它的句子，边改边存会对不上。
+// 只锁正在处理的那一份（S.ops 按转写稿 id 记）：切到别的录音照常校对，切回来又是只读，做完自动放开。
+const OP_BUTTONS = { review: "#btn-review", rest: "#btn-rest", reid: "#btn-reid" };
+const OP_IDLE = { review: "AI 核对", rest: "识别其余句子", reid: "重新识别声纹" };
+
+function curOp() { return S.cur ? S.ops[S.cur.id] : null; }
+
+function applyLock() {
+  const op = curOp();
+  const on = !!op;
   S.locked = on;
-  const v = $("#viewer");
-  v.classList.toggle("locked", on);
-  $("#lock-banner").textContent = on ? msg : "";
+  $("#viewer").classList.toggle("locked", on);
+  $("#lock-banner").textContent = on ? (op.banner || op.msg) : "";
   $("#lock-banner").hidden = !on;
   for (const t of document.querySelectorAll("#utts .txt")) t.contentEditable = on ? "false" : "true";
-  if (on && document.activeElement && document.activeElement.isContentEditable) document.activeElement.blur();
+  if (on && document.activeElement && document.activeElement.isContentEditable && document.activeElement.closest("#utts")) document.activeElement.blur();
+  for (const [kind, sel] of Object.entries(OP_BUTTONS)) {   // 同一份稿子一次只做一件慢事；别的稿子的按钮照常可点
+    const b = $(sel);
+    if (!b) continue;
+    b.disabled = on;
+    b.textContent = on && op.kind === kind ? (op.label || "处理中…") : OP_IDLE[kind];
+  }
+  renderDone();
 }
 
-async function withLock(msg, fn) {
+// 在转写稿 tid 上做一件慢事。返回 fn 的结果；做完时如果你已经切到别的录音，结果不会覆盖你正在看的内容
+async function withLock(kind, msg, label, fn) {
   if (document.activeElement && document.activeElement.isContentEditable) document.activeElement.blur();
   await S.pending;
-  setLocked(true, msg);
-  try { return await fn(); } finally { setLocked(false); }
+  const tid = S.cur.id, title = S.cur.title;
+  if (S.ops[tid]) throw new Error("这份转写稿正在处理中，请等它做完");
+  S.ops[tid] = { kind, msg, label, title };
+  applyLock();
+  try { return await fn(tid); } finally { delete S.ops[tid]; applyLock(); }
+}
+
+// 慢事做完了：还在看这一份，就直接显示结果；已经切到别的录音，就提示一下，点「查看」再打开
+async function deliver(tid, title, what, show) {
+  if (S.cur && S.cur.id === tid) { show(); return; }
+  refreshTranscripts();
+  toast(`「${title}」的${what}已经完成`, "", { label: "查看", fn: async () => { await openTranscript(tid); if (S.cur && S.cur.id === tid) show(); } });
 }
 
 async function busy(btn, label, fn) {
@@ -200,7 +232,8 @@ function renderDone() {
   for (const t of items) {
     const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : ""), onclick: () => openTranscript(t.id) },
       el("div", { class: "body" },
-        el("div", { class: "t" }, t.title, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null),
+        el("div", { class: "t" }, t.title, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
+          S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null),
         el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
         el("div", { class: "m", text: t.speakers.join("、") })));
     box.append(row);
@@ -301,6 +334,7 @@ function renderViewer() {
   renderUtterances();
   renderMe();
   renderNoteButtons();
+  applyLock();   // 这一份正在做 AI 核对等慢事：只读；没有：可以编辑
   for (const kind of KINDS) panelEl(kind).hidden = true;
   setUttsCollapsed(false);
 }
@@ -440,7 +474,7 @@ function smarkNode(u) {
 
 function utterRow(u, i) {
   const s = S.cur.speakers[u.speaker] || { display: u.speaker };
-  const txt = el("div", { class: "txt", contenteditable: S.locked ? "false" : "true", spellcheck: "false", "data-i": i, text: u.text });
+  const txt = el("div", { class: "txt", contenteditable: curOp() ? "false" : "true", spellcheck: "false", "data-i": i, text: u.text });
   txt.addEventListener("focus", () => {
     txt.dataset.orig = txt.textContent;
     markProofread(i);   // 人工点了这句文字：不管改不改，都算校对过
@@ -717,22 +751,29 @@ async function llmReview() {
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
+  const title = S.cur.title, tid0 = S.cur.id;
   try {
-    const tid = S.cur.id;
-    const res = await busy($("#btn-review"), "AI 核对中…", () => withLock("AI 核对进行中，暂时不能编辑（做完会自动放开）", async () => {
+    const res = await withLock("review", "AI 核对进行中，这份录音暂时不能编辑（做完会自动放开；可以先去校对别的录音）", "AI 核对中…", async tid => {
       // 每 1.5 秒看一下进度：做到第几块、用了多久（带思考的模型每块要几十秒，没有进度会以为卡住了）
       const timer = setInterval(async () => {
         try {
           const p = await api("GET", `/api/transcripts/${enc(tid)}/llm-review/progress`);
-          if (!p.running || !S.locked) return;
+          const op = S.ops[tid];
+          if (!p.running || !op) return;
           const pct = p.total ? `，${Math.round(p.done / p.total * 100)}%` : "";
           const left = p.total && p.done ? `，预计还要 ${fmtSecs(p.elapsed / p.done * (p.total - p.done))}` : "";
-          $("#lock-banner").textContent = `AI 核对进行中（${p.model}）：${p.msg}${pct}，已用 ${fmtSecs(p.elapsed)}${left}。暂时不能编辑，做完会自动放开`;
-          $("#btn-review").textContent = p.total ? `AI 核对中 ${p.done}/${p.total}…` : "AI 核对中…";
+          op.banner = `AI 核对进行中（${p.model}）：${p.msg}${pct}，已用 ${fmtSecs(p.elapsed)}${left}。这份录音暂时不能编辑，做完会自动放开；可以先去校对别的录音`;
+          op.label = p.total ? `AI 核对中 ${p.done}/${p.total}…` : "AI 核对中…";
+          if (S.cur && S.cur.id === tid) applyLock(); else renderDone();
         } catch (_) { /* 只是进度，读不到就算了 */ }
       }, 1500);
-      try { return await api("POST", `/api/transcripts/${enc(tid)}/llm-review`, {}); } finally { clearInterval(timer); }
-    }));
+      try { return { tid, data: await api("POST", `/api/transcripts/${enc(tid)}/llm-review`, {}) }; } finally { clearInterval(timer); }
+    });
+    await deliver(res.tid, title, "AI 核对", () => showReviewResult(res.data));
+  } catch (e) { await opFailed(e, title, tid0); }
+}
+
+function showReviewResult(res) {
     S.cur = res.data;
     rerenderUtterances([]);
     $("#reid-title").textContent = "AI 核对的结果";
@@ -760,7 +801,6 @@ async function llmReview() {
     if (!res.fixes.length && !res.examples.length && !res.skipped) box.append(el("p", { class: "muted", text: "没有发现需要改的地方。" }));
     else box.append(el("p", { class: "small muted", text: "改过的句子标「AI 核对」。不对的就改回去，它会记住；不放心可以点右上角“撤销”整批退回。" }));
     $("#dlg-reid").showModal();
-  } catch (e) { await fail(e); }
 }
 
 // 手工校对前面几句的发言人，再用它们的声纹逐句判断其余句子是谁说的
@@ -782,9 +822,15 @@ async function identifyRest(ev) {
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
-  const btn = $("#btn-rest");
+  const title = S.cur.title, tid0 = S.cur.id;
   try {
-    const res = await busy(btn, "识别中，请稍候…", () => withLock("正在逐句识别发言人，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/identify-rest`, { upto })));
+    const out = await withLock("rest", "正在逐句识别发言人，这份录音暂时不能编辑（做完会自动放开；可以先去校对别的录音）", "识别中，请稍候…",
+      async tid => ({ tid, data: await api("POST", `/api/transcripts/${enc(tid)}/identify-rest`, { upto }) }));
+    await deliver(out.tid, title, "识别其余句子", () => showRestResult(out.data));
+  } catch (e) { await opFailed(e, title, tid0); }
+}
+
+function showRestResult(res) {
     S.cur = res.data;
     rerenderUtterances(res.changes.map(c => c.index));
     $("#reid-title").textContent = "识别结果";
@@ -800,7 +846,6 @@ async function identifyRest(ev) {
       box.append(el("p", { class: "small muted", text: "改过的句子旁边标着 ≈相似度。不放心就点右上角“撤销”，整批退回；对的句子，选一下它的名字就算确认。" }));
     }
     $("#dlg-reid").showModal();
-  } catch (e) { await fail(e); }
 }
 
 // 用现在校对好的句子重新提取声纹、重新识别说话人：文字和断句不变，已确认的名字不动，可以撤销
@@ -809,9 +854,15 @@ async function reidentify() {
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
-  const btn = $("#btn-reid");
+  const title = S.cur.title, tid0 = S.cur.id;
   try {
-    const res = await busy(btn, "识别中…", () => withLock("正在重新识别声纹，暂时不能编辑（做完会自动放开）", () => api("POST", `/api/transcripts/${enc(S.cur.id)}/reidentify`, {})));
+    const out = await withLock("reid", "正在重新识别声纹，这份录音暂时不能编辑（做完会自动放开；可以先去校对别的录音）", "识别中…",
+      async tid => ({ tid, data: await api("POST", `/api/transcripts/${enc(tid)}/reidentify`, {}) }));
+    await deliver(out.tid, title, "重新识别声纹", () => showReidResult(out.data));
+  } catch (e) { await opFailed(e, title, tid0); }
+}
+
+function showReidResult(res) {
     S.cur = res.data;
     rerenderUtterances([]);
     const box = $("#reid-body");
@@ -831,7 +882,6 @@ async function reidentify() {
     if (weak.length) toast(`有 ${weak.length} 位已确认的名字和声纹对不上，详见弹窗`, "warn");
     $("#reid-title").textContent = "重新识别声纹";
     $("#dlg-reid").showModal();
-  } catch (e) { await fail(e); }
 }
 
 function refreshToggles() {
@@ -897,7 +947,8 @@ async function showNote(kind, force, opts = { autoCollapse: true }) {
   const lang = $("#notes-lang").value;
   const key = noteKey(kind, lang);
   const btn = $(`#btn-${kind}`);
-  const base = `/api/transcripts/${enc(S.cur.id)}`;
+  const tid = S.cur.id, title = S.cur.title;
+  const base = `/api/transcripts/${enc(tid)}`;
   const me = $("#me").value;
   if (kind === "coach" && !me && (force || !S.notes.coach)) { toast("请先在“分析谁的发言”里选择一位说话人", "warn"); return; }
   try {
@@ -908,16 +959,21 @@ async function showNote(kind, force, opts = { autoCollapse: true }) {
       const body = kind === "summary" ? { language: lang } : { me };
       note = await busy(btn, "生成中，请稍候…", async () => {
         const res = await api("POST", `${base}/${kind}`, body);
-        S.notes = res.notes;
+        if (S.cur && S.cur.id === tid) S.notes = res.notes;
         if (kind === "coach") S.selfName = me;
         return res;
       });
+    }
+    if (!S.cur || S.cur.id !== tid) {   // 生成期间切到了别的录音：不要把结果放到正在看的这一份里
+      const what = kind === "summary" ? "会议摘要" : "教练";
+      toast(`「${title}」的${what}已经生成`, "", { label: "查看", fn: async () => { await openTranscript(tid); if (S.cur && S.cur.id === tid) showNote(kind, false); } });
+      return;
     }
     S.panels[kind] = { lang, me: kind === "coach" ? (S.notes.coach?.speaker || me) : "", md: note.markdown, refs: note.refs || {}, collapsed: false };
     renderPanel(kind);
     if (opts.autoCollapse) setUttsCollapsed(true);   // 从下面的按钮生成 / 打开时，转录校对自动收起，腾出页面
     scrollToBlock(panelEl(kind));
-  } catch (e) { showError(e); }
+  } catch (e) { showError(e, S.cur && S.cur.id === tid ? "" : `「${title}」`); }
 }
 
 // ---- 圆圈数字（引用）：①–⑳ ㉑–㉟ ㊱–㊿，更大的写成 ⟨51⟩

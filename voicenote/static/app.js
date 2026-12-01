@@ -1129,6 +1129,36 @@ async function toggleTask(box) {
   } finally { box.disabled = false; }
 }
 
+// ---- 转录文字：复制为 Markdown / 下载 .md（导出的是服务器上现在保存着的内容，所以先把正在输入的字存好）
+const exportUrl = (tid, download) => `/api/transcripts/${enc(tid)}/export?${download ? "download=1&" : ""}timestamps=${$("#export-ts").checked ? 1 : 0}`;
+
+async function settleEdits() {
+  const a = document.activeElement;
+  if (a && a.isContentEditable && a.closest("#utts")) a.blur();   // 正在改的那一句，失去焦点时会自动保存
+  await S.pending;
+}
+
+async function copyTranscript() {
+  await settleEdits();
+  const tid = S.cur.id;
+  try {
+    const text = await api("GET", exportUrl(tid, false));
+    await navigator.clipboard.writeText(text);
+    toast(`已复制转录文字（Markdown，${S.cur.utterances.length} 句）`);
+  } catch (e) {
+    if (e instanceof Error && e.status) showError(e);
+    else toast("浏览器不允许复制，请用“下载 .md”", "warn");
+  }
+}
+
+async function saveTranscript() {
+  await settleEdits();
+  const a = el("a", { href: exportUrl(S.cur.id, true), download: "" });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+
 async function copyNote(kind) {
   const p = S.panels[kind];
   if (!p) return;
@@ -1370,6 +1400,10 @@ function init() {
   });
   $("#btn-summary").addEventListener("click", () => showNote("summary", false));
   $("#btn-coach").addEventListener("click", () => showNote("coach", false));
+  $("#btn-copy-md").addEventListener("click", copyTranscript);
+  $("#btn-save-md").addEventListener("click", saveTranscript);
+  $("#export-ts").checked = localStorage.getItem("voicenote.export.ts") !== "0";
+  $("#export-ts").addEventListener("change", () => localStorage.setItem("voicenote.export.ts", $("#export-ts").checked ? "1" : "0"));
   $("#notes-lang").addEventListener("change", renderNoteButtons);
   $("#tg-utts").addEventListener("click", () => onToggle("utts"));
   $("#btn-reid").addEventListener("click", reidentify);

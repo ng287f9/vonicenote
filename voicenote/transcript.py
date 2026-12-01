@@ -375,6 +375,21 @@ def render_md(data: dict) -> str:
     return "\n".join(lines)
 
 
+def export_md(data: dict, timestamps: bool = True) -> str:
+    """给人看、可以分享的 Markdown：标题、日期 / 参与者 / 时长，然后一句一行（说话人、时间、文字）。
+    和 transcript.md 不同：不含本机文件路径、转写引擎这些内部信息；说话人用你改过的名字。"""
+    names = [display_name(data, s) for s in sorted(data["speakers"], key=speaker_order)]
+    when = str(data.get("recorded") or data.get("created") or "").replace("T", " ")[:16]
+    meta = [m for m in (when, "参与者：" + "、".join(names) if names else "", "时长：" + fmt_ts(data.get("duration", 0))) if m]
+    lines = [f"# {data.get('title') or Path(data.get('source', '录音')).stem}", ""]
+    if meta:
+        lines += ["> " + " · ".join(meta), ""]
+    for u in data["utterances"]:
+        stamp = f"[{fmt_ts(u['start'])}] " if timestamps else ""
+        lines += [f"**{stamp}{display_name(data, u['speaker'])}：** {u['text']}", ""]
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def render_txt(data: dict) -> str:
     return "\n".join(f"[{fmt_ts(u['start'])}] {display_name(data, u['speaker'])}: {u['text']}"
                      for u in data["utterances"]) + "\n"

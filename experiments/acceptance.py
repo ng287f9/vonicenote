@@ -39,9 +39,10 @@ print("== C8 故意制造错误")
 row = m.lookup(rid("VN测试B")); m.steps = []; m.select(row); m._key("down")
 try: m.verify_selected(row); print("  ① 没有发现选歪！✘")
 except mc.MemosError as e: print("  ① 发现选歪并中止：", e)
-# ② 别的程序在最前面：读界面必须中止
+# ② 别的程序在最前面：脚本会先把语音备忘录调回前台再动手（Firefox / Excel 会自己抢前台），所以这里不再中止；
+#    “调了仍不在最前面就中止”由 tests/test_app_memos.py 里的假执行器覆盖，真机上没法稳定制造
 subprocess.run(["osascript", "-e", 'tell application "Finder" to activate'], check=True); time.sleep(1)
-st, f = m.run("focus"); print("  ② Finder 在最前面时读界面：", st, f)
+st, f = m.run("focus"); print("  ② Finder 在最前面时读界面（先调回前台）：", st, f)
 st, f = m.run("key", 126); print("  ② 按键：", st, f)
 m.run("activate")
 assert state() == before; print("  全部验收完，数据库回到原样 ✔")

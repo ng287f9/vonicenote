@@ -223,6 +223,27 @@ class DeleteTest(MemosCase):
         self.assertEqual(self.clicks("删除"), [])
         self.assertTrue(all(r[3] is None for r in self.app.state()))
 
+    def test_selection_is_retried_when_a_key_press_is_lost(self):
+        """某次按键丢了（别的程序抢走前台的瞬间），选中偏了一行：还没写任何东西，重试一次就对了"""
+        orig, state = self.app.__call__, {"drop": 1}
+
+        def flaky(name, *args, **kw):
+            if name == "key" and int(args[0]) == 125 and state["drop"]:
+                state["drop"] -= 1
+                return "OK", []   # 这次 ↓ 丢了
+            return orig(name, *args, **kw)
+        m = mc.Memos(self.cfg, executor=flaky, sleep=lambda s: None, memo_dir=self.tmp / "memos", system="Darwin")
+        m.delete(self.rid("VN测试A"))
+        self.assertEqual([r[1] for r in self.app.state() if r[3] is not None], ["VN测试A"])
+        self.assertEqual(len(self.clicks("删除")), 1)
+
+    def test_selection_gives_up_after_three_tries_without_writing(self):
+        self.app.focus_offset = 1
+        with self.assertRaises(mc.MemosError):
+            self.m.delete(self.rid("VN测试B"))
+        self.assertEqual(self.app.keys.count(126), 3 * (len(ROWS) + 2))
+        self.assertEqual(self.clicks("删除"), [])
+
     def test_other_row_also_changed_is_undone(self):
         self.app.misbehave = "other_too"
         before = self.app.state()
@@ -390,6 +411,81 @@ class RenameTest(MemosCase):
             m.rename(self.rid("VN测试A"), "x")
         self.assertIn("找不到", str(cm.exception))
         self.assertIn("复制", str(cm.exception))
+
+
+class TitleSyncTest(MemosCase):
+    """已转录的录音改标题：同步改「语音备忘录」里的名称。原录音不在了就静默跳过"""
+
+    def setUp(self):
+        super().setUp()
+        self.srv = gui.make_server(0)
+        self.srv.daemon_threads = False
+        self.port = self.srv.server_address[1]
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        # 让 gui 里新建的 Memos 用假的语音备忘录
+        self._orig_init = mc.Memos.__init__
+        app, tmp = self.app, self.tmp
+
+        def init(me, cfg, executor=None, sleep=None, memo_dir=None, system=None):
+            self._orig_init(me, cfg, executor=app, sleep=lambda s: None, memo_dir=tmp / "memos", system="Darwin")
+        mc.Memos.__init__ = init
+
+    def tearDown(self):
+        mc.Memos.__init__ = self._orig_init
+        self.srv.shutdown()
+        self.srv.server_close()
+        super().tearDown()
+
+    def patch_title(self, tid, title):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        c.request("PATCH", f"/api/transcripts/{tid}/title", body=json.dumps({"title": title}),
+                  headers={"Host": f"127.0.0.1:{self.port}", "X-Requested-With": "voicenote", "Content-Type": "application/json"})
+        r = c.getresponse()
+        data = json.loads(r.read())
+        c.close()
+        return r.status, data
+
+    def make_for(self, memo_title):
+        rid = self.rid(memo_title)
+        self.make("tr1", ["你好"], rec_id=rid)
+        return rid
+
+    def test_rename_transcript_also_renames_voice_memo(self):
+        self.make_for("VN测试B")
+        st, data = self.patch_title("tr1", "项目周会")
+        self.assertEqual(st, 200)
+        self.assertEqual(data["data"]["title"], "项目周会")
+        self.assertEqual(data["memos"], {"ok": True})
+        self.assertIn("项目周会", [r[1] for r in self.app.state()])
+        self.assertNotIn("VN测试B", [r[1] for r in self.app.state()])
+
+    def test_recording_already_deleted_is_skipped_silently(self):
+        rid = self.make_for("VN测试B")
+        self.m.delete(rid)   # 原录音进了「最近删除」
+        keys_before = len(self.app.keys)
+        st, data = self.patch_title("tr1", "项目周会")
+        self.assertEqual(st, 200)
+        self.assertEqual(data["data"]["title"], "项目周会")   # VoiceNote 里照常改名
+        self.assertTrue(data["memos"]["ok"])
+        self.assertIn("skipped", data["memos"])
+        self.assertEqual(len(self.app.keys), keys_before)    # 没有去按任何键
+
+    def test_sync_off_does_not_touch_voice_memos(self):
+        self.write_config(memos_control_enabled=True, memos_sync_title=False)
+        self.make_for("VN测试B")
+        st, data = self.patch_title("tr1", "项目周会")
+        self.assertEqual(st, 200)
+        self.assertNotIn("memos", data)
+        self.assertEqual(self.app.keys, [])
+
+    def test_sync_failure_is_reported_but_rename_stays(self):
+        self.make_for("VN测试B")
+        self.app.field_title_override = "别的录音"   # 输入框里的标题对不上：取消，没改名
+        st, data = self.patch_title("tr1", "项目周会")
+        self.assertEqual(st, 200)
+        self.assertEqual(data["data"]["title"], "项目周会")
+        self.assertFalse(data["memos"]["ok"])
+        self.assertIn("VN测试B", [r[1] for r in self.app.state()])
 
 
 class StaticSafetyTest(unittest.TestCase):

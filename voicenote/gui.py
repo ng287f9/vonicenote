@@ -502,6 +502,8 @@ class Handler(BaseHTTPRequestHandler):
             m.rename(rec_id, title)
             activity.log(cfg, "语音备忘录：重命名", f"同步为「{title}」；" + " → ".join(m.steps))
             return {"ok": True}
+        except memos_control.NotInMemos as e:   # 原录音已经不在语音备忘录里：没有可同步的，不算失败
+            return {"ok": True, "skipped": str(e)}
         except memos_control.MemosError as e:
             if str(e).startswith("新名称和现在的一样"):
                 return {"ok": True}

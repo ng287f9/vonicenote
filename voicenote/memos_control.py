@@ -30,8 +30,11 @@ KEYS = {"down": 125, "up": 126, "return": 36, "esc": 53}   # 按键白名单（�
 DEFAULT_MENU = {"file": "文件", "edit": "编辑", "rename": "重新命名", "delete": "删除", "undo": "撤销"}
 POLL_SECONDS, POLL_STEP = 10.0, 0.5
 MAX_TITLE = 200
+SELECT_TRIES = 3
 
 # ---------------------------------------------------------------- AppleScript（常量；变量名一律 x 开头，避开保留字）
+# 每个会读界面 / 按键 / 点菜单的脚本，动手前都先把「语音备忘录」调到最前面（别的程序，比如 Excel，会自己抢回前台），
+# 调了之后仍不在最前面才中止。
 _ACTIVATE = r'''
 tell application id "com.apple.VoiceMemos" to activate
 delay 0.5
@@ -49,11 +52,34 @@ end tell
 
 # 当前焦点元素：被选中的录音行是一个 AXButton，desc =「标题, 时间, …」，value = 时长
 _FOCUS = r'''
+on xFrontName()
+	tell application "System Events"
+		try
+			return name of first process whose frontmost is true
+		end try
+	end tell
+	return "未知"
+end xFrontName
+on xEnsureFront()
+	repeat 6 times
+		tell application id "com.apple.VoiceMemos" to activate
+		delay 0.15
+		tell application "System Events"
+			set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+			if (count of xProcs) > 0 then
+				if frontmost of (item 1 of xProcs) then return true
+			end if
+		end tell
+	end repeat
+	return false
+end xEnsureFront
+
+my xEnsureFront()
 tell application "System Events"
 	set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
 	if (count of xProcs) is 0 then return "ABORT" & (character id 31) & "语音备忘录没有运行"
 	set xProc to item 1 of xProcs
-	if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面"
+	if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面（现在在最前面的是「" & my xFrontName() & "」）"
 	set xFocus to missing value
 	try
 		set xFocus to value of attribute "AXFocusedUIElement" of xProc
@@ -81,11 +107,34 @@ end tell
 
 # 按一下白名单里的键。参数：键码
 _KEY = r'''
+on xFrontName()
+	tell application "System Events"
+		try
+			return name of first process whose frontmost is true
+		end try
+	end tell
+	return "未知"
+end xFrontName
+on xEnsureFront()
+	repeat 6 times
+		tell application id "com.apple.VoiceMemos" to activate
+		delay 0.15
+		tell application "System Events"
+			set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+			if (count of xProcs) > 0 then
+				if frontmost of (item 1 of xProcs) then return true
+			end if
+		end tell
+	end repeat
+	return false
+end xEnsureFront
+
 on run xArgv
 	set xCode to (item 1 of xArgv) as integer
+	my xEnsureFront()
 	tell application "System Events"
 		set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
-		if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面，没有按键"
+		if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面（现在在最前面的是「" & my xFrontName() & "」），没有按键"
 		key code xCode
 	end tell
 	delay 0.6
@@ -95,13 +144,36 @@ end run
 
 # 菜单项。参数：菜单名、菜单项名（前缀匹配）、yes=点 / no=只看是否可用
 _MENU = r'''
+on xFrontName()
+	tell application "System Events"
+		try
+			return name of first process whose frontmost is true
+		end try
+	end tell
+	return "未知"
+end xFrontName
+on xEnsureFront()
+	repeat 6 times
+		tell application id "com.apple.VoiceMemos" to activate
+		delay 0.15
+		tell application "System Events"
+			set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+			if (count of xProcs) > 0 then
+				if frontmost of (item 1 of xProcs) then return true
+			end if
+		end tell
+	end repeat
+	return false
+end xEnsureFront
+
 on run xArgv
 	set xMenuName to item 1 of xArgv
 	set xPrefix to item 2 of xArgv
 	set xDo to item 3 of xArgv
+	my xEnsureFront()
 	tell application "System Events"
 		set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
-		if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面，没有点菜单"
+		if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面（现在在最前面的是「" & my xFrontName() & "」），没有点菜单"
 		set xAll to ""
 		try
 			set xItems to menu items of menu 1 of menu bar item xMenuName of menu bar 1 of xProc
@@ -131,6 +203,20 @@ end run
 
 # 在窗口里找「正获得焦点的输入框」（重命名时就是标题框）。参数：read / write、新名称（write 时用）
 _FIELD = r'''
+on xEnsureFront()
+	repeat 6 times
+		tell application id "com.apple.VoiceMemos" to activate
+		delay 0.15
+		tell application "System Events"
+			set xProcs to (every process whose bundle identifier is "com.apple.VoiceMemos")
+			if (count of xProcs) > 0 then
+				if frontmost of (item 1 of xProcs) then return true
+			end if
+		end tell
+	end repeat
+	return false
+end xEnsureFront
+
 on xFind(xElem, xDepth, xMode, xNew)
 	if xDepth > 24 then return ""
 	tell application "System Events"
@@ -168,6 +254,7 @@ on run xArgv
 	set xMode to item 1 of xArgv
 	set xNew to ""
 	if (count of xArgv) > 1 then set xNew to item 2 of xArgv
+	my xEnsureFront()
 	tell application "System Events"
 		set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
 		if frontmost of xProc is false then return "ABORT" & (character id 31) & "语音备忘录不在最前面"
@@ -193,6 +280,10 @@ class MemosError(ValueError):
 
 class Busy(MemosError):
     pass
+
+
+class NotInMemos(MemosError):
+    """这条录音已经不在「语音备忘录」里了（文件没了、是上传的、或在「最近删除」里）。同步改名时直接跳过"""
 
 
 _LOCK = threading.Lock()
@@ -384,16 +475,16 @@ class Memos:
         scan = library.scan(self.cfg)
         item = next((i for i in scan["items"] if i["id"] == rec_id), None)
         if not item:
-            raise MemosError("找不到这条录音（列表可能过期了，请先刷新）")
+            raise NotInMemos("找不到这条录音（列表可能过期了，请先刷新）")
         if item["origin"] != "icloud":
-            raise MemosError("这条录音是在 VoiceNote 里上传的，不在「语音备忘录」里")
+            raise NotInMemos("这条录音是在 VoiceNote 里上传的，不在「语音备忘录」里")
         rows = read_rows(self.memo_dir())
         hits = [r for r in rows if os.path.basename(str(r.get("ZPATH") or "")) == item["name"]]
         if len(hits) != 1:
             raise MemosError(f"在语音备忘录的数据库里找到 {len(hits)} 行对应「{item['name']}」，不能确定是哪一条，不操作")
         row = hits[0]
         if row.get("ZEVICTIONDATE") is not None:
-            raise MemosError("这条录音已经在「最近删除」里了")
+            raise NotInMemos("这条录音已经在「最近删除」里了")
         vis = _visible(rows)
         row = dict(row, position=[r["ZUNIQUEID"] for r in vis].index(row["ZUNIQUEID"]), total=len(vis),
                    recorded=item["recorded"], title=_title(row))
@@ -409,15 +500,18 @@ class Memos:
         start = self._focus()
         if start["role"] != "AXButton" or not start["selected"]:
             raise MemosError("录音列表现在没有选中任何一行（或没有键盘焦点）。请在语音备忘录里点一下任意一条录音再试", manual=True)
-        for _ in range(row["total"] + 2):   # 回到最上面（到顶后再按 ↑ 不会跑到别处）
-            self._key("up")
-        for _ in range(row["position"]):
-            self._key("down")
-        ok, why = _matches(self._focus(), row)
-        if not ok:
-            raise MemosError("选中的不是目标录音：" + why, manual=True)
-        self._note(f"选中：{why}")
-        return why
+        why = ""
+        for attempt in range(1, SELECT_TRIES + 1):   # 还没有写任何东西，重试是安全的：回到顶，再按 ↓ 到位
+            for _ in range(row["total"] + 2):   # 回到最上面（到顶后再按 ↑ 不会跑到别处）
+                self._key("up")
+            for _ in range(row["position"]):
+                self._key("down")
+            ok, why = _matches(self._focus(), row)
+            if ok:
+                self._note(f"选中：{why}" + (f"（第 {attempt} 次）" if attempt > 1 else ""))
+                return why
+            self._note(f"第 {attempt} 次选中不对：{why}")
+        raise MemosError("选中的不是目标录音：" + why, manual=True)
 
     def verify_selected(self, row):
         ok, why = _matches(self._focus(), row)

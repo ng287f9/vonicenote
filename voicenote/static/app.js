@@ -195,7 +195,7 @@ function renderPending() {
     const canEdit = memosEditable(r);
     const name = el("span", { class: "name" + (canEdit ? " editable" : ""), text: r.title,
       title: canEdit ? "点击修改名称（会同步改「语音备忘录」里的名称）" : r.title });
-    if (canEdit) name.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); startRename(r, name); });
+    if (canEdit) name.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); startRename(r.title, name, title => memosRename(r, title)); });
     const title = el("div", { class: "t" }, name, r.is_new ? el("span", { class: "badge new", text: "新" }) : null, trashButton(r));
     const row = el("label", { class: "item" + (ok ? "" : " disabled") }, cb,
       el("div", { class: "body" }, title,
@@ -233,6 +233,7 @@ function setupFolds() {
 async function loadMemos() {
   try { S.memos = await api("GET", "/api/memos/capabilities"); } catch (_) { S.memos = null; }
   renderPending();
+  renderDone();   // 已转录列表的垃圾桶也取决于这个
 }
 
 const memosEditable = r => !!(S.memos && S.memos.supported) && r.origin === "icloud" && r.state === "ready";
@@ -240,17 +241,17 @@ const memosEditable = r => !!(S.memos && S.memos.supported) && r.origin === "icl
 const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>';
 
 // 标题行最右边的红色垃圾桶：点了弹确认框
-function trashButton(r) {
+function trashButton(r, t) {
   if (!memosEditable(r)) return null;
   const b = el("button", { class: "trash", title: "从「语音备忘录」删除（进入“最近删除”，30 天内可恢复）", "aria-label": `删除「${r.title}」` });
   b.innerHTML = TRASH_SVG;   // 固定的图标，没有任何来自录音的内容
-  b.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); memosDelete(r); });
+  b.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); memosDelete(r, t); });
   return b;
 }
 
-// 点录音名：就地变成输入框。回车 = 确认（会改「语音备忘录」里的名称），Esc 或点别处 = 取消
-function startRename(r, nameNode) {
-  const input = el("input", { type: "text", class: "name-edit", value: r.title, maxlength: "200", "aria-label": "录音名称" });
+// 点录音名：就地变成输入框。回车 = 确认，Esc 或点别处 = 取消。commit(新名称) 负责真的去改
+function startRename(current, nameNode, commit, maxlength = 200) {
+  const input = el("input", { type: "text", class: "name-edit", value: current, maxlength: String(maxlength), "aria-label": "录音名称" });
   let done = false;
   const restore = () => { if (input.isConnected) input.replaceWith(nameNode); };
   input.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); });
@@ -261,9 +262,9 @@ function startRename(r, nameNode) {
       ev.preventDefault();
       const title = input.value.replace(/\s+/g, " ").trim();
       done = true;
-      if (!title || title === r.title) { restore(); return; }
+      if (!title || title === current) { restore(); return; }
       input.disabled = true;
-      await memosRename(r, title);
+      await commit(title);
     }
   });
   input.addEventListener("blur", () => { if (!done) restore(); });
@@ -297,9 +298,20 @@ async function memosRename(r, title) {
   refreshLists().catch(() => {});
 }
 
-async function memosDelete(r) {
+// 已转录列表里改名：改转写稿的名称；开启了“同步到语音备忘录”时，服务器会同时改「语音备忘录」里的名称
+async function renameTranscript(t, title) {
+  try {
+    const res = await api("PATCH", `/api/transcripts/${enc(t.id)}/title`, { title });
+    if (S.cur && S.cur.id === t.id) { S.cur = res.data; $("#v-title").textContent = S.cur.title; refreshHistory(); }
+    toast(`录音名称已改为「${res.data.title}」`);
+    if (res.memos && !res.memos.ok) showError(new Error(res.memos.error), "VoiceNote 里已改名，但没能同步到「语音备忘录」");
+  } catch (e) { showError(e, `重命名「${t.title}」`); }
+  refreshLists().catch(() => {});
+}
+
+async function memosDelete(r, t) {
   const info = `名称：${r.title}\n时间：${fmtDate(r.recorded)}\n时长：${r.duration ? fmtDur(r.duration) : "未知"}`;
-  if (!confirm(`从「语音备忘录」删除这条录音？\n\n${info}\n\n会进入「最近删除」，30 天内可以在语音备忘录里恢复；iPhone / iPad 上也会一起没有。${MEMOS_WARN}`)) return;
+  if (!confirm(`从「语音备忘录」删除这条录音？\n\n${info}\n\n会进入「最近删除」，30 天内可以在语音备忘录里恢复；iPhone / iPad 上也会一起没有。${t ? "\n\n转写稿会保留，播放用的压缩副本在转写稿的 audio.m4a 里。" : ""}\n\n${MEMOS_WARN}`)) return;
   try {
     await memosCall(r, "正在删除", `/api/recordings/${enc(r.id)}/delete`, { confirm: true });
     toast(`已删除「${r.title}」（在「最近删除」里可以恢复）`);
@@ -335,10 +347,15 @@ function renderDone() {
   const box = $("#done-list");
   box.replaceChildren();
   for (const t of items) {
+    const name = el("span", { class: "name editable", text: t.title,
+      title: "点击修改名称（开启同步时，也会改「语音备忘录」里的名称）" });
+    name.addEventListener("click", ev => { ev.stopPropagation(); startRename(t.title, name, title => renameTranscript(t, title), 120); });
+    const rec = S.recordings.find(r => r.transcript_id === t.id);   // 这份转写稿对应的原录音（还在语音备忘录里才有）
     const row = el("div", { class: "item" + (S.cur && S.cur.id === t.id ? " on" : ""), onclick: () => openTranscript(t.id) },
       el("div", { class: "body" },
-        el("div", { class: "t" }, t.title, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
-          S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null),
+        el("div", { class: "t" }, name, t.edited ? el("span", { class: "badge edited", text: "已校对" }) : null,
+          S.ops[t.id] ? el("span", { class: "badge busy", title: S.ops[t.id].banner || S.ops[t.id].msg, text: S.ops[t.id].label || "处理中…" }) : null,
+          rec ? trashButton(rec, t) : null),
         el("div", { class: "m", text: `${fmtDate(t.recorded)} · ${fmtDur(t.duration)}` }),
         el("div", { class: "m", text: t.speakers.join("、") })));
     box.append(row);
@@ -350,6 +367,7 @@ async function refreshRecordings() {
   S.recordings = res.items;
   S.selected = new Set([...S.selected].filter(id => S.recordings.some(r => r.id === id && !r.transcript_id)));
   renderPending();
+  renderDone();   // 已转录的那行要找到对应的原录音才有垃圾桶
   return res;
 }
 async function refreshTranscripts() {

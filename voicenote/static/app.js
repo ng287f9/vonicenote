@@ -192,12 +192,15 @@ function renderPending() {
     const cb = el("input", { type: "checkbox", disabled: !ok, checked: S.selected.has(r.id) });
     cb.addEventListener("change", () => { cb.checked ? S.selected.add(r.id) : S.selected.delete(r.id); updateTranscribeBtn(); });
     const meta = [fmtDate(r.recorded), r.duration ? fmtDur(r.duration) : "", r.size ? fmtSize(r.size) : ""].filter(Boolean).join(" · ");
-    const title = el("div", { class: "t" }, r.title, r.is_new ? el("span", { class: "badge new", text: "新" }) : null);
+    const canEdit = memosEditable(r);
+    const name = el("span", { class: "name" + (canEdit ? " editable" : ""), text: r.title,
+      title: canEdit ? "点击修改名称（会同步改「语音备忘录」里的名称）" : r.title });
+    if (canEdit) name.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); startRename(r, name); });
+    const title = el("div", { class: "t" }, name, r.is_new ? el("span", { class: "badge new", text: "新" }) : null, trashButton(r));
     const row = el("label", { class: "item" + (ok ? "" : " disabled") }, cb,
       el("div", { class: "body" }, title,
         el("div", { class: "m", text: meta }),
-        ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" }),
-        memosActions(r)));
+        ok ? null : el("div", { class: "m", text: r.state === "icloud" ? "还在 iCloud 云端，下载后可选" : "正在同步，稍后可选" })));
     box.append(row);
   }
   if (S.memos && S.memos.enabled && !S.memos.supported && S.memos.reason)
@@ -206,17 +209,67 @@ function renderPending() {
 }
 
 // ------------------------------------------------------------------ 删除、重命名「语音备忘录」里的录音
+// 待转录 / 已转录可以分别整体收起，把空间让给另一边；记住上次的状态
+function setupFolds() {
+  for (const [id, key] of [["pending-block", "pending"], ["done-block", "done"]]) {
+    const block = document.getElementById(id), btn = block.querySelector(".fold");
+    const apply = on => {
+      block.classList.toggle("folded", on);
+      btn.setAttribute("aria-expanded", String(!on));
+      btn.title = on ? "展开" : "收起";
+    };
+    let saved = false;
+    try { saved = localStorage.getItem("vn.fold." + key) === "1"; } catch (_) { /* 隐私模式 */ }
+    apply(saved);
+    const toggle = () => {
+      const on = !block.classList.contains("folded");
+      apply(on);
+      try { localStorage.setItem("vn.fold." + key, on ? "1" : "0"); } catch (_) { /* 记不住就算了 */ }
+    };
+    block.querySelector("h2").addEventListener("click", toggle);   // 按钮在 h2 里，点按钮也会冒泡到这里（不要再给按钮单独绑定，会开关两次）
+  }
+}
+
 async function loadMemos() {
   try { S.memos = await api("GET", "/api/memos/capabilities"); } catch (_) { S.memos = null; }
   renderPending();
 }
 
-function memosActions(r) {
-  if (!(S.memos && S.memos.supported) || r.origin !== "icloud" || r.state !== "ready") return null;
-  const stop = fn => ev => { ev.preventDefault(); ev.stopPropagation(); fn(); };
-  return el("div", { class: "memos-actions" },
-    el("button", { type: "button", class: "mini", title: "在「语音备忘录」里改这条录音的名称（iPhone 上也会变）", onclick: stop(() => memosRename(r)) }, "重命名"),
-    el("button", { type: "button", class: "mini danger", title: "从「语音备忘录」删除（进入“最近删除”，30 天内可恢复）", onclick: stop(() => memosDelete(r)) }, "从语音备忘录删除"));
+const memosEditable = r => !!(S.memos && S.memos.supported) && r.origin === "icloud" && r.state === "ready";
+
+const TRASH_SVG = '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 10v6M14 10v6"/></svg>';
+
+// 标题行最右边的红色垃圾桶：点了弹确认框
+function trashButton(r) {
+  if (!memosEditable(r)) return null;
+  const b = el("button", { class: "trash", title: "从「语音备忘录」删除（进入“最近删除”，30 天内可恢复）", "aria-label": `删除「${r.title}」` });
+  b.innerHTML = TRASH_SVG;   // 固定的图标，没有任何来自录音的内容
+  b.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); memosDelete(r); });
+  return b;
+}
+
+// 点录音名：就地变成输入框。回车 = 确认（会改「语音备忘录」里的名称），Esc 或点别处 = 取消
+function startRename(r, nameNode) {
+  const input = el("input", { type: "text", class: "name-edit", value: r.title, maxlength: "200", "aria-label": "录音名称" });
+  let done = false;
+  const restore = () => { if (input.isConnected) input.replaceWith(nameNode); };
+  input.addEventListener("click", ev => { ev.preventDefault(); ev.stopPropagation(); });
+  input.addEventListener("keydown", async ev => {
+    ev.stopPropagation();
+    if (ev.key === "Escape") { done = true; restore(); }
+    else if (ev.key === "Enter" && !ev.isComposing) {   // 输入法选字时的回车不算确认
+      ev.preventDefault();
+      const title = input.value.replace(/\s+/g, " ").trim();
+      done = true;
+      if (!title || title === r.title) { restore(); return; }
+      input.disabled = true;
+      await memosRename(r, title);
+    }
+  });
+  input.addEventListener("blur", () => { if (!done) restore(); });
+  nameNode.replaceWith(input);
+  input.focus();
+  input.select();
 }
 
 const MEMOS_WARN = "操作期间程序会控制「语音备忘录」（按方向键、点菜单），请不要碰键盘和鼠标。";
@@ -236,12 +289,10 @@ async function memosCall(r, what, path, body) {
   }
 }
 
-async function memosRename(r) {
-  const title = prompt(`把「语音备忘录」里这条录音改名为：\n（${fmtDate(r.recorded)}）`, r.title);
-  if (title === null || title.trim() === "" || title.trim() === r.title) return;
+async function memosRename(r, title) {
   try {
-    await memosCall(r, "正在重命名", `/api/recordings/${enc(r.id)}/rename`, { title: title.trim() });
-    toast(`已改名为「${title.trim()}」`);
+    await memosCall(r, "正在重命名", `/api/recordings/${enc(r.id)}/rename`, { title });
+    toast(`已改名为「${title}」`);
   } catch (e) { showError(e, `重命名「${r.title}」`); }
   refreshLists().catch(() => {});
 }
@@ -1503,6 +1554,7 @@ function init() {
   initRefs();
   initPlayer();
   loadState();
+  setupFolds();
   refreshLists().catch(e => showError(e));
   loadMemos();
   pollJobs();

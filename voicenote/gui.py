@@ -122,7 +122,7 @@ OP_LABELS = {
     "h_llm_review": "AI 核对", "h_title": "修改录音名称", "h_note": "读取摘要 / 教练", "h_note_check": "勾选行动项",
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
-    "h_llm_test": "测试大模型连接", "h_review_progress": "读取 AI 核对进度",
+    "h_llm_test": "测试大模型连接", "h_export": "导出转写稿", "h_review_progress": "读取 AI 核对进度",
 }
 KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings"}
 _SUB_LABELS = {"split": "拆分句子", "merge": "合并句子", "delete": "删除句子", "proofread": "标记已校对",
@@ -506,6 +506,18 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, note["markdown"].encode("utf-8"), "text/markdown; charset=utf-8",
                    {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(f"{title}.{suffix}.md")})
 
+    def h_export(self, q, tid):
+        """把转写稿导出成 Markdown（现在保存着的内容，包括你的修改）。?download=1 作为文件下载；?timestamps=0 不带时间"""
+        cfg = C.load_config()
+        data = store.get(cfg, tid)
+        text = T.export_md(data, timestamps=(q.get("timestamps") or ["1"])[0] != "0")
+        if not q.get("download"):
+            self._send(200, text.encode("utf-8"), "text/markdown; charset=utf-8")
+            return
+        title = T.sanitize_name(data.get("title") or tid)
+        self._send(200, text.encode("utf-8"), "text/markdown; charset=utf-8",
+                   {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(f"{title}.transcript.md")})
+
     def h_note_check(self, q, tid, lang):
         """在摘要里勾选 / 取消勾选一条行动项（直接写回 summary.<语言>.md）"""
         cfg, body = C.load_config(), self._body_json()
@@ -644,6 +656,7 @@ ROUTES = [
     ("PATCH", r"/api/transcripts/([^/]+)/title", Handler.h_title),
     ("GET", r"/api/transcripts/([^/]+)/note/(summary|coach)(?:/(zh|en))?", Handler.h_note),
     ("POST", r"/api/transcripts/([^/]+)/note/summary/(zh|en)/check", Handler.h_note_check),
+    ("GET", r"/api/transcripts/([^/]+)/export", Handler.h_export),
     ("GET", r"/api/transcripts/([^/]+)/audio", Handler.h_audio),
     ("GET", r"/api/learning", Handler.h_learning),
     ("POST", r"/api/learning/rules", Handler.h_rules),

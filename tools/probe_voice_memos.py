@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读探测（第 4 版：修正第 3 版里 AppleScript 变量名 plain 是保留字的编译错误；菜单和窗口结构分开读）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
+"""探测（第 5 版：新增 --interactive 交互模式，用方向键选中录音，看菜单能否变可用、能否读出选中录音的标题。不删除、不改名）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
 
 它**不修改任何东西**：
 - 数据库：先复制到临时文件夹再读，原库不碰；
@@ -28,8 +28,9 @@ DIRS = [
     "~/Library/Application Support/com.apple.voicememos/Recordings",
 ]
 APP_PATHS = ["/System/Applications/VoiceMemos.app", "/Applications/VoiceMemos.app"]
-PROBE_VERSION = 4
+PROBE_VERSION = 5
 SHOW = "--show-titles" in sys.argv
+INTERACTIVE = "--interactive" in sys.argv
 TITLES = set()   # 数据库里读到的录音标题、文件名：界面结构里出现时打码
 
 
@@ -64,6 +65,35 @@ def system_info():
             code, out, _ = run(["defaults", "read", str(info), "CFBundleShortVersionString"])
             code2, out2, _ = run(["defaults", "read", str(info), "CFBundleIdentifier"])
             print(f"语音备忘录：{p}  版本 {out if code == 0 else '?'}  标识 {out2 if code2 == 0 else '?'}")
+
+
+def database_titles_only():
+    """交互模式只需要录音标题（用来打码）和条数，不再整表输出"""
+    d = next((Path(x).expanduser() for x in DIRS if Path(x).expanduser().exists()), None)
+    if not d or not (d / "CloudRecordings.db").exists():
+        print("没有找到语音备忘录数据库")
+        return
+    with tempfile.TemporaryDirectory() as td:
+        for suffix in ("", "-wal", "-shm"):
+            f = d / ("CloudRecordings.db" + suffix)
+            if f.exists():
+                shutil.copy2(f, Path(td) / f.name)
+        con = sqlite3.connect(str(Path(td) / "CloudRecordings.db"))
+        try:
+            cols = [r[1] for r in con.execute('PRAGMA table_info("ZCLOUDRECORDING")')]
+            have = [c for c in ("ZENCRYPTEDTITLE", "ZCUSTOMLABELFORSORTING", "ZCUSTOMLABEL") if c in cols]
+            n = 0
+            order = "ZDATE DESC" if "ZDATE" in cols else "Z_PK DESC"
+            print("录音（按日期从新到旧，名称打码）：")
+            for row in con.execute(f'SELECT {", ".join(have)}, ZDATE, ZDURATION FROM "ZCLOUDRECORDING" ORDER BY {order}'):
+                n += 1
+                for v in row[:len(have)]:
+                    if isinstance(v, str) and len(v) > 2:
+                        TITLES.add(v)
+                title = next((v for v in row[:len(have)] if v), "")
+                print(f"  {n}. {mask(title)}  时长 {round(row[-1] or 0)} 秒")
+        finally:
+            con.close()
 
 
 def database():
@@ -279,6 +309,256 @@ end timeout
 '''
 
 
+# ---------------------------------------------------------------- 交互探测（--interactive）
+# 只做三种事：① 方向键 上 / 下 选中录音；② 读菜单是否可用、焦点在哪个元素；③ 点一次「文件 → 重新命名…」读出标题，
+# 然后按 Esc 取消。**绝不会点「删除」，也不会真的改名**（tests/test_app_probe.py 会检查）。
+# 每次按键前都先确认「语音备忘录」在最前面，不在就中止，免得按键打到别的程序里。
+
+HELPERS = r"""
+on xReadInfo(xElem)
+	set xRole to "?"
+	set xName to ""
+	set xDesc to ""
+	set xValue to ""
+	set xSel to ""
+	set xId to ""
+	tell application "System Events"
+		try
+			set xRole to (role of xElem) as text
+		end try
+		try
+			set xName to (name of xElem) as text
+		end try
+		try
+			set xDesc to (description of xElem) as text
+		end try
+		try
+			set xValue to (value of xElem) as text
+		end try
+		try
+			set xSel to (value of attribute "AXSelected" of xElem) as text
+		end try
+		try
+			set xId to (value of attribute "AXIdentifier" of xElem) as text
+		end try
+	end tell
+	return {xRole, xName, xDesc, xValue, xSel, xId}
+end xReadInfo
+
+on xDescribe(xElem)
+	set xInfo to my xReadInfo(xElem)
+	return "role=" & (item 1 of xInfo) & " | name=" & (item 2 of xInfo) & " | desc=" & (item 3 of xInfo) & " | value=" & (item 4 of xInfo) & " | selected=" & (item 5 of xInfo) & " | id=" & (item 6 of xInfo)
+end xDescribe
+
+on xAttrNames(xElem)
+	set xText to ""
+	tell application "System Events"
+		try
+			set xNames to name of every attribute of xElem
+			set AppleScript's text item delimiters to ","
+			set xText to xNames as text
+			set AppleScript's text item delimiters to ""
+		on error xErr
+			set xText to "读不到：" & xErr
+		end try
+	end tell
+	return xText
+end xAttrNames
+
+on xFindList(xElem, xDepth, xMax)
+	tell application "System Events"
+		try
+			set xId to (value of attribute "AXIdentifier" of xElem) as text
+			if xId is "RecordingsList" then return xElem
+		end try
+	end tell
+	if xDepth < xMax then
+		set xKids to {}
+		tell application "System Events"
+			try
+				set xKids to UI elements of xElem
+			end try
+		end tell
+		repeat with xKid in xKids
+			set xHit to my xFindList(contents of xKid, xDepth + 1, xMax)
+			if xHit is not missing value then return xHit
+		end repeat
+	end if
+	return missing value
+end xFindList
+"""
+
+MENU_STATE_SCRIPT = r"""
+-- 只读：「重新命名…」「删除」等菜单项现在是否可用
+tell application id "com.apple.VoiceMemos" to activate
+delay 0.4
+set xOut to ""
+tell application "System Events"
+	set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
+	repeat with xMenu in (menu bar items of menu bar 1 of xProc)
+		set xMenuName to ""
+		try
+			set xMenuName to (name of xMenu) as text
+		end try
+		if xMenuName is "文件" or xMenuName is "编辑" then
+			repeat with xItem in (menu items of menu 1 of xMenu)
+				try
+					set xItemName to name of xItem
+					if xItemName is "重新命名…" or xItemName is "删除" or xItemName is "编辑录音" or xItemName is "复制" then
+						set xEnabled to true
+						try
+							set xEnabled to enabled of xItem
+						end try
+						set xOut to xOut & xItemName & "=" & (xEnabled as text) & "   "
+					end if
+				end try
+			end repeat
+		end if
+	end repeat
+end tell
+return xOut
+"""
+
+FOCUS_SCRIPT = HELPERS + r"""
+-- 只读：现在焦点在哪个元素上（选中一条录音后，焦点元素可能就是那一行或标题输入框）
+tell application id "com.apple.VoiceMemos" to activate
+delay 0.4
+tell application "System Events"
+	set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
+	set xFront to frontmost of xProc
+	set xFocus to missing value
+	try
+		set xFocus to value of attribute "AXFocusedUIElement" of xProc
+	end try
+end tell
+set xOut to "最前面=" & (xFront as text) & linefeed
+if xFocus is missing value then
+	set xOut to xOut & "焦点元素：读不到" & linefeed
+else
+	set xOut to xOut & "焦点元素：" & my xDescribe(xFocus) & linefeed & "焦点元素的属性：" & my xAttrNames(xFocus) & linefeed
+end if
+return xOut
+"""
+
+LIST_SCRIPT = HELPERS + r"""
+-- 只读：找到录音列表（id=RecordingsList），列出它的属性、选中的子元素、前 14 个子元素的属性名
+tell application id "com.apple.VoiceMemos" to activate
+delay 0.4
+set xWin to missing value
+tell application "System Events"
+	set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
+	if (count of windows of xProc) > 0 then set xWin to window 1 of xProc
+end tell
+if xWin is missing value then return "没有打开的窗口"
+set xList to my xFindList(xWin, 0, 22)
+if xList is missing value then return "没找到 RecordingsList"
+set xOut to "RecordingsList 的属性：" & my xAttrNames(xList) & linefeed
+tell application "System Events"
+	repeat with xAttrName in {"AXSelectedChildren", "AXSelectedRows", "AXChildren", "AXRows", "AXVisibleChildren", "AXContents"}
+		try
+			set xVals to value of attribute (xAttrName as text) of xList
+			set xOut to xOut & (xAttrName as text) & " 个数=" & ((count of xVals) as text) & linefeed
+			if (xAttrName as text) starts with "AXSelected" then
+				repeat with xVal in xVals
+					set xOut to xOut & "    选中项：" & my xDescribe(contents of xVal) & linefeed
+				end repeat
+			end if
+		on error xErr
+			set xOut to xOut & (xAttrName as text) & "：读不到（" & xErr & "）" & linefeed
+		end try
+	end repeat
+	set xKids to {}
+	try
+		set xKids to UI elements of xList
+	end try
+end tell
+set xCount to 0
+repeat with xKid in xKids
+	set xCount to xCount + 1
+	if xCount > 14 then exit repeat
+	set xOut to xOut & "  子元素 " & (xCount as text) & "：" & my xDescribe(contents of xKid) & " | 属性=" & my xAttrNames(contents of xKid) & linefeed
+end repeat
+return xOut
+"""
+
+KEY_SCRIPT = r"""
+-- 按一下方向键 / Esc（key code 125=下，126=上，53=Esc）。先确认语音备忘录在最前面，不在就不按。
+tell application id "com.apple.VoiceMemos" to activate
+delay 0.5
+tell application "System Events"
+	set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
+	if frontmost of xProc is false then return "中止：语音备忘录不在最前面，没有按键"
+	key code KEYCODE
+end tell
+delay 0.7
+return "已按键"
+"""
+
+RENAME_OPEN_SCRIPT = r"""
+-- 点「文件 → 重新命名…」，看能不能读到选中录音的标题（之后由另一步按 Esc 取消）。没有选中录音时它是灰色的，就不点。
+tell application id "com.apple.VoiceMemos" to activate
+delay 0.4
+tell application "System Events"
+	set xProc to item 1 of (every process whose bundle identifier is "com.apple.VoiceMemos")
+	if frontmost of xProc is false then return "中止：语音备忘录不在最前面，没有点"
+	set xItem to menu item "重新命名…" of menu 1 of menu bar item "文件" of menu bar 1 of xProc
+	if (enabled of xItem) is false then return "「重新命名…」现在是灰色的（没有选中录音），没有点它"
+	click xItem
+end tell
+delay 0.8
+return "已点「重新命名…」"
+"""
+
+
+def key_script(code):
+    assert code in (125, 126, 53)   # 下、上、Esc；别的键一律不按
+    return KEY_SCRIPT.replace("KEYCODE", str(code))
+
+
+def _mask_titles(text):
+    if not SHOW:
+        for t in sorted(TITLES, key=len, reverse=True):
+            text = text.replace(t, mask(t))
+    return text
+
+
+def _step(title, script, timeout=60):
+    out = _run_applescript(title, script, timeout)
+    print(f"\n【{title}】")
+    print(_mask_titles(out.strip()) if out is not None else "（没有结果）")
+    return out
+
+
+def _state(label):
+    _step(f"{label}：菜单项是否可用", MENU_STATE_SCRIPT)
+    _step(f"{label}：焦点元素", FOCUS_SCRIPT)
+    _step(f"{label}：列表里选中的元素", LIST_SCRIPT, 120)
+
+
+def interactive():
+    section("交互探测（会按几次方向键，不会删除、不会改名）")
+    if platform.system() != "Darwin":
+        print("不是 macOS，跳过")
+        return
+    print("会做的事：用方向键 上 / 下 在录音列表里选中录音；点一次「文件 → 重新命名…」读出标题，然后按 Esc 取消。", file=sys.stderr)
+    print("不会做的事：点「删除」、真的改名、输入文字。运行时请不要碰键盘和鼠标，约 1 分钟。", file=sys.stderr)
+    if "--yes" not in sys.argv:
+        if input("输入 yes 继续（其他任何输入都会退出）：").strip().lower() != "yes":
+            print("已取消，什么都没有做。")
+            return
+    print("语音备忘录会被调到最前面。每次按键前都会确认它在最前面，不在就不按。")
+    _state("0 基线（还没按任何键）")
+    _step("1 列表的属性", LIST_SCRIPT, 120)
+    for n, (code, what) in enumerate([(125, "下"), (125, "下"), (126, "上")], 1):
+        _step(f"按键 {n}：方向键 {what}", key_script(code))
+        _state(f"{n} 按 {what} 之后")
+    _step("2 点「重新命名…」", RENAME_OPEN_SCRIPT)
+    _step("2 重命名状态下的焦点元素（应该是标题输入框，值就是选中录音的标题）", FOCUS_SCRIPT)
+    _step("2 按 Esc 取消", key_script(53))
+    _state("3 取消之后")
+    print("\n已恢复原状：没有删除、没有改名。请在语音备忘录里看一眼，确认录音的名字都没变。")
+
+
 def _run_applescript(label, script, timeout):
     code, out, err = run(["osascript", "-e", script], timeout=timeout)
     if code != 0:
@@ -312,9 +592,13 @@ def ui():
 
 
 if __name__ == "__main__":
-    print(f"VoiceNote：语音备忘录只读探测（第 {PROBE_VERSION} 版）。不会修改任何录音或数据库。")
-    print("提示：运行前请先在「语音备忘录」里点选一条录音（只是选中，不要删除或改名），这样能看到“选中”在界面里是什么样。")
+    print(f"VoiceNote：语音备忘录探测（第 {PROBE_VERSION} 版）。" + ("交互模式：会按方向键选中录音，" if INTERACTIVE else "只读模式：") + "不会删除、不会改名、不会修改任何录音或数据库。")
     system_info()
-    database()   # 先读数据库：拿到录音标题，界面输出里才能把它们打码
-    ui()
+    if INTERACTIVE:
+        database_titles_only()
+        interactive()
+    else:
+        print("提示：运行前请先在「语音备忘录」里点选一条录音（只是选中，不要删除或改名）。")
+        database()   # 先读数据库：拿到录音标题，界面输出里才能把它们打码
+        ui()
     print("\n完成。请把以上全部内容发给开发者。")

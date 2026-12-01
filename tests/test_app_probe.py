@@ -11,7 +11,17 @@ import helpers as h  # noqa: F401
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import probe_voice_memos as probe  # noqa: E402
 
-SCRIPTS = {"MENU_SCRIPT": probe.MENU_SCRIPT, "TREE_SCRIPT": probe.TREE_SCRIPT}
+READ_ONLY = {"MENU_SCRIPT": probe.MENU_SCRIPT, "TREE_SCRIPT": probe.TREE_SCRIPT, "MENU_STATE_SCRIPT": probe.MENU_STATE_SCRIPT,
+             "FOCUS_SCRIPT": probe.FOCUS_SCRIPT, "LIST_SCRIPT": probe.LIST_SCRIPT}
+ACTING = {"KEY_DOWN": probe.key_script(125), "KEY_UP": probe.key_script(126), "KEY_ESC": probe.key_script(53),
+          "RENAME_OPEN_SCRIPT": probe.RENAME_OPEN_SCRIPT}
+SCRIPTS = {**READ_ONLY, **ACTING}
+SCRIPTS["HELPERS"] = probe.HELPERS
+
+
+def code_of(script):
+    """去掉注释行：注释里写“key code 125=下”之类的说明不能算作真的按键"""
+    return "\n".join(ln for ln in script.splitlines() if ln.strip() and not ln.strip().startswith("--"))
 
 
 def identifiers(script):
@@ -61,6 +71,8 @@ class AppleScriptStaticTest(unittest.TestCase):
                     stack.append("tell")
                 elif w[0] == "if" and ln.endswith("then"):
                     stack.append("if")
+                elif w[0] == "on" and len(w) > 1 and w[1] == "error":
+                    pass                                   # try … on error … end try 里的 on error 不是新的处理函数
                 elif w[0] in ("repeat", "try", "on"):
                     stack.append(w[0])
                 elif ln.startswith("with timeout"):
@@ -68,15 +80,55 @@ class AppleScriptStaticTest(unittest.TestCase):
             self.assertEqual(stack, [], f"{label} 有没闭合的块")
 
     def test_read_only(self):
-        """探测脚本只读：不点击、不输入、不改属性"""
-        for label, script in SCRIPTS.items():
+        """只读的那几段：不点击、不输入、不改属性"""
+        for label, script in READ_ONLY.items():
             for word in ("click", "keystroke", "key code", "perform action", "set value", "set selected", "delete", "quit"):
-                self.assertNotRegex(script, rf"\b{word}\b", f"{label} 里出现了 {word}")
+                self.assertNotRegex(code_of(script), rf"\b{word}\b", f"{label} 里出现了 {word}")
+
+
+class InteractiveSafetyTest(unittest.TestCase):
+    """--interactive 会按键和点一次菜单：它能做的事必须被限制死——不删除、不改名、不输入文字"""
+
+    def test_only_three_keys_are_ever_sent(self):
+        for code in (125, 126, 53):
+            probe.key_script(code)
+        for bad in (36, 51, 117, 0, 124):          # 回车、退格、向前删除、字母 A、右方向键
+            with self.assertRaises(AssertionError):
+                probe.key_script(bad)
+        for label, script in SCRIPTS.items():
+            codes = set(re.findall(r"key code (\d+)", code_of(script)))
+            self.assertLessEqual(codes, {"125", "126", "53"}, label)
+            self.assertNotRegex(code_of(script), r"\bkeystroke\b", label)
+
+    def test_only_click_is_rename_menu_item_and_nothing_mentions_delete(self):
+        for label, script in ACTING.items():
+            for m in re.finditer(r"\bclick\b[^\n]*", code_of(script)):
+                self.assertEqual(m.group(0).strip(), "click xItem", label)
+            self.assertNotRegex(script, r"删除|delete|trash|erase|remove", f"{label} 里不能出现删除相关的词")
+        click = [l for l, s in ACTING.items() if re.search(r"\bclick\b", code_of(s))]
+        self.assertEqual(click, ["RENAME_OPEN_SCRIPT"])
+        self.assertIn('menu item "重新命名…" of menu 1 of menu bar item "文件"', probe.RENAME_OPEN_SCRIPT)   # 点的就是它，不是别的菜单项
+
+    def test_every_acting_script_checks_frontmost_first(self):
+        for label, script in ACTING.items():
+            code = code_of(script)
+            self.assertIn("frontmost of xProc is false then return", code, label)
+            first_action = min(code.find(w) for w in ("key code", "click") if w in code)
+            self.assertLess(code.index("frontmost of xProc is false"), first_action, label)
+
+    def test_helpers_are_x_prefixed_too(self):
+        bad = sorted(n for n in identifiers(probe.HELPERS) if not n.startswith("x"))
+        self.assertEqual(bad, [])
+
+    def test_interactive_needs_explicit_flag_and_confirmation(self):
+        src = (Path(probe.__file__)).read_text(encoding="utf-8")
+        self.assertIn('"--interactive" in sys.argv', src)
+        self.assertIn("输入 yes 继续", src)
 
 
 class ProbeOutputTest(unittest.TestCase):
     def test_version_and_split(self):
-        self.assertEqual(probe.PROBE_VERSION, 4)
+        self.assertEqual(probe.PROBE_VERSION, 5)
         self.assertTrue(hasattr(probe, "_run_applescript"))
         self.assertFalse(hasattr(probe, "UI_SCRIPT"))   # 已拆成菜单和窗口两段
 

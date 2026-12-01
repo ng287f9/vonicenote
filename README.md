@@ -24,7 +24,7 @@ voicenote                                       # 打开网页界面（等同 vo
 | 配置 | 说明 |
 |---|---|
 | Hugging Face token | 本地转写和声纹识别必填。在 huggingface.co 创建 token，并在 `pyannote/speaker-diarization-community-1` 页面同意条款 |
-| 大模型 API key | 会议摘要、教练必填。`llm_provider` 选 `anthropic`，或选 `openai`（OpenAI 兼容接口，配合 `llm_base_url` 可接 DeepSeek 等） |
+| 大模型 API key | 会议摘要、教练必填。`llm_provider` 选 `anthropic`，或选 `openai`（OpenAI 兼容接口，配合 `llm_base_url` 可接 DeepSeek 等）。在「设置」里填好后点 API key 下面的 **测试连接**：用表单里现在填的值（不用先保存；key 留空就用已保存的）发一句很短的话，最多等 30 秒，显示是否连通、用时、实际请求的地址；失败时说明是 key、模型名、地址还是网络的问题。测试不保存设置，结果记进「日志」 |
 | AssemblyAI / Deepgram key | 只在选云端转写时需要 |
 | 我的名字 | 「教练」默认分析这个人的发言，默认是 `周瑜`。如果你的 `~/.voicenote/config.json` 是旧版生成的，请在「设置」里改成 `周瑜` |
 

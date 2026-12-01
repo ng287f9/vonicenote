@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读探测（第 2 版：修正了读取界面时的 AppleScript 语法错误）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
+"""只读探测（第 3 版：读到录音列表的每一行、选中状态、菜单项是否可用）：看清你 Mac 上「语音备忘录」的界面结构和数据库字段，用来实现“在 VoiceNote 里删除 / 改名 iCloud 录音”。
 
 它**不修改任何东西**：
 - 数据库：先复制到临时文件夹再读，原库不碰；
@@ -28,7 +28,7 @@ DIRS = [
     "~/Library/Application Support/com.apple.voicememos/Recordings",
 ]
 APP_PATHS = ["/System/Applications/VoiceMemos.app", "/Applications/VoiceMemos.app"]
-PROBE_VERSION = 2
+PROBE_VERSION = 3
 SHOW = "--show-titles" in sys.argv
 TITLES = set()   # 数据库里读到的录音标题、文件名：界面结构里出现时打码
 
@@ -138,18 +138,16 @@ def database():
 
 
 UI_SCRIPT = r'''
--- 只读：列出语音备忘录的菜单和窗口结构，不点击、不输入。
--- 所有读界面元素的语句都放在 tell application "System Events" 里（放在外面会报“预期是类名称”的语法错误）
+-- 只读：列出语音备忘录的菜单（含是否可用）和窗口结构（含哪一行被选中），不点击、不输入。
+-- 所有读界面元素的语句都放在 tell application "System Events" 里。
 
-on describe(e, depth)
-	set ind to ""
-	repeat depth times
-		set ind to ind & "  "
-	end repeat
+on info(e)
 	set r to "?"
 	set n to ""
 	set d to ""
 	set v to ""
+	set sel to ""
+	set ident to ""
 	set actText to ""
 	tell application "System Events"
 		try
@@ -165,17 +163,40 @@ on describe(e, depth)
 			set v to (value of e) as text
 		end try
 		try
+			set sel to (value of attribute "AXSelected" of e) as text
+		end try
+		try
+			set ident to (value of attribute "AXIdentifier" of e) as text
+		end try
+		try
 			set actNames to name of every action of e
 			set AppleScript's text item delimiters to ","
 			set actText to actNames as text
 			set AppleScript's text item delimiters to ""
 		end try
 	end tell
-	return ind & r & " | name=" & n & " | desc=" & d & " | value=" & v & " | actions=" & actText & linefeed
-end describe
+	return {r, n, d, v, sel, ident, actText}
+end info
 
 on walk(e, depth, maxDepth)
-	set out to my describe(e, depth)
+	set i to my info(e)
+	set r to item 1 of i
+	set n to item 2 of i
+	set d to item 3 of i
+	set v to item 4 of i
+	set sel to item 5 of i
+	set ident to item 6 of i
+	set actText to item 7 of i
+	set out to ""
+	-- 没有名字、没有说明的普通分组不打印（只占地方），但仍然往里读
+	set plain to (r is "AXGroup") and (d is "组" or d is "missing value" or d is "") and (n is "missing value") and (sel is "") and (ident is "")
+	if not plain then
+		set ind to ""
+		repeat depth times
+			set ind to ind & " "
+		end repeat
+		set out to ind & depth & " " & r & " | name=" & n & " | desc=" & d & " | value=" & v & " | selected=" & sel & " | id=" & ident & " | actions=" & actText & linefeed
+	end if
 	if depth < maxDepth then
 		set kids to {}
 		tell application "System Events"
@@ -186,8 +207,8 @@ on walk(e, depth, maxDepth)
 		set k to 0
 		repeat with c in kids
 			set k to k + 1
-			if k > 40 then
-				set out to out & "  ...（只列前 40 个）" & linefeed
+			if k > 80 then
+				set out to out & "  ...（这一层只列前 80 个）" & linefeed
 				exit repeat
 			end if
 			set out to out & my walk(contents of c, depth + 1, maxDepth)
@@ -206,25 +227,35 @@ with timeout of 170 seconds
 		if (count of procs) is 0 then return "找不到语音备忘录的进程"
 		set p to item 1 of procs
 		set out to "进程：" & ((name of p) as text) & linefeed & "窗口数：" & ((count of windows of p) as text) & linefeed
-		set out to out & "菜单：" & linefeed
+		set out to out & "菜单（只列 文件 / 编辑，并标出灰色不可用的项）：" & linefeed
 		repeat with m in (menu bar items of menu bar 1 of p)
 			set mName to ""
 			try
 				set mName to (name of m) as text
 			end try
-			set out to out & "  [" & mName & "]" & linefeed
-			try
-				repeat with mi in (menu items of menu 1 of m)
-					try
-						set miName to name of mi
-						if miName is not missing value then set out to out & "    " & (miName as text) & linefeed
-					end try
-				end repeat
-			end try
+			if mName is "文件" or mName is "编辑" or mName is "File" or mName is "Edit" then
+				set out to out & "  [" & mName & "]" & linefeed
+				try
+					repeat with mi in (menu items of menu 1 of m)
+						try
+							set miName to name of mi
+							set en to true
+							try
+								set en to enabled of mi
+							end try
+							if miName is not missing value then
+								set flag to ""
+								if en is false then set flag to "   （灰色，不可用）"
+								set out to out & "    " & (miName as text) & flag & linefeed
+							end if
+						end try
+					end repeat
+				end try
+			end if
 		end repeat
 		if (count of windows of p) > 0 then set w to window 1 of p
 	end tell
-	if w is not missing value then set out to out & "窗口结构：" & linefeed & my walk(w, 0, 10)
+	if w is not missing value then set out to out & "窗口结构（只列有名字 / 说明 / 选中状态的元素，数字是层级）：" & linefeed & my walk(w, 0, 22)
 end timeout
 return out
 '''
@@ -244,11 +275,15 @@ def ui():
     if not SHOW:   # 界面里会出现录音标题：只把录音标题打码，菜单、按钮名照实输出
         for t in sorted(TITLES, key=len, reverse=True):
             out = out.replace(t, mask(t))
+    lines = out.splitlines()
+    if len(lines) > 2500:
+        out = "\n".join(lines[:2500]) + f"\n……（太长，只显示前 2500 行，共 {len(lines)} 行）"
     print(out)
 
 
 if __name__ == "__main__":
     print(f"VoiceNote：语音备忘录只读探测（第 {PROBE_VERSION} 版）。不会修改任何录音或数据库。")
+    print("提示：运行前请先在「语音备忘录」里点选一条录音（只是选中，不要删除或改名），这样能看到“选中”在界面里是什么样。")
     system_info()
     database()   # 先读数据库：拿到录音标题，界面输出里才能把它们打码
     ui()

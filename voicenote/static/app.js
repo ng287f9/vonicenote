@@ -21,7 +21,7 @@ function el(tag, props, ...kids) {
 
 const S = {
   busyDelete: new Set(), recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
-  selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
+  filterSpk: null, selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
   ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
 };
 
@@ -453,7 +453,7 @@ async function openTranscript(id) {
   try {
     const res = await api("GET", `/api/transcripts/${enc(id)}`);
     S.cur = res.data; S.notes = res.notes; S.people = res.people; S.selfName = res.self_name;
-    S.panels = { summary: null, coach: null }; S.stopAt = null; S.playingIdx = -1; S.collapsed = false;
+    S.panels = { summary: null, coach: null }; S.stopAt = null; S.playingIdx = -1; S.collapsed = false; S.filterSpk = null;
     $("#notes-lang").value = res.notes_language;
     S.notesLang = res.notes_language;
     renderViewer();
@@ -505,20 +505,69 @@ async function saveTitle(node) {
 function renderChips() {
   const box = $("#v-speakers");
   box.replaceChildren();
+  if (S.filterSpk && !S.cur.speakers[S.filterSpk]) S.filterSpk = null;   // 改名 / 合并之后这个编号可能没了
+  const count = {};
+  for (const u of S.cur.utterances) count[u.speaker] = (count[u.speaker] || 0) + 1;
   for (const id of speakerIds()) {
     const s = S.cur.speakers[id];
     const label = s.display + (s.confirmed ? "" : s.name ? "（自动）" : "（未命名）");
-    box.append(el("span", { class: "chip", title: "点击修改这位说话人的名字", onclick: ev => openPopover(ev.currentTarget, { speaker: id }) },
-      el("span", { class: "dot", style: `background:${colorOf(id)}` }), label));
+    const on = S.filterSpk === id;
+    const edit = el("button", { class: "chip-edit", title: "修改这位说话人的名字", "aria-label": `修改「${s.display}」的名字` }, "✎");
+    edit.addEventListener("click", ev => { ev.stopPropagation(); openPopover(ev.currentTarget.parentElement, { speaker: id }); });
+    box.append(el("span", {
+      class: "chip" + (on ? " on" : ""), role: "button", tabindex: "0", "aria-pressed": String(on),
+      title: on ? "再点一次，显示全部句子" : `只看「${s.display}」的 ${count[id] || 0} 句`,
+      onclick: () => toggleSpeakerFilter(id),
+      onkeydown: ev => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); toggleSpeakerFilter(id); } },
+    }, el("span", { class: "dot", style: `background:${colorOf(id)}` }), label, el("span", { class: "chip-n", text: String(count[id] || 0) }), edit));
+  }
+}
+
+// 点上面的发言人：下面只显示他的句子；再点一次（或点“显示全部”）恢复。只是隐藏，句子编号、播放、编辑都照旧
+function toggleSpeakerFilter(id) {
+  S.filterSpk = S.filterSpk === id ? null : id;
+  renderChips();
+  applyFilter();
+  $("#main").scrollTo({ top: 0 });
+}
+
+function applyFilter() {
+  const id = S.filterSpk;
+  let shown = 0;
+  S.cur.utterances.forEach((u, i) => {
+    const row = $(`#u${i}`);
+    if (!row) return;
+    const hide = !!id && u.speaker !== id;
+    row.hidden = hide;
+    if (!hide) shown++;
+    const prev = row.querySelector(".row-actions .mini");   // 第一个小按钮是“并入上一句”
+    if (prev) {
+      prev.disabled = i === 0 || !!id;   // 筛选时上一句多半是别人的、看不见：先取消筛选再合并
+      prev.title = id ? "先点“显示全部”再合并（现在只显示一位说话人，上一句可能被隐藏了）" : "并入上一句（合成一句）";
+    }
+  });
+  const bar = $("#filter-bar");
+  if (bar) {
+    bar.hidden = !id;
+    if (id) {
+      const s = S.cur.speakers[id];
+      bar.querySelector(".fb-text").textContent = `只显示「${s.display}」的 ${shown} 句（共 ${S.cur.utterances.length} 句）`;
+      bar.querySelector(".fb-dot").style.background = colorOf(id);
+    }
   }
 }
 
 function renderUtterances() {
   const box = $("#utts");
-  box.replaceChildren(el("div", { class: "hint", text: "点说话人名字改人名；点文字直接改（回车保存）；光标放在句子中间，点 ✂ 或按 Ctrl+Enter 拆成两句；点 ⤴ 并入上一句；点 ✕ 删掉这一句（只有“嗯”“呃”之类的碎片）。" }));
+  box.replaceChildren(el("div", { class: "hint", text: "点句子左边的说话人名字改人名；点上方的发言人只看他的句子；点文字直接改（回车保存）；光标放在句子中间，点 ✂ 或按 Ctrl+Enter 拆成两句；点 ⤴ 并入上一句；点 ✕ 删掉这一句（只有“嗯”“呃”之类的碎片）。" }));
+  const bar = el("div", { id: "filter-bar", class: "filter-bar", hidden: true },
+    el("span", { class: "fb-dot dot" }), el("span", { class: "fb-text" }),
+    el("button", { class: "mini", type: "button", onclick: () => toggleSpeakerFilter(S.filterSpk) }, "显示全部"));
+  box.append(bar);
   const frag = document.createDocumentFragment();
   S.cur.utterances.forEach((u, i) => frag.append(utterRow(u, i)));
   box.append(frag);
+  applyFilter();
 }
 
 // 合并 / 拆分之后句子的位置会变：整页重画，保持滚动位置，并让相关的句子闪一下

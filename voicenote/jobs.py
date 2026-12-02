@@ -96,11 +96,14 @@ class JobManager:
         self._keep = keep
         self._seq = 0
         self._holds = 0          # >0 时不开始新的任务（实时录音期间）；正在转的那条不受影响
+        self._closed = False     # close() 之后不再接新任务、不再开始排队的任务
 
     def submit(self, items: list, backend="", language="", num_speakers=None) -> list:
         """items: library.scan 返回的录音条目。已在排队或进行中的录音会被跳过。返回新建的任务。"""
         created = []
         with self._lock:
+            if self._closed:
+                return created
             active = {j["rec_id"] for j in self._jobs if j["status"] in ("queued", "running")}
             for it in items:
                 if it["id"] in active:
@@ -128,6 +131,15 @@ class JobManager:
                 self._worker = threading.Thread(target=self._loop, name="voicenote-worker", daemon=True)
                 self._worker.start()
         return created
+
+    def close(self, timeout=30) -> None:
+        """让 worker 尽快退出并等它：正在转的那条做完（不打断），排队的不再开始，之后 submit 不再接新任务。
+        服务器退出、测试结束时用；可以重复调用"""
+        with self._lock:
+            self._closed = True
+            worker = self._worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout)
 
     def hold(self) -> None:
         """暂停开始新任务（可以多次，每次 hold 要对应一次 release）。已经在转的任务继续转完"""
@@ -165,21 +177,31 @@ class JobManager:
             job.update(kw)
 
     def _loop(self):
+        idle = 0.0
         while True:
+            if self._closed:
+                with self._lock:
+                    self._worker = None
+                return
             if self.held():     # 等到放开再取下一条；这期间线程不退出，放开后接着干
                 time.sleep(0.2)
                 continue
             try:
-                job = self._q.get(timeout=5)
+                job = self._q.get(timeout=0.2)
+                idle = 0.0
                 if self.held():   # 等在 get 里的时候被 hold 了（审查发现）：放回队首，保持顺序，等放开
                     with self._q.mutex:
                         self._q.queue.appendleft(job)
                     continue
             except queue.Empty:
+                idle += 0.2
+                if idle < 5.0:       # 空闲 5 秒才退出（以前是 get 等 5 秒；现在 0.2 秒一醒，好随时响应 close）
+                    continue
                 with self._lock:
                     if self._q.empty():
                         self._worker = None  # 空闲退出；下次提交会再启动
                         return
+                idle = 0.0
                 continue
             self._set(job, status="running", stage="开始", started_at=time.time())
             cfg = None

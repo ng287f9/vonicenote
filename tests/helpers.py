@@ -123,7 +123,59 @@ class AppTestCase(unittest.TestCase):
         if self.llm_server:
             self.llm_server.close()
             self.llm_server = None
-        self._tmp.cleanup()
+        self._stop_background()
+        self._cleanup_tmp()
+
+    # ---- 后台线程 / 对象：测试结束时必须先让它们停下来，再删临时目录
+    # （否则它们还在往临时目录写文件，删目录会遇到 “Directory not empty”，在慢的 CI 机器上让随便哪个测试偶发失败）
+    def stop_later(self, closer, label=""):
+        """登记一个测试结束时要调用的“停止”函数（比如 jm.close）。按登记的相反顺序调用"""
+        self.__dict__.setdefault("_closers", []).append((closer, label or getattr(closer, "__qualname__", "?")))
+        return closer
+
+    def job_manager(self, **kw):
+        """创建一个 JobManager 并登记：测试结束时自动 close（等 worker 退出）"""
+        from voicenote.jobs import JobManager
+        jm = JobManager(**kw)
+        self.stop_later(lambda: jm.close(timeout=10), "JobManager")
+        return jm
+
+    def _stop_background(self):
+        problems = []
+        for closer, label in reversed(self.__dict__.get("_closers", [])):
+            try:
+                closer()
+            except Exception as e:                       # 停不下来：记下来，清理完目录之后让测试失败并说清楚是谁
+                problems.append(f"{label}: {type(e).__name__}: {e}")
+        for t in self.__dict__.get("background_threads", []):
+            t.join(timeout=5)
+            if t.is_alive():
+                problems.append(f"线程 {t.name} 5 秒内没有退出")
+        self._bg_problems = problems
+
+    def _cleanup_tmp(self):
+        import shutil
+        import time as _t
+        last = None
+        for _ in range(20):                              # 后台线程刚收尾时还可能有最后一次写入：重试几次，仍失败再报错
+            try:
+                shutil.rmtree(self._tmp.name)
+                last = None
+                break
+            except FileNotFoundError:
+                last = None
+                break
+            except OSError as e:
+                last = e
+                _t.sleep(0.05)
+        try:
+            self._tmp.cleanup()
+        except OSError:
+            pass
+        if last is not None:
+            raise last
+        if self._bg_problems:
+            raise AssertionError("测试结束时后台资源没有正常停下：" + "；".join(self._bg_problems))
 
     def write_config(self, **extra):
         conf = {"output_dir": str(self.tmp / "out"), "db_path": str(self.tmp / "db.sqlite"),

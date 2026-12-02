@@ -274,6 +274,23 @@ class SameCommandTest(unittest.TestCase):
         self.assertFalse(lc.same_command(0, argv, self.run_ps(same)))
         self.assertFalse(lc.same_command(5, [], self.run_ps(same)))
 
+    def test_non_ascii_device_names_survive_a_non_utf8_ps(self):
+        """审查发现：ps 在 C locale 下把中文转义成 M-xx，整串比较永远对不上，遗留的录音进程就杀不掉。
+        所以只比较 ASCII 部分（可执行文件、选项、含会话目录名的路径）"""
+        argv = ["ffmpeg", "-i", ":“glenn_chou17”的麦克风", "-y", "/x/live/20261202-103000-ab12/mic.pcm"]
+        escaped = "ffmpeg -i :@M^]M-gM^ZM^DM-iM-:M-&M-eM^EM^K -y /x/live/20261202-103000-ab12/mic.pcm"
+        self.assertTrue(lc.same_command(5, argv, self.run_ps(escaped + "\n")))
+        other = "ffmpeg -i :@M^]M-g -y /x/live/20261202-999999-ffff/mic.pcm"       # 同样是 ffmpeg，但是另一个会话的文件
+        self.assertFalse(lc.same_command(5, argv, self.run_ps(other)))
+        self.assertFalse(lc.same_command(5, argv, self.run_ps("/usr/bin/python3 /x/live/20261202-103000-ab12/mic.pcm")))
+        self.assertFalse(lc.same_command(5, argv, self.run_ps("ffmpeg -i :x")))
+
+    def test_ascii_signature_drops_non_ascii_and_ps_escapes(self):
+        self.assertEqual(lc.ascii_signature("ffmpeg -y /x/mic.pcm"), ["ffmpeg", "-y", "/x/mic.pcm"])
+        self.assertEqual(lc.ascii_signature("a 麦克风 b"), ["a", "b"])               # 原样的非 ASCII
+        self.assertEqual(lc.ascii_signature("a @M^]M-gM^ZM^D b"), ["a", "b"])      # ps 转义出来的（M-x、M^x）
+        self.assertEqual(lc.ascii_signature(""), [])
+
     def test_ps_failing_to_run_means_not_the_same(self):
         def boom(argv, **kw):
             raise OSError("no ps")

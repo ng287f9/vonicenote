@@ -26,10 +26,11 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .audio, sb.isValid, let block = CMSampleBufferGetDataBuffer(sb) else { return }
-        var length = 0
-        var pointer: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
-                                          dataPointerOut: &pointer) == kCMBlockBufferNoErr, let base = pointer, length > 0
+        let length = CMBlockBufferGetDataLength(block)
+        guard length > 0 else { return }
+        // 不假设缓冲区是连续的：用 CopyDataBytes 把全部内容拷到自己的数组里（连续与否都对）
+        var raw = [UInt8](repeating: 0, count: length)
+        guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: &raw) == kCMBlockBufferNoErr
         else { return }
         var isFloat = true
         if let fmt = CMSampleBufferGetFormatDescription(sb),
@@ -40,7 +41,8 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
         if isFloat {
             let count = length / MemoryLayout<Float>.size
             out.reserveCapacity(count * 2)
-            base.withMemoryRebound(to: Float.self, capacity: count) { floats in
+            raw.withUnsafeBytes { buf in
+                let floats = buf.bindMemory(to: Float.self)
                 for i in 0..<count {
                     let v = max(-1.0, min(1.0, floats[i])) * 32767.0
                     var s = Int16(v.rounded())
@@ -48,14 +50,16 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
                 }
             }
         } else {
-            out = Data(bytes: base, count: length)
+            out = Data(raw)
         }
         queue.async {
-            out.withUnsafeBytes { raw in
+            out.withUnsafeBytes { buf in
                 var off = 0
-                while off < raw.count {
-                    let n = write(self.fd, raw.baseAddress! + off, raw.count - off)
-                    if n <= 0 { break }
+                while off < buf.count {
+                    let n = write(self.fd, buf.baseAddress! + off, buf.count - off)
+                    if n < 0 && errno == EINTR { continue }
+                    // 写不进去（磁盘满等）：不能悄悄丢掉这一块，否则后面的声音全部错位。直接报错退出，调用方会看到并保存已有的部分
+                    if n <= 0 { fail("写文件失败：\(String(cString: strerror(errno)))", code: 2) }
                     off += n
                 }
             }
@@ -64,6 +68,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        finish()   // 先把已经收到的写完、落盘，再报错退出
         fail("录音被系统停止：\(error.localizedDescription)", code: 3)
     }
 
@@ -72,7 +77,7 @@ final class Sink: NSObject, SCStreamOutput, SCStreamDelegate {
 
 let args = CommandLine.arguments
 guard args.count == 2 else { fail("用法：vn-syscapture <输出文件>", code: 2) }
-let fd = open(args[1], O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+let fd = open(args[1], O_WRONLY | O_CREAT | O_APPEND, 0o600)   // 只追加，从不截断已有的内容
 guard fd >= 0 else { fail("打不开输出文件 \(args[1])：\(String(cString: strerror(errno)))", code: 2) }
 
 let sink = Sink(fd: fd)

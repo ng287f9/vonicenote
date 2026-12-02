@@ -1269,6 +1269,8 @@ const SETTINGS_UI = [
   ["llm_max_output_tokens", "int", "最大输出额度（token）", "带“思考”的模型（如 DeepSeek 推理模型）可能把输出额度全用在思考上、没有回答。遇到时会自动从 4096 调大，最多到这个数；接口不接受这么大时会自动退到它允许的上限"],
   ["llm_tidy", "bool", "转写后整理口语", "去掉语气词、停顿和思考时的重复，加标点并断句（只删语气词和重复，不改别的）；需要上面的大模型已配置。注意：配置了大模型后默认开启，转写完成就会把这份转写稿的文字发给大模型服务；不想自动发送就关掉"],
   ["llm_proofread", "bool", "转写后用大模型核对", "按你以前的修改记录（术语、英文缩写）核对新转写；需要上面的大模型已配置，且已有学习记录。同样会把转写稿文字和你的修改记录发给大模型服务；不想自动发送就关掉"],
+  ["live_auto_transcribe", "bool", "实时录音结束后自动转写", "点“结束并转写”后，录音保存好就自动加入转录队列。关掉的话，录音只保存到待转录列表里，由你勾选再转"],
+  ["live_system_audio", "text", "实时录音的电脑声音来源", "screencapturekit（推荐，不用改输出设备）/ none / device:BlackHole 2ch（用虚拟声卡）。线上会议用"],
   ["assemblyai_api_key", "secret", "AssemblyAI key", "只在选 assemblyai 时需要"],
   ["deepgram_api_key", "secret", "Deepgram key", "只在选 deepgram 时需要"],
   ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],

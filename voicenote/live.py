@@ -21,7 +21,7 @@ from . import config as C
 from . import live_capture as lc
 from . import transcript as T
 
-SID_RE = re.compile(r"\d{8}-\d{6}-[0-9a-f]{4}\Z")   # \Z 不是 $：$ 会放过末尾的换行
+SID_RE = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}\Z")   # \Z 不是 $（$ 会放过末尾的换行）；[0-9] 不是 \d（\d 会匹配别的文字里的数字）
 LANG_RE = re.compile(r"(auto|multi|[a-z]{2,3}(-[A-Za-z]{2,4})?)\Z")
 ACTIVE = ("recording", "stopping", "finalizing")
 PCM_NAMES = ("mic.pcm", "system.pcm")
@@ -37,6 +37,8 @@ EXIT_HINTS = {4: "没有“屏幕与系统录音”权限：系统设置 → 隐
 class LiveError(ValueError):
     """操作没有做成（界面里作为提示显示）"""
 
+    logged = False      # 已经写进日志了（不重复记）
+
 
 class Busy(LiveError):
     """已经有一段实时录音在进行"""
@@ -47,7 +49,8 @@ class Deps:
 
     def __init__(self, **kw):
         self.launcher = lc.Launcher()
-        self.clock = time.time
+        self.clock = time.time                # 墙上时间：写进记录、算录音时间
+        self.mono = None                      # 单调时钟：只用来比较两路“第一帧到达”的先后（默认 time.monotonic；测试里和 clock 同一个）
         self.sleep = time.sleep
         self.devices = lc.list_audio_devices
         self.ensure_syscapture = lambda cfg: lc.ensure_syscapture(C.CONFIG_PATH.parent)
@@ -58,7 +61,7 @@ class Deps:
         self.release = lambda: None
         self.disk_free = lambda path: shutil.disk_usage(path).free
         self.server_pid = os.getpid
-        self.process_cmdline = lc.process_cmdline
+        self.process_started = lc.process_started
         self.same_command = lc.same_command
         self.kill_pid = lc.kill_pid
         self.stop_process = lc.stop_process
@@ -66,6 +69,8 @@ class Deps:
         self.threads = True                   # 是否起监控线程（测试里关掉，直接调 tick）
         self.startup_wait = 8.0               # 启动后最多等多久，每一路都要有第一批数据
         self.__dict__.update(kw)
+        if self.mono is None:
+            self.mono = time.monotonic if self.clock is time.time else self.clock
 
 
 # ---------------------------------------------------------------- 路径、编号、meta
@@ -134,10 +139,10 @@ class _Active:
         self.sid, self.dir, self.meta, self.specs = sid, d, meta, specs
         self.procs = {}                    # name -> 进程；"caffeinate" 也在里面
         self.mlock = threading.RLock()     # 保护 meta 的读写
-        self.oplock = threading.Lock()     # 同一时间只有一个 stop / discard
         self.stop_event = threading.Event()
         self.thread = None
         self.held = False
+        self.starting = False              # 正在启动录音进程：这期间不能结束或放弃
         self.last_size = {}
         self.last_growth = {}
         self.peak10 = {}
@@ -148,8 +153,14 @@ class _Active:
 class Manager:
     def __init__(self, deps: Deps = None):
         self.deps = deps or Deps()
-        self._lock = threading.RLock()
+        self._lock = threading.RLock()     # 只保护下面几个字典 / 标志，里面不跑外部命令
         self._active = {}                  # sid -> _Active
+        self._starting = False             # 有一个 start 正在进行（慢的外部命令在锁外跑）
+        self._oplocks = {}                 # sid -> Lock：同一个会话同一时间只有一个 stop / discard（包括从磁盘重试的）
+
+    def _oplock(self, sid) -> threading.Lock:
+        with self._lock:
+            return self._oplocks.setdefault(sid, threading.Lock())
 
     # ------------------------------------------------------------ 设备
     def devices_info(self, cfg) -> dict:
@@ -161,57 +172,96 @@ class Manager:
 
     # ------------------------------------------------------------ 开始
     def start(self, cfg, body: dict) -> dict:
-        d_ = self.deps
-        p = validate_params(cfg, body)
         with self._lock:
-            if self._active:
+            if self._active or self._starting:
                 raise Busy("已经有一段实时录音在进行，请先结束它")
-            free = d_.disk_free(self._ensure_root(cfg))
-            need = float(cfg.get("live_min_free_gb", 1.0)) * 1e9
-            if free < need:
-                raise LiveError(f"磁盘剩余空间只有 {free / 1e9:.1f} GB，少于 {need / 1e9:.1f} GB，不开始录音")
-            devices = d_.devices()
-            try:
-                mic = lc.resolve_mic(p["mic"], devices)
-                system = lc.resolve_system(p["system"], devices)
-                sc_bin = str(d_.ensure_syscapture(cfg)) if system and system[0] == lc.SYSTEM_SCK else ""
-                now = d_.clock()
-                sid = new_sid(now)
-                d = session_dir(cfg, sid)
-                specs = lc.build_specs(d, mic, system, sc_bin)      # 只构造命令，不碰磁盘：参数不对就不会留下空目录
-                d.mkdir(parents=True)
-            except lc.CaptureError as e:
-                raise LiveError(str(e)) from None
-            title = p["title"] or default_title(now)
-            meta = {"sid": sid, "title": title, "state": "recording", "language": p["language"], "num_speakers": p["num_speakers"],
-                    "started_wall": now, "started": _iso(now), "ended_wall": None, "server_pid": d_.server_pid(),
-                    "auto_transcribe": bool(cfg.get("live_auto_transcribe", True)),
-                    "max_hours": float(cfg.get("live_max_hours", 6)),
-                    "sources": {s.name: {"label": s.label, "argv": s.argv, "pid": None, "first_data": None, "exit": None,
-                                         "seconds": 0.0} for s in specs},
-                    "caffeinate": None, "error": None, "result": None}
-            sess = _Active(sid, d, meta, specs)
-            self._active[sid] = sess
-            write_meta(d, meta)       # 先写下来：之后哪怕服务器在启动录音进程的中途崩溃，也能找到遗留的进程
+            self._starting = True
+        try:
+            sess = self._prepare(cfg, body)             # 校验、磁盘、设备、编译小程序：慢，在锁外
+        except LiveError as e:
+            with self._lock:
+                self._starting = False
+            if not e.logged:
+                activity.error(cfg, "实时转录：开始失败", str(e))
+                e.logged = True
+            raise
+        except BaseException:
+            with self._lock:
+                self._starting = False
+            raise
         try:
             self._launch(sess)
         except Exception as e:
             self._abort_start(cfg, sess, str(e))
-            raise LiveError(str(e)) from None
+            err = LiveError(str(e))
+            err.logged = True
+            raise err from None
+        finally:
+            with self._lock:
+                self._starting = False
+        d_ = self.deps
         d_.hold()
         sess.held = True
         with sess.mlock:
-            write_meta(d, meta)
+            write_meta(sess.dir, sess.meta)
+        sess.starting = False
         if d_.threads:
-            sess.thread = threading.Thread(target=self._loop, args=(cfg, sess), name=f"live-{sid}", daemon=True)
-            sess.thread.start()
-        activity.log(cfg, "实时转录：开始", "；".join(s.label for s in specs), target=title)
+            self._start_thread(cfg, sess)
+        activity.log(cfg, "实时转录：开始", "；".join(s.label for s in sess.specs), target=sess.meta["title"])
         return self.summary(cfg, sess=sess)
 
-    def _ensure_root(self, cfg) -> Path:
+    def _prepare(self, cfg, body) -> _Active:
+        d_ = self.deps
+        p = validate_params(cfg, body)
         root = live_dir(cfg)
         root.mkdir(parents=True, exist_ok=True)
-        return root
+        free = d_.disk_free(root)
+        need = float(cfg.get("live_min_free_gb", 1.0)) * 1e9
+        if free < need:
+            raise LiveError(f"磁盘剩余空间只有 {free / 1e9:.1f} GB，少于 {need / 1e9:.1f} GB，不开始录音")
+        try:
+            devices = d_.devices()
+            mic = lc.resolve_mic(p["mic"], devices)
+            system = lc.resolve_system(p["system"], devices)
+            sc_bin = str(d_.ensure_syscapture(cfg)) if system and system[0] == lc.SYSTEM_SCK else ""
+        except lc.CaptureError as e:
+            raise LiveError(str(e)) from None
+        now = d_.clock()
+        for _ in range(20):                              # 同一秒内的随机后缀碰撞（2^-16）：换一个，不要变成 500
+            sid = new_sid(now)
+            d = session_dir(cfg, sid)
+            try:
+                specs = lc.build_specs(d, mic, system, sc_bin)      # 只构造命令，不碰磁盘：参数不对就不会留下空目录
+            except lc.CaptureError as e:
+                raise LiveError(str(e)) from None
+            try:
+                d.mkdir(parents=True)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise LiveError("生成不出不重复的会话编号，请再试一次")
+        title = p["title"] or default_title(now)
+        meta = {"sid": sid, "title": title, "state": "recording", "language": p["language"], "num_speakers": p["num_speakers"],
+                "started_wall": now, "started": _iso(now), "ended_wall": None,
+                "server_pid": d_.server_pid(), "server_started": d_.process_started(d_.server_pid()),
+                "auto_transcribe": bool(cfg.get("live_auto_transcribe", True)),
+                "max_hours": float(cfg.get("live_max_hours", 6)),
+                "sources": {s.name: {"label": s.label, "argv": s.argv, "pid": None, "first_data": None, "first_data_wall": None,
+                                     "exit": None, "seconds": 0.0} for s in specs},
+                "caffeinate": None, "error": None, "result": None}
+        sess = _Active(sid, d, meta, specs)
+        sess.starting = True
+        with self._lock:
+            self._active[sid] = sess
+        with sess.mlock:
+            write_meta(d, meta)       # 先写下来：之后哪怕服务器在启动录音进程的中途崩溃，也能找到遗留的进程
+        return sess
+
+    def _start_thread(self, cfg, sess) -> None:
+        sess.stop_event = threading.Event()
+        sess.thread = threading.Thread(target=self._loop, args=(cfg, sess), name=f"live-{sess.sid}", daemon=True)
+        sess.thread.start()
 
     def _launch(self, sess: _Active) -> None:
         """启动每一路录音进程，并等到每一路都有第一批数据（记下第一帧到达的时间，混音对齐要用）"""
@@ -290,7 +340,8 @@ class Manager:
                 sess.last_growth[name] = now          # 还没有数据：从现在开始计“多久没数据”
             sess.last_size[name] = size
             if size > 0 and src["first_data"] is None:
-                src["first_data"] = now
+                src["first_data"] = self.deps.mono()      # 单调时钟：只用来比较两路的先后，不受系统改时间的影响
+                src["first_data_wall"] = now
             return src["first_data"] is not None
 
     def _loop(self, cfg, sess) -> None:
@@ -328,7 +379,10 @@ class Manager:
             started = sess.meta["started_wall"]
             if now - started >= QUIET_WARN and sess.peak10.get(spec.name, 1.0) < QUIET_PEAK:
                 warnings.append(f"{spec.label}最近 {int(QUIET_WARN)} 秒一直没有声音（检查麦克风、音量、是否静音）")
-        sess.warnings = warnings
+        if sess.tick_n % 30 == 0:
+            lc.trim_log(sess.dir / "capture.log")             # 录音进程可能一直往日志里写报错
+        with sess.mlock:
+            sess.warnings = warnings
         elapsed = now - sess.meta["started_wall"]
         if elapsed >= sess.meta["max_hours"] * 3600:
             self._auto_stop(cfg, sess, f"到了最长录音时间（{sess.meta['max_hours']:g} 小时）")
@@ -336,7 +390,6 @@ class Manager:
             self._auto_stop(cfg, sess, "磁盘快满了")
 
     def _auto_stop(self, cfg, sess, why) -> None:
-        sess.stop_event.set()
         activity.log(cfg, "实时转录：自动结束", why, target=sess.meta["title"])
         try:
             self.stop(cfg, sess.sid, reason=why)
@@ -357,6 +410,7 @@ class Manager:
                 return self._summary_from_disk(d)
         with sess.mlock:
             meta = json.loads(json.dumps(sess.meta))
+            warnings = list(sess.warnings)
         now = d_.clock()
         end = meta.get("ended_wall") or now
         sources = {}
@@ -367,7 +421,7 @@ class Manager:
                                   "level": round(lc.tail_level(spec.out_path, 0.5), 3) if alive else 0.0}
         return {"session": {"sid": sess.sid, "title": meta["title"], "state": meta["state"],
                             "elapsed": round(end - meta["started_wall"], 1), "started": meta["started"],
-                            "sources": sources, "warnings": list(sess.warnings), "error": meta.get("error"),
+                            "sources": sources, "warnings": warnings, "error": meta.get("error"),
                             "result": meta.get("result"), "segments": [], "lag": 0, "skipped_seconds": 0, "worker": None}}
 
     def _summary_from_disk(self, d: Path) -> dict:
@@ -400,24 +454,38 @@ class Manager:
         return None
 
     # ------------------------------------------------------------ 结束
-    def stop(self, cfg, sid: str, reason: str = "用户结束") -> dict:
-        """结束录音：停进程 → 混音编码 → 校验时长 → 放进上传文件夹 → 删 PCM → 加入转录队列。
-        任何一步失败都保留 PCM，会话标成 failed，可以再点“结束”重试。"""
-        d_ = self.deps
-        d = session_dir(cfg, sid)
+    def _load(self, cfg, sid, allow_from_disk) -> _Active:
+        """拿到要操作的会话：在内存里的直接用；不在的（服务器重启后的 interrupted，或上次 failed 的）从磁盘载入。
+        调用方必须已经持有这个 sid 的操作锁"""
         with self._lock:
             sess = self._active.get(sid)
-        if sess is None:                       # 不在内存里：服务器重启后的 interrupted，或上次 failed 的
-            meta = read_meta(d)
-            if meta["state"] not in ("interrupted", "failed"):
-                raise LiveError({"done": "这段录音已经保存过了", "discarded": "这段录音已经放弃了"}.get(meta["state"], f"现在不能结束（状态：{meta['state']}）"))
-            sess = _Active(sid, d, meta, [])
-        if not sess.oplock.acquire(blocking=False):
-            raise LiveError("正在结束这段录音，请稍等")
+        if sess is not None:
+            if sess.starting:
+                raise LiveError("这段录音正在启动，请等它开始后再操作")
+            return sess
+        d = session_dir(cfg, sid)
+        meta = read_meta(d)
+        if meta["state"] not in allow_from_disk:
+            raise LiveError(self._why_not(meta["state"]))
+        return _Active(sid, d, meta, [])
+
+    @staticmethod
+    def _why_not(state) -> str:
+        return {"done": "这段录音已经保存了", "discarded": "这段录音已经放弃了",
+                "finalizing": "正在保存这段录音，请稍等"}.get(state, f"现在不能这样操作（状态：{state}）")
+
+    def stop(self, cfg, sid: str, reason: str = "用户结束") -> dict:
+        """结束录音：停进程 → 混音编码 → 校验时长 → 放进上传文件夹 → 删 PCM → 加入转录队列。
+        任何一步失败都保留 PCM，会话标成 failed，可以再点“结束”重试。同一个会话同一时间只有一个 stop / discard。"""
+        session_dir(cfg, sid)
+        lock = self._oplock(sid)
+        if not lock.acquire(blocking=False):
+            raise LiveError("正在处理这段录音（结束或放弃），请稍等")
         try:
+            sess = self._load(cfg, sid, ("interrupted", "failed"))
             return self._stop_locked(cfg, sess, reason)
         finally:
-            sess.oplock.release()
+            lock.release()
 
     def _stop_locked(self, cfg, sess, reason) -> dict:
         d_ = self.deps
@@ -430,7 +498,7 @@ class Manager:
                 sess.stop_event.set()
                 if sess.thread and sess.thread is not threading.current_thread():
                     sess.thread.join(timeout=5)
-                self._stop_procs(sess)
+                self._stop_procs(sess)              # 有进程停不掉就抛错：不能一边还在录一边去编码
                 with sess.mlock:
                     meta["ended_wall"] = d_.clock()
                     write_meta(d, meta)
@@ -441,35 +509,54 @@ class Manager:
                 write_meta(d, meta)
             result = self._finalize(cfg, sess)
         except Exception as e:
-            msg = str(e) if isinstance(e, LiveError) or isinstance(e, lc.CaptureError) else f"{type(e).__name__}: {e}"
+            msg = str(e) if isinstance(e, (LiveError, lc.CaptureError)) else f"{type(e).__name__}: {e}"
             with sess.mlock:
-                meta.update(state="failed", error=msg)
-                if meta.get("ended_wall") is None:
-                    meta["ended_wall"] = d_.clock()
-                try:
-                    write_meta(d, meta)
-                except OSError:
-                    pass
+                if self._on_disk_state(d) != "done":      # 磁盘上已经是“已保存”就不要改回失败（别的请求先成功了）
+                    meta.update(state="failed" if meta["state"] != "recording" else meta["state"], error=msg)
+                    if meta.get("ended_wall") is None:
+                        meta["ended_wall"] = d_.clock()
+                    try:
+                        write_meta(d, meta)
+                    except OSError:
+                        pass
             self._release(sess)
-            with self._lock:
-                self._active.pop(sess.sid, None)
+            if meta["state"] == "failed":
+                with self._lock:
+                    self._active.pop(sess.sid, None)
             activity.error(cfg, "实时转录：结束失败", f"{msg}（录音数据还在 {d}，可以再点“结束”重试）", target=title)
-            raise LiveError(f"保存失败：{msg}。录音数据还在，可以再试一次") from None
+            err = LiveError(f"保存失败：{msg}。录音数据还在，可以再试一次")
+            err.logged = True
+            raise err from None
         with self._lock:
             self._active.pop(sess.sid, None)
         return result
 
+    @staticmethod
+    def _on_disk_state(d) -> str:
+        try:
+            return read_meta(d).get("state", "")
+        except LiveError:
+            return ""
+
     def _stop_procs(self, sess) -> None:
+        """停掉所有录音进程。停不掉的（SIGKILL 之后还活着）：抛错，不继续往下删或编码"""
         d_ = self.deps
+        stuck = []
         for name, proc in list(sess.procs.items()):
             try:
                 how = d_.stop_process(proc, sleep=d_.sleep)
             except Exception as e:
                 how = f"停止时出错：{e}"
-            if name in sess.meta["sources"]:
-                code = proc.poll()
-                sess.meta["sources"][name]["exit"] = code if code is not None else sess.meta["sources"][name]["exit"]
-                sess.meta["sources"][name]["stopped_by"] = how
+            if lc.UNKILLABLE in how or how.startswith("停止时出错"):
+                stuck.append(name)
+            with sess.mlock:
+                if name in sess.meta["sources"]:
+                    code = proc.poll()
+                    src = sess.meta["sources"][name]
+                    src["exit"] = code if code is not None else src["exit"]
+                    src["stopped_by"] = how
+        if stuck:
+            raise LiveError("有录音进程没停下来（" + "、".join(stuck) + "），为了不丢数据没有继续。请在“活动监视器”里结束它们，再试一次")
 
     def _release(self, sess) -> None:
         if sess.held:
@@ -483,42 +570,53 @@ class Manager:
         have = {n: s for n, s in srcs.items() if (d / f"{n}.pcm").is_file() and (d / f"{n}.pcm").stat().st_size >= lc.BYTES_PER_SEC // 2}
         if not have:
             raise LiveError("没有录到任何声音（每一路都不到半秒）")
-        base = min(s["first_data"] if s.get("first_data") is not None else meta["started_wall"] for s in have.values())
+        # 两路对齐：晚出第一帧的那一路前面补静音。比较用单调时钟；老的记录（没有单调时间）退回墙上时间
+        firsts = {n: (s.get("first_data") if s.get("first_data") is not None else meta["started_wall"]) for n, s in have.items()}
+        base = min(firsts.values())
         inputs, expected = [], 0.0
-        for n, s in have.items():
-            first = s["first_data"] if s.get("first_data") is not None else base
-            delay = max(0, int(round((first - base) * 1000.0)))
-            secs = lc.pcm_seconds(d / f"{n}.pcm")
-            srcs[n]["seconds"] = round(secs, 2)
-            srcs[n]["delay_ms"] = round(delay)
-            inputs.append((d / f"{n}.pcm", delay))
-            expected = max(expected, delay / 1000.0 + secs)
+        with sess.mlock:
+            for n in have:
+                delay = max(0, int(round((firsts[n] - base) * 1000.0)))
+                secs = lc.pcm_seconds(d / f"{n}.pcm")
+                srcs[n]["seconds"] = round(secs, 2)
+                srcs[n]["delay_ms"] = delay
+                inputs.append((d / f"{n}.pcm", delay))
+                expected = max(expected, delay / 1000.0 + secs)
         up = Path(cfg["upload_dir"])
         up.mkdir(parents=True, exist_ok=True)
         stem = (T.sanitize_name(meta["title"]) or default_title(meta["started_wall"]))[:60]
-        dest, n = up / f"{stem}.m4a", 1
-        while dest.exists():
-            n += 1
-            dest = up / f"{stem} ({n}).m4a"
-        part = up / f".{dest.stem}.part.m4a"
+        part = up / f".{stem}.{d.name}.part.m4a"
         try:
             d_.encode(inputs, part)
             dur = d_.probe(part)
             if abs(dur - expected) > DURATION_TOLERANCE:
                 raise LiveError(f"编码后的时长（{dur:.1f} 秒）和录到的时长（{expected:.1f} 秒）对不上，没有保存")
-            os.replace(part, dest)
+            dest = self._place(part, up, stem)
         finally:
             part.unlink(missing_ok=True)
-        os.utime(dest, (meta["started_wall"], meta["started_wall"]))      # 上传录音的“录音时间”取文件修改时间：用开始录音的时间
-        for name in PCM_NAMES:                                              # 到这里 m4a 已经好了，才删 PCM
-            (d / name).unlink(missing_ok=True)
+        # 从这里开始 m4a 已经就位：后面任何一步出问题都不能把这次保存当成失败（录音已经安全了）
+        try:
+            os.utime(dest, (meta["started_wall"], meta["started_wall"]))      # 上传录音的“录音时间”取文件修改时间：用开始录音的时间
+        except OSError as e:
+            activity.error(cfg, "实时转录：设置录音时间失败", str(e), target=meta["title"])
+        with sess.mlock:
+            meta.update(state="saved", result={"path": str(dest)})          # 先在磁盘上记一笔：崩溃后恢复时知道已经保存过，不会再存一份
+            try:
+                write_meta(d, meta)
+            except OSError:
+                pass
+        if not cfg.get("live_keep_pcm"):                                    # m4a 已经好了，才删 PCM（live_keep_pcm：调试用，留着）
+            for name in PCM_NAMES:
+                try:
+                    (d / name).unlink(missing_ok=True)
+                except OSError as e:
+                    activity.error(cfg, "实时转录：删除原始 PCM 失败", str(e), target=meta["title"])
         rec_id = _rec_id(dest)
         job_id, note = None, None
         if meta.get("auto_transcribe", True) and d_.submit:
             try:
                 made = d_.submit([{"id": rec_id, "title": meta["title"], "path": str(dest), "recorded": meta["started"]}],
-                                 language=meta["language"],
-                                 num_speakers=meta.get("num_speakers"))
+                                 language=meta["language"], num_speakers=meta.get("num_speakers"))
                 job_id = made[0]["id"] if made else None
             except Exception as e:                  # 录音已经保存好了：加不进队列只提示，不当作失败
                 note = f"录音已保存，但没能加入转录队列：{e}"
@@ -526,51 +624,104 @@ class Manager:
         result = {"rec_id": rec_id, "job_id": job_id, "path": str(dest), "duration": round(dur, 1), "note": note}
         with sess.mlock:
             meta.update(state="done", result=result, error=None)
-            write_meta(d, meta)
+            try:
+                write_meta(d, meta)
+            except OSError as e:                   # 写不了“已完成”也没关系：m4a、任务都已经有了
+                activity.error(cfg, "实时转录：写会话记录失败", str(e), target=meta["title"])
         parts = "，".join(f"{srcs[k]['label']} {srcs[k]['seconds']:.0f}s" for k in have)
         activity.log(cfg, "实时转录：结束", f"{meta['title']}，{dur:.0f} 秒（{parts}）；已保存为 {dest.name}" +
                      ("，已加入转录队列" if job_id else ""), target=meta["title"], secs=dur)
         return result
 
+    @staticmethod
+    def _place(part: Path, up: Path, stem: str) -> Path:
+        """把编码好的文件放到 upload_dir 里，**绝不覆盖**已有的同名文件：用硬链接（目标已存在就失败），冲突就换 “(2)”“(3)”"""
+        n = 1
+        while True:
+            dest = up / (f"{stem}.m4a" if n == 1 else f"{stem} ({n}).m4a")
+            try:
+                os.link(part, dest)
+                return dest
+            except FileExistsError:
+                n += 1
+                if n > 500:
+                    raise LiveError("upload 文件夹里同名文件太多，没法保存") from None
+            except OSError:
+                if dest.exists():              # 不支持硬链接的文件系统：退回“先判断再改名”（有极小的竞争窗口）
+                    n += 1
+                    continue
+                os.rename(part, dest)
+                return dest
+
     # ------------------------------------------------------------ 放弃
     def discard(self, cfg, sid: str, confirm=False) -> dict:
-        """放弃：停录音，删掉这个会话的 PCM。已经保存的（done）不能放弃"""
+        """放弃：停录音，删掉这个会话的 PCM。已经保存的（done）不能放弃。先把状态写成“已放弃”，再删文件"""
         if confirm is not True:
             raise LiveError("放弃录音需要确认（confirm: true）")
         d = session_dir(cfg, sid)
-        with self._lock:
-            sess = self._active.get(sid)
-        if sess is None:
-            meta = read_meta(d)
-            if meta["state"] not in ("interrupted", "failed"):
-                raise LiveError({"done": "这段录音已经保存了，不能放弃", "discarded": "已经放弃过了"}.get(meta["state"], f"现在不能放弃（状态：{meta['state']}）"))
-            sess = _Active(sid, d, meta, [])
-        if not sess.oplock.acquire(blocking=False):
-            raise LiveError("正在结束这段录音，不能放弃")
+        lock = self._oplock(sid)
+        if not lock.acquire(blocking=False):
+            raise LiveError("正在处理这段录音（结束或放弃），请稍等")
         try:
-            if sess.meta["state"] in ("finalizing",):
+            sess = self._load(cfg, sid, ("interrupted", "failed"))
+            if sess.meta["state"] in ("finalizing", "saved"):
                 raise LiveError("正在保存，不能放弃")
             sess.stop_event.set()
             if sess.thread and sess.thread is not threading.current_thread():
                 sess.thread.join(timeout=5)
-            self._stop_procs(sess)
-            for name in PCM_NAMES:
-                (d / name).unlink(missing_ok=True)
+            self._stop_procs(sess)                        # 停不掉就抛错，什么都不删（进程还在录，队列也继续挂着）
+            self._release(sess)                           # 进程都停了：不管后面成败，转录队列都要放开
             with sess.mlock:
                 sess.meta.update(state="discarded", ended_wall=self.deps.clock())
-                write_meta(d, sess.meta)
-            self._release(sess)
+                try:
+                    write_meta(d, sess.meta)              # 写不了状态就不删：PCM 还在，会话标成中断，用户可以再试
+                except OSError:
+                    sess.meta.update(state="interrupted", error="放弃时写不了会话记录，录音数据没有删除")
+                    with self._lock:
+                        self._active.pop(sid, None)
+                    raise
             with self._lock:
                 self._active.pop(sid, None)
+            for name in PCM_NAMES:
+                (d / name).unlink(missing_ok=True)
             activity.log(cfg, "实时转录：放弃", "录音数据已删除", target=sess.meta["title"])
             return {"ok": True}
         finally:
-            sess.oplock.release()
+            lock.release()
+
+    # ------------------------------------------------------------ 服务器退出
+    def shutdown(self, cfg) -> list:
+        """服务器退出前调用：停掉所有还在录的会话的录音进程（**不删 PCM**），状态标成 interrupted，下次启动后可以保存或放弃。
+        否则录音进程会在服务器死后继续录（监控线程也没了，到点不会自动停）。返回处理了哪些 sid"""
+        with self._lock:
+            sessions = list(self._active.values())
+        done = []
+        for sess in sessions:
+            if sess.starting or sess.meta["state"] != "recording":
+                continue
+            try:
+                sess.stop_event.set()
+                self._stop_procs(sess)
+            except LiveError:
+                pass
+            with sess.mlock:
+                sess.meta.update(state="interrupted", ended_wall=self.deps.clock(),
+                                 error="服务器退出时这段录音还没结束（已录的部分还在）")
+                try:
+                    write_meta(sess.dir, sess.meta)
+                except OSError:
+                    pass
+            self._release(sess)
+            with self._lock:
+                self._active.pop(sess.sid, None)
+            activity.log(cfg, "实时转录：服务器退出，录音已中断", "已录的部分保留，下次启动后可以保存或放弃", target=sess.meta["title"])
+            done.append(sess.sid)
+        return done
 
     # ------------------------------------------------------------ 恢复
     def recover(self, cfg) -> list:
         """服务器启动时调用：找到上次还在录的会话，结束遗留的录音进程（先核对 pid 的命令行确实是我们当初启动的），
-        把会话标成 interrupted，等用户选择保存还是放弃。返回处理了哪些 sid"""
+        把会话标成 interrupted，等用户选择保存还是放弃。同时清掉 upload 文件夹里遗留的 .part。返回处理了哪些 sid"""
         d_ = self.deps
         root = live_dir(cfg)
         done = []
@@ -583,10 +734,9 @@ class Manager:
                 meta = read_meta(d)
             except LiveError:
                 continue
-            if meta.get("state") not in ACTIVE or d.name in self._active:
+            if meta.get("state") not in ACTIVE + ("saved",) or d.name in self._active:
                 continue
-            owner = meta.get("server_pid")
-            if owner and owner != d_.server_pid() and "voicenote" in d_.process_cmdline(owner):
+            if self._owner_alive(meta):
                 continue                    # 另一个 VoiceNote 还活着，会话是它的
             killed = []
             procs = [(n, s) for n, s in meta.get("sources", {}).items()]
@@ -597,16 +747,39 @@ class Manager:
                 if pid and d_.same_command(pid, argv):
                     d_.kill_pid(pid, sleep=d_.sleep)
                     killed.append(f"{name}（pid {pid}）")
-            meta.update(state="interrupted", ended_wall=meta.get("ended_wall") or max(
-                (p.stat().st_mtime for p in d.glob("*.pcm")), default=meta["started_wall"]),
-                error="服务器重启时这段录音还没结束（已保存的部分还在）")
+            if meta.get("state") == "saved":       # 上次已经保存了 m4a，只是没来得及写完收尾：当作已保存
+                meta.update(state="done", error=None)
+            else:
+                meta.update(state="interrupted", ended_wall=meta.get("ended_wall") or max(
+                    (p.stat().st_mtime for p in d.glob("*.pcm")), default=meta["started_wall"]),
+                    error="服务器重启时这段录音还没结束（已保存的部分还在）")
             try:
                 write_meta(d, meta)
             except OSError:
                 continue
             activity.error(cfg, "实时转录：发现中断的录音", f"{meta['title']}；结束了遗留进程：{'、'.join(killed) or '无'}", target=meta["title"])
             done.append(d.name)
+        self._clean_parts(cfg)
         return done
+
+    def _owner_alive(self, meta) -> bool:
+        """这个会话是不是另一个还活着的 VoiceNote 服务器的：pid 对得上，并且进程启动时间和当时记的一样（pid 被别的程序复用时启动时间不同）"""
+        d_ = self.deps
+        owner, started = meta.get("server_pid"), meta.get("server_started")
+        if not owner or owner == d_.server_pid() or not started:
+            return False
+        return d_.process_started(owner) == started
+
+    def _clean_parts(self, cfg) -> None:
+        """upload 文件夹里遗留的编码中间文件（.…part.m4a，隐藏文件）。只删我们自己命名的"""
+        up = Path(cfg["upload_dir"])
+        if not up.is_dir():
+            return
+        for f in up.glob(".*.part.m4a"):
+            try:
+                f.unlink()
+            except OSError:
+                pass
 
 
 def _rec_id(path) -> str:

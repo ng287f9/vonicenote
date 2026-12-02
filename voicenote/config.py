@@ -52,6 +52,7 @@ DEFAULTS = {
     "live_system_audio": "screencapturekit",   # 电脑声音的来源：screencapturekit | device:<设备名，比如 BlackHole 2ch> | none
     "live_auto_transcribe": True,              # 结束录音后自动加入完整转写
     "live_max_hours": 6,                       # 单次最长录多久，到了自动结束并保存
+    "live_keep_pcm": False,                    # 调试用：保存成功后也留着原始 PCM（测两路对齐 / 漂移）
     "live_min_free_gb": 1.0,                   # 磁盘剩余空间低于这个值时不让开始录音
 }
 

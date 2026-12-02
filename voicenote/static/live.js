@@ -2,7 +2,7 @@
 // 录音由服务器（本机）完成：这里只负责控制和显示。页面刷新、关掉标签都不影响录音。
 // 文字一律用 textContent / el()，不用 innerHTML。
 
-const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null };
+const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null, seq: 0, seen: 0, noted: null };
 const LIVE_KEEP = ["live-mic", "live-sys", "live-lang"];   // 记住上次的选择
 
 function liveRemember() {
@@ -28,6 +28,7 @@ function liveShow(which) {   // setup | run | after
 
 async function liveLoadDevices() {
   const d = await api("GET", "/api/live/devices");
+  const keepMic = $("#live-mic").value, keepSys = $("#live-sys").value;
   LIVE.devices = d;
   const mic = $("#live-mic");
   mic.replaceChildren(el("option", { value: "default", text: "系统默认麦克风" }),
@@ -37,6 +38,8 @@ async function liveLoadDevices() {
     ...d.system.map(x => el("option", { value: x.id, text: x.label })));
   sys.value = d.default_system && [...sys.options].some(o => o.value === d.default_system) ? d.default_system : "none";
   liveRestore();
+  if (keepMic && [...mic.options].some(o => o.value === keepMic)) mic.value = keepMic;       // 刷新列表不能把你刚选的冲掉
+  if (keepSys && [...sys.options].some(o => o.value === keepSys)) sys.value = keepSys;
 }
 
 async function liveOpen() {
@@ -44,7 +47,7 @@ async function liveOpen() {
   $("#viewer").hidden = true;
   $("#live").hidden = false;
   try {
-    if (!LIVE.devices) await liveLoadDevices();
+    await liveLoadDevices();      // 每次打开都重新读：中途插拔耳机、开关虚拟声卡
     await livePoll(true);
   } catch (e) { showError(e, "实时转录"); }
   liveSchedule();
@@ -55,33 +58,55 @@ function liveSchedule() {
   const active = LIVE_ACTIVE.includes(LIVE.state);
   const visible = !$("#live").hidden;
   if (!active && !visible) { LIVE.timer = null; return; }   // 没在录、面板也没开：不用轮询
-  const wait = LIVE.failures ? Math.min(10000, 1000 * 2 ** LIVE.failures) : 1000;   // 连不上服务器时放慢，不要每秒报错
+  const base = active ? 1000 : 5000;   // 没在录、只是开着面板：5 秒一次就够（每次请求服务器都要扫目录）
+  const wait = LIVE.failures ? Math.min(10000, base * 2 ** LIVE.failures) : base;   // 连不上服务器时放慢，不要每秒报错
   LIVE.timer = setTimeout(() => livePoll(false).finally(liveSchedule), wait);
 }
 
 async function livePoll() {
+  const mine = ++LIVE.seq;
   let res;
   try {
     res = await api("GET", "/api/live");
-    LIVE.failures = 0;
   } catch (e) {
     LIVE.failures++;
-    if (LIVE.failures === 1) showLiveMsg("连不上 VoiceNote 服务器，录音在本机继续；稍后会自动重试…");
+    if (LIVE.failures === 1) showLiveMsg("连不上 VoiceNote 服务器，录音在本机继续；稍后会自动重试…", true);
     return;
   }
+  if (mine < LIVE.seen) return;   // 一个晚到的旧响应：已经处理过更新的了，别让它把页面改回旧状态
+  LIVE.seen = mine;
+  if (LIVE.failures) { LIVE.failures = 0; showLiveMsg("", true); }
   liveRender(res.session);
 }
 
-function showLiveMsg(text) { $("#live-msg").textContent = text || ""; }
+// 提示放在面板顶部（setup 隐藏时也看得到）；net=true 的是连接状态，恢复后自动清掉
+function showLiveMsg(text, net) {
+  $("#live-msg").textContent = net ? "" : (text || "");
+  const bar = $("#live-net");
+  bar.hidden = !(net && text);
+  bar.textContent = net ? (text || "") : bar.textContent;
+}
+
+function liveNotify(prev, s) {
+  if (!s || prev === s.state) return;
+  const was = LIVE_ACTIVE.includes(prev);
+  if (was && s.state === "done") toast(`录音「${s.title}」已自动保存${s.result && s.result.job_id ? "，已加入转录队列" : ""}`);
+  else if (was && s.state === "failed") showError(new Error(s.error || "没能保存"), `录音「${s.title}」`);
+  else if (!prev && s.state === "interrupted" && LIVE.noted !== s.sid) { LIVE.noted = s.sid; toast(`有一段中断的录音「${s.title}」：点侧栏的“实时转录”保存或放弃`); }
+  if (was && s.state === "done") { refreshLists().catch(() => {}); pollJobs(); }
+}
 
 function liveRender(s) {
+  liveNotify(LIVE.state, s);
   LIVE.last = s;
   LIVE.sid = s ? s.sid : null;
   LIVE.state = s ? s.state : null;
   const btn = $("#btn-live");
   const active = !!s && LIVE_ACTIVE.includes(s.state);
   btn.classList.toggle("on", active);
-  btn.textContent = active ? `● 录音中 ${fmtDur(s.elapsed)}` : "● 实时转录";
+  const attention = !!s && ["interrupted", "failed"].includes(s.state);
+  btn.classList.toggle("warn", attention);
+  btn.textContent = active ? `● 录音中 ${fmtDur(s.elapsed)}` : attention ? "● 有一段录音要处理" : "● 实时转录";
   if (!$("#live").hidden) {
     if (active) renderRun(s);
     else if (s && ["interrupted", "failed"].includes(s.state)) renderAfter(s);

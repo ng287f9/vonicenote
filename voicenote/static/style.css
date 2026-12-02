@@ -326,3 +326,4 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .live-warn { margin: 12px 0; padding: 8px 12px; border: 1px solid #e0a800; background: #fff8e1; border-radius: 8px; font-size: 13px; line-height: 1.6; }
 .live-actions { display: flex; gap: 10px; margin-top: 16px; }
 #live-after-text { line-height: 1.7; }
+.live-btn.warn { background: #fff8e1; border-color: #e0a800; color: #8a6100; }

@@ -86,6 +86,10 @@ class JobManager:
                 continue
             try:
                 job = self._q.get(timeout=5)
+                if self.held():   # 等在 get 里的时候被 hold 了（审查发现）：放回队首，保持顺序，等放开
+                    with self._q.mutex:
+                        self._q.queue.appendleft(job)
+                    continue
             except queue.Empty:
                 with self._lock:
                     if self._q.empty():

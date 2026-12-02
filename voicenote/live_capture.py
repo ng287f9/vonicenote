@@ -21,6 +21,7 @@ SYSTEM_SCK = "screencapturekit"
 DEVICE_PREFIX = "device:"
 MIC_DEFAULT = "default"
 LOG_LIMIT = 64 * 1024             # capture.log 最多留多少字节
+UNKILLABLE = "仍没退出"           # stop_process 返回的说明里带这几个字，就表示 SIGKILL 之后进程还活着
 
 
 class CaptureError(ValueError):
@@ -201,7 +202,7 @@ def stop_process(proc, sleep=time.sleep, term_after=5.0, kill_after=3.0, step=0.
                 return how
             sleep(step)
             waited += step
-    return "SIGKILL（仍没退出）"
+    return f"SIGKILL（{UNKILLABLE}）"
 
 
 def process_cmdline(pid: int, run=subprocess.run) -> str:
@@ -213,11 +214,42 @@ def process_cmdline(pid: int, run=subprocess.run) -> str:
     return (p.stdout or "").strip() if p.returncode == 0 else ""
 
 
+def process_started(pid: int, run=subprocess.run) -> str:
+    """进程的启动时间（`ps -o lstart=`）。pid 被复用时启动时间一定不同，和命令行一起核对更可靠"""
+    try:
+        p = run(["ps", "-ww", "-o", "lstart=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5,
+                env={**os.environ, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ""
+    return (p.stdout or "").strip() if p.returncode == 0 else ""
+
+
+def trim_log(path, limit=1 << 20, keep=LOG_LIMIT) -> None:
+    """日志文件超过 limit 就只留最后 keep 字节（录音进程可能一直往里写报错）"""
+    try:
+        if Path(path).stat().st_size <= limit:
+            return
+        tail = tail_text(path, keep).encode("utf-8", "replace")
+        Path(path).write_bytes(tail)
+    except OSError:
+        pass
+
+
+def ascii_signature(text: str) -> list:
+    """命令行里只含 ASCII 的那些词。ps 在非 UTF-8 的环境里会把中文转义成 M-x / M^x，没法和原来的参数逐字比较
+    （审查发现：设备名带中文时，核对永远通不过，遗留的录音进程就杀不掉）。
+    两边都用这个函数处理：带非 ASCII 字符或带 ps 转义的词一律丢掉，剩下的（可执行文件、选项、会话目录里的文件路径）逐个比较"""
+    return [w for w in text.split() if w.isascii() and "M-" not in w and "M^" not in w]
+
+
 def same_command(pid: int, argv: list, run=subprocess.run) -> bool:
-    """这个 pid 现在运行的，确实是我们当初用 argv 启动的那个命令吗？（pid 可能被系统复用给别的程序）"""
+    """这个 pid 现在运行的，确实是我们当初用 argv 启动的那个命令吗？（pid 可能被系统复用给别的程序）
+    只比较 ASCII 部分；带会话编号的输出路径（20261202-103000-ab12/mic.pcm）在里面，所以别的会话的同类进程也不会误判"""
     if not pid or not argv:
         return False
-    return process_cmdline(pid, run) == " ".join(str(a) for a in argv)
+    want = ascii_signature(" ".join(str(a) for a in argv))
+    got = ascii_signature(process_cmdline(pid, run))
+    return bool(want) and want == got
 
 
 def kill_pid(pid: int, sleep=time.sleep, wait=3.0) -> None:

@@ -131,6 +131,35 @@ class HoldTest(h.AppTestCase):
         jm.release()
         self.assertTrue(self.wait_for(jm, "done"))
 
+    def test_idle_worker_blocked_in_get_still_respects_a_later_hold(self):
+        """审查发现：上一条任务做完后，线程空闲地卡在 queue.get 里；这时 hold 再 submit，线程拿到任务就直接跑了"""
+        ran = []
+        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm.submit([item(1)])
+        self.assertTrue(self.wait_for(jm, "done"))
+        time.sleep(0.5)                       # 线程现在空闲，阻塞在 get 里
+        jm.hold()
+        jm.submit([item(2)])
+        time.sleep(1.0)
+        self.assertEqual(ran, ["/x/1.m4a"])
+        self.assertEqual([j["status"] for j in jm.snapshot()], ["done", "queued"])
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done", 2))
+        self.assertEqual(ran, ["/x/1.m4a", "/x/2.m4a"])
+
+    def test_order_is_kept_for_jobs_that_were_put_back(self):
+        ran = []
+        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm.submit([item(0)])
+        self.assertTrue(self.wait_for(jm, "done"))
+        time.sleep(0.5)
+        jm.hold()
+        jm.submit([item(1), item(2), item(3)])
+        time.sleep(0.8)
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done", 4))
+        self.assertEqual(ran, [f"/x/{i}.m4a" for i in range(4)])
+
     def test_snapshot_says_whether_held(self):
         jm = JobManager(run=lambda *a, **k: "x")
         self.assertFalse(jm.held())

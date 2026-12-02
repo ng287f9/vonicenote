@@ -8,6 +8,7 @@
 import json
 import mimetypes
 import re
+import signal
 import sys
 import time
 import traceback
@@ -43,6 +44,7 @@ SETTINGS = {
     "llm_max_output_tokens": ("int", (256, 200000)),
     "llm_review_model": ("text", None), "llm_concurrency": ("int", (1, 16)), "llm_extra_body": ("json", None),
     "assemblyai_api_key": ("secret", None), "deepgram_api_key": ("secret", None), "hf_token": ("secret", None),
+    "live_auto_transcribe": ("bool", None), "live_system_audio": ("text", None),
 }
 
 
@@ -111,6 +113,8 @@ def apply_settings(body: dict) -> None:
             raise ValueError(f"{key} 不能为空")
         if key == "self_name":
             value = T.sanitize_name(value)
+        if key == "live_system_audio" and value not in ("none", "screencapturekit") and not value.startswith("device:"):
+            raise ValueError("电脑声音的来源只能是 none / screencapturekit / device:<设备名>")
         updates[key] = value
     if updates:
         C.save_config(updates)
@@ -739,9 +743,19 @@ def serve(port=None, open_browser=True):
     print(f"VoiceNote 已启动：{url}（Ctrl+C 退出）")
     if open_browser:
         webbrowser.open(url)
+    # kill / 关终端发来的是 SIGTERM（Python 默认直接死，不走 finally）：改成正常退出，这样录音进程能被收拾掉
+    try:
+        signal.signal(signal.SIGTERM, lambda *a: (_ for _ in ()).throw(KeyboardInterrupt()))
+    except ValueError:      # 不在主线程（测试里）
+        pass
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         print("\n已退出")
     finally:
+        try:   # 还在录的话：停掉录音进程（不删已录的声音），下次启动后可以保存或放弃。不然服务器退出后它们会一直录下去
+            for sid in LIVE.shutdown(C.load_config()):
+                print(f"实时录音 {sid} 已中断，已录的部分保留，下次打开后可以保存或放弃", file=sys.stderr)
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
         srv.server_close()

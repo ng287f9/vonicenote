@@ -77,6 +77,23 @@ await shot("done");
 await ev(`document.querySelector('#live-again').click()`);
 check("再录一段回到设置区", await ev(`!document.querySelector('#live-setup').hidden`));
 
+// ---- 审查补充：连不上服务器时，录音区里也要看到提示；恢复后自动清掉
+await ev(`document.querySelector('#live-start').click()`); await sleep(2500);
+await ev(`window.__realFetch = window.fetch; window.fetch = () => Promise.reject(new TypeError('网络断了'))`);
+await sleep(6000);
+check("断网时在面板顶部提示（录音区可见时也看得到）", await ev(`!document.querySelector('#live-net').hidden && document.querySelector('#live-net').textContent.includes('连不上')`));
+check("断网时录音区还在（不会被清掉）", await ev(`!document.querySelector('#live-run').hidden`));
+await ev(`window.fetch = window.__realFetch`);
+await sleep(12000);
+check("恢复连接后提示自动消失", await ev(`document.querySelector('#live-net').hidden`));
+// ---- 乱序响应：一个晚到的旧响应不能把页面改回旧状态
+await ev(`window.__calls = 0; window.fetch = (u, o) => { if (String(u).endsWith('/api/live') && (!o || !o.method || o.method === 'GET')) { const n = ++window.__calls; if (n === 1) return new Promise(r => setTimeout(() => r(new Response(JSON.stringify({session: {sid: 'x', title: '旧的', state: 'recording', elapsed: 1, sources: {}, warnings: []}}), {status: 200})), 1500)); } return window.__realFetch(u, o); }`);
+await ev(`livePoll(); null`); await sleep(200);
+await ev(`livePoll(); null`); await sleep(2500);
+check("晚到的旧响应被丢弃", await ev(`LIVE.last && LIVE.last.title !== '旧的'`), await ev(`LIVE.last && LIVE.last.title`));
+await ev(`window.fetch = window.__realFetch`);
+await ev(`document.querySelector('#live-stop').click()`); await sleep(2500);
+
 check("页面没有 JS 报错", errors.length === 0, errors.join(" | "));
 console.log(JSON.stringify({ 通过: ok.length, 失败: bad, 报错: errors }, null, 1));
 ws.close(); edge.kill();

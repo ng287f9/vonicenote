@@ -30,6 +30,8 @@ PAD = 0.2                         # 每段前后多留一点，免得切掉字�
 KEEP_S = 90.0                     # 音频缓冲最多留多久（要大于最长一段 + 最大落后）
 CONTEXT_S = 3.0                   # 每次给检测器看最近几秒（它每次调用状态清零，要有点上下文）
 MODEL_DEFAULT = "mlx-community/whisper-large-v3-turbo"
+SOURCES = ("mic", "system")
+MAX_BLOCKS_PER_READ = 120         # 一次最多读出这么多块（60 秒）：积压很多时（重启、模型加载期间）不要一次读出几百块
 
 
 # ---------------------------------------------------------------- 切段
@@ -37,8 +39,11 @@ class Segmenter:
     """把“每 32 毫秒一个语音概率”切成一段一段的话。
 
     开始：概率 ≥ on。继续：概率 ≥ off（滞回：中间稍微低一点不算断）。结束：连续静音 ≥ min_silence 秒。
-    一段超过 max_len 秒就强行切开（接着往下说，下一段紧接着开始）。语音不足 min_speech 秒的当噪声丢掉。
-    返回的 (起点, 终点) 前后各加 PAD 秒，并保证相邻两段不重叠。"""
+    一段超过 max_len 秒就强行切开（接着往下说，下一段紧接着开始）：**切点选在最近几秒里最安静的地方**（概率最低的那一小块），
+    不是硬在第 max_len 秒切——硬切会把正在说的词劈成两半，识别出别的字（审查用真实模型复现：“适宜”变“事宜”、丢字）。
+    语音不足 min_speech 秒的当噪声丢掉。返回的 (起点, 终点) 前后各加 PAD 秒，并保证相邻两段不重叠。"""
+
+    LOOKBACK_S = 3.0                  # 强制切时，在最近几秒里找最安静的点
 
     def __init__(self, min_silence=0.5, max_len=15.0, min_speech=0.3, on=0.5, off=0.35):
         self.min_silence, self.max_len, self.min_speech, self.on, self.off = min_silence, max_len, min_speech, on, off
@@ -46,26 +51,42 @@ class Segmenter:
         self.start = 0.0
         self.last_voice = 0.0
         self.prev_end = 0.0
+        self.recent = []              # 当前这一段里最近几秒的 (chunk 结束时刻, 概率)
 
     def feed(self, probs, t0: float) -> list:
         """probs[i] 是 [t0 + i*CHUNK_S, t0 + (i+1)*CHUNK_S) 这一小块的语音概率。返回这次结束的段 [(起点, 终点)]"""
         out = []
+        keep = int(self.LOOKBACK_S / CHUNK_S) + 1
         for i, p in enumerate(probs):
             t = t0 + i * CHUNK_S
             end_of_chunk = t + CHUNK_S
             if not self.speech:
                 if p >= self.on:
                     self.speech, self.start, self.last_voice = True, t, end_of_chunk
+                    self.recent = []
                 continue
+            self.recent.append((end_of_chunk, p))
+            if len(self.recent) > keep:
+                del self.recent[0]
             if p >= self.off:
                 self.last_voice = end_of_chunk
             if end_of_chunk - self.last_voice >= self.min_silence:
                 self._close(out, self.last_voice)
                 self.speech = False
             elif end_of_chunk - self.start >= self.max_len:
-                self._close(out, end_of_chunk)
-                self.start, self.last_voice = end_of_chunk, end_of_chunk      # 还在说：下一段紧接着
+                cut = self._quiet_point(end_of_chunk)
+                self._close(out, cut)
+                self.start, self.last_voice = cut, end_of_chunk          # 还在说：下一段从切点接着
+                self.recent = [(te, pp) for te, pp in self.recent if te > cut]
         return out
+
+    def _quiet_point(self, now: float) -> float:
+        """最近几秒里概率最低的那一小块的结束时刻（同样低取最晚的）。保证切出来的这段不短于 min_speech，下一段也不是空的"""
+        floor = self.start + max(self.min_speech, 1.0)
+        cands = [(p, -te, te) for te, p in self.recent if te >= floor and te <= now - CHUNK_S]
+        if not cands:
+            return now
+        return min(cands)[2]
 
     def flush(self, t_now: float) -> list:
         """录音结束：把还没结束的那一段收尾"""
@@ -93,13 +114,13 @@ class Reader:
 
     def __init__(self, session_dir, delays: dict, clock=time.time, stall_s=3.0):
         self.dir = Path(session_dir)
-        self.delay = {n: int(round(d * RATE)) for n, d in delays.items()}
+        self.delay = {n: int(round(d * RATE)) for n, d in delays.items() if n in SOURCES}   # 来源名会拼成文件名：只认这两个
         self.clock = clock
         self.stall_s = stall_s
         self.pos = 0                                   # 下一块在混音时间线上的起点（样本数）
         self.dead = set()
-        self._last_size = {n: 0 for n in delays}
-        self._last_growth = {n: clock() for n in delays}
+        self._last_size = {n: 0 for n in self.delay}
+        self._last_growth = {n: clock() for n in self.delay}
 
     @property
     def end_time(self) -> float:
@@ -155,12 +176,16 @@ class Reader:
             out.append(n)
         return out
 
+    def seek(self, seconds: float):
+        """从混音时间线上的这个位置开始读（重启后接着上一个进程做）"""
+        self.pos = max(0, int(seconds * RATE)) // BLOCK * BLOCK
+
     def read_blocks(self) -> list:
-        """现在能给的所有整块：[(起点秒, array('h'))]"""
+        """现在能给的整块（最多 MAX_BLOCKS_PER_READ 块，剩下的下次再读）：[(起点秒, array('h'))]"""
         for n in self.delay:
             self._size(n)
         out = []
-        while True:
+        while len(out) < MAX_BLOCKS_PER_READ:
             end = self.pos + BLOCK
             if self._waiting_on(end):
                 break
@@ -235,7 +260,7 @@ class AudioStore:
 _PUNCT = re.compile(r"[\s\W_]+", re.UNICODE)
 
 
-def looks_hallucinated(text: str, segments: list) -> bool:
+def looks_hallucinated(text: str, segments: list, duration: float = None) -> bool:
     """Whisper 在静音 / 噪声上常常编出“谢谢观看”“Thank you.”之类，或者陷进重复的循环。这些不能当成会议内容。
     规则（宁可漏掉也别冤枉真话）：没有任何文字；整段“很可能没人说话”且识别信心低；重复的循环（压缩率很高）"""
     if not text or not _PUNCT.sub("", text):
@@ -247,7 +272,14 @@ def looks_hallucinated(text: str, segments: list) -> bool:
         ratio = max(s.get("compression_ratio", 0.0) for s in segs)
         if no_speech > 0.6 and logprob < -1.0:
             return True
+        if logprob < -2.0:                          # 信心低到离谱（实测：乱码 / 外语是 -5.4）：不管 no_speech_prob 多低都丢
+            return True
         if ratio > 2.8 and _repeats(text):
+            return True
+    # 很短的一段里只有一串数字（实测：很短的“嗯”被编成 “1. 2. 3. … 18.”、静音编成 “1”）。真话里的数字在较长的句子里，不受影响
+    if duration is not None and duration < 2.0:
+        letters = _PUNCT.sub("", text)
+        if letters and re.fullmatch(r"[0-9]+", letters) and (len(letters) <= 2 or len(text.split()) >= 6):
             return True
     return False
 
@@ -263,6 +295,17 @@ def _repeats(text: str) -> bool:
             return True
     words = text.lower().split()
     return len(words) >= 8 and len(set(words)) <= max(2, len(words) // 5)
+
+
+def _clamp(value, default, lo, hi) -> float:
+    """配置值转成数字并夹在合理范围里；不是数字就用默认值"""
+    try:
+        v = float(value)
+        if v != v:
+            raise ValueError
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, v))
 
 
 # ---------------------------------------------------------------- 主循环
@@ -282,9 +325,9 @@ class Worker:
         self.model, self.prompt = model, prompt
         self.apply_text = apply_text or (lambda t: t)
         self.language = cfg.get("language") or "auto"
-        self.max_lag = float(cfg.get("live_max_lag", 30))
+        self.max_lag = _clamp(cfg.get("live_max_lag"), 30.0, 5.0, 300.0)       # 配置写错（太大 / 太小 / 不是数字）不能让它崩溃或者丢光音频
         self.store = AudioStore()
-        self.seg = Segmenter(max_len=float(cfg.get("live_max_segment", 10)))
+        self.seg = Segmenter(max_len=_clamp(cfg.get("live_max_segment"), 10.0, 3.0, 40.0))
         self.pending = []               # [(起点, 终点)]
         self.vad_chunks = 0             # 已经喂给检测器的 chunk 数
         self.n_lines = 0
@@ -299,9 +342,48 @@ class Worker:
         self.closing_since = None
         self.stop_requested = False
         self.meta_fails = 0
+        self.write_fails = 0
         self._last_meta = 0.0
         self._last_beat = 0.0
         self._server_pid = None
+
+    # ---------- 重启后接着做
+    def resume(self):
+        """这个会话里已经有上一个识别进程做过的东西（被重启了）：接着它做，不要从头重放。
+        - 编号接着 text.jsonl 现有的行数；最后一行没有换行（上一个进程被打断时写了半行）就先补一个换行，免得吞掉新写的第一行
+        - 音频从上一个进程处理到的位置（worker.json 的 processed_to，和最后一行的 end 取较大的）往前一点点开始读"""
+        path = self.dir / "text.jsonl"
+        n, last_end = 0, 0.0
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b""
+        if raw:
+            if not raw.endswith(b"\n"):
+                try:
+                    with open(path, "ab") as f:
+                        f.write(b"\n")
+                except OSError:
+                    pass
+            for ln in raw.decode("utf-8", "replace").split("\n"):
+                try:
+                    x = json.loads(ln)
+                except ValueError:
+                    continue
+                if isinstance(x, dict) and "i" in x:
+                    n += 1
+                    last_end = max(last_end, float(x.get("end", 0)) - self.display_offset)
+        try:
+            beat = json.loads((self.dir / "worker.json").read_text(encoding="utf-8"))
+            done_to = float(beat.get("processed_to", 0)) if isinstance(beat, dict) else 0.0
+        except (OSError, ValueError, TypeError):
+            done_to = 0.0
+        self.n_lines = n
+        start = max(done_to, last_end)
+        if start > 0:
+            self.reader.seek(max(0.0, start - 1.0))          # 往前留 1 秒：不要切掉正在说的那句的开头
+            self.vad_chunks = int(self.reader.pos / CHUNK)
+            self.seg.prev_end = self.reader.pos / RATE
 
     # ---------- 会话状态
     def server_alive(self) -> bool:
@@ -413,7 +495,7 @@ class Worker:
         self.errors_in_row = 0
         self.segments_done += 1
         text = (text or "").strip()
-        if looks_hallucinated(text, parts):
+        if looks_hallucinated(text, parts, duration=len(audio) / RATE):
             return
         self._write({"i": self.n_lines, "start": round(a + self.display_offset, 2), "end": round(b + self.display_offset, 2),
                      "text": self.apply_text(text), "lang": lang or ""})
@@ -421,9 +503,17 @@ class Worker:
     def _write(self, entry: dict):
         """追加一行。只追加、一次写完整的一行并 flush：读的人要么看到整行，要么看不到"""
         line = json.dumps(entry, ensure_ascii=False) + "\n"
-        with open(self.dir / "text.jsonl", "ab") as f:
-            f.write(line.encode("utf-8"))
-            f.flush()
+        try:
+            with open(self.dir / "text.jsonl", "ab") as f:
+                f.write(line.encode("utf-8"))
+                f.flush()
+        except OSError as e:                       # 磁盘满等：这一行丢了，不要崩；连续写不进去就停下来说明原因
+            self.write_fails += 1
+            self.last_error = f"写不进 text.jsonl：{e}"
+            if self.write_fails >= 10:
+                self._finish("failed", self.last_error)
+            return
+        self.write_fails = 0
         self.n_lines += 1
 
     # ---------- 收尾和心跳
@@ -458,20 +548,42 @@ class Worker:
         self.stop_requested = True
 
     def run(self):
+        """跑到结束。任何意外的异常都不能让进程带着 traceback 死掉：写进 worker.json（state=failed），页面才看得到原因"""
         while not self.finished:
-            if not self.step():
-                self.sleep(0.1)
+            try:
+                if not self.step():
+                    self.sleep(0.1)
+            except Exception as e:
+                self._finish("failed", f"{type(e).__name__}: {e}")
 
 
 # ---------------------------------------------------------------- 真实的语音检测器和识别器（懒加载 numpy / faster_whisper / mlx_whisper）
 class SileroDetector:
-    """Silero VAD（faster-whisper 自带的 onnx 模型）。每次调用状态清零，所以每次给它最近几秒的音频，只取最后 n 个概率"""
+    """Silero VAD（faster-whisper 自带的 onnx 模型）。每次调用状态清零，所以每次给它最近几秒的音频，只取最后 n 个概率。
+    faster-whisper 的 1.1.x 要二维输入（批大小 × 样本数），1.2.x 要一维：加载时就探测一次并记下来（审查发现），
+    两种都不行就在加载阶段报清楚是版本问题，不要等到会议开了一半才断言失败。"""
 
     def __init__(self):
         from faster_whisper.vad import get_vad_model
         import numpy as np
         self.np = np
         self.model = get_vad_model()
+        self.dim = None
+        self.adapt()
+
+    def adapt(self):
+        probe = self.np.zeros(CHUNK * 4, dtype=self.np.float32)
+        errors = []
+        for dim in (1, 2):
+            try:
+                out = self.model(probe if dim == 1 else probe.reshape(1, -1))
+                if self.np.asarray(out).size >= 4:
+                    self.dim = dim
+                    return
+                errors.append(f"{dim} 维：返回了 {self.np.asarray(out).size} 个概率（应该 ≥ 4）")
+            except Exception as e:
+                errors.append(f"{dim} 维：{type(e).__name__}: {e}")
+        raise RuntimeError("语音检测模型用不了（faster-whisper 版本不兼容？需要 faster-whisper>=1.2）：" + "；".join(errors))
 
     def probs(self, recent, n):
         if n <= 0 or len(recent) < CHUNK:
@@ -479,7 +591,7 @@ class SileroDetector:
         np = self.np
         usable = len(recent) // CHUNK * CHUNK
         audio = np.frombuffer(recent[-usable:].tobytes(), dtype=np.int16).astype(np.float32) / 32768.0
-        out = np.asarray(self.model(audio)).reshape(-1)
+        out = np.asarray(self.model(audio if self.dim == 1 else audio.reshape(1, -1))).reshape(-1)
         return [float(x) for x in out[-n:]]
 
 
@@ -503,6 +615,17 @@ class MlxRecognizer:
             kw["initial_prompt"] = prompt
         r = self.mlx.transcribe(x, **kw)
         return (r.get("text") or "").strip(), r.get("language"), r.get("segments") or []
+
+
+def _beat(sdir, model, state, error=""):
+    """还没有 Worker 时（加载模型、起不来）直接写心跳"""
+    try:
+        tmp = Path(sdir) / "worker.json.tmp"
+        tmp.write_text(json.dumps({"pid": os.getpid(), "model": model, "state": state, "ts": time.time(), "error": error},
+                                  ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, Path(sdir) / "worker.json")
+    except OSError:
+        pass
 
 
 def build_prompt(cfg, language) -> str:
@@ -533,10 +656,17 @@ def main(argv=None):
         i = argv.index("--config")
         config_path = argv[i + 1]
         del argv[i:i + 2]
+    if "--sid" in argv:                # 只是让命令行里有一个纯 ASCII 的会话编号（恢复时用来核对进程），不参与任何逻辑
+        i = argv.index("--sid")
+        del argv[i:i + 2]
     if len(argv) != 1:
-        print("用法：python -m voicenote.live_worker <会话目录> [--config <config.json>]", file=sys.stderr)
+        print("用法：python -m voicenote.live_worker <会话目录> [--config <config.json>] [--sid <编号>]", file=sys.stderr)
         return 2
     sdir = Path(argv[0])
+    try:
+        os.nice(10)                    # 识别抢 CPU 时，让录音进程优先
+    except (OSError, AttributeError):
+        pass
     from . import config as C
     if config_path:
         C.CONFIG_PATH = Path(config_path)
@@ -552,16 +682,17 @@ def main(argv=None):
     session_cfg = dict(cfg, language=meta.get("language") or cfg.get("language") or "auto")
     model = cfg.get("live_model") or MODEL_DEFAULT
     worker = None
+    _beat(sdir, model, "loading")      # 加载模型要十几秒：先告诉页面“在加载”，免得它以为没有反应
     try:
         recognizer = MlxRecognizer(model)
         detector = SileroDetector()
         reader = Reader(sdir, delays)
         worker = Worker(sdir, session_cfg, reader, detector, recognizer, display_offset=base_wall - meta["started_wall"], model=model,
                         prompt=build_prompt(cfg, session_cfg["language"]), apply_text=build_text_fixer(cfg))
+        worker.resume()                # 被重启过的话，接着上一个进程做
     except Exception as e:
         # 起不来（没装 mlx、模型没下载、没网）：把原因写下来让页面显示，然后退出。录音不受影响
-        (sdir / "worker.json").write_text(json.dumps({"pid": os.getpid(), "model": model, "state": "failed", "ts": time.time(),
-                                                      "error": f"{type(e).__name__}: {e}"}, ensure_ascii=False), encoding="utf-8")
+        _beat(sdir, model, "failed", f"{type(e).__name__}: {e}")
         print(f"实时识别起不来：{type(e).__name__}: {e}", file=sys.stderr)
         return 3
     for sig in (signal.SIGINT, signal.SIGTERM):

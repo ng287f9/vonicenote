@@ -495,10 +495,11 @@ class Handler(BaseHTTPRequestHandler):
         self._json(LIVE.devices_info(C.load_config()))
 
     def h_live_status(self, q, sid=None):
-        since = (q.get("since") or ["0"])[0]
-        if not since.isdigit():
+        """since 不给 = 不要文字（面板没打开时每秒都在轮询，不要每次把整份文字发回去）；since=N = 第 N 段以后的文字"""
+        raw = (q.get("since") or [None])[0]
+        if raw is not None and not raw.lstrip("-").isdigit():
             raise ValueError("since 必须是数字")
-        self._json(LIVE.summary(C.load_config(), sid or None, since=int(since)))
+        self._json(LIVE.summary(C.load_config(), sid or None, since=int(raw) if raw is not None else None))
 
     def h_live_start(self, q):
         self._json(LIVE.start(C.load_config(), self._body_json()))

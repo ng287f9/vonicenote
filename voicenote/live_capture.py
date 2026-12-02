@@ -244,6 +244,16 @@ def ascii_signature(text: str) -> list:
     return [w for w in text.split() if w.isascii() and "M-" not in w and "M^" not in w]
 
 
+def same_module_command(pid: int, argv: list, run=subprocess.run) -> bool:
+    """用 `python -m 模块 …` 启动的进程：Homebrew / python.org 的 Python 在 ps 里显示成 `…/Python.app/Contents/MacOS/Python`，
+    和我们记的 sys.executable 不一样（审查实测）。所以只比较 `-m` 以后的参数（模块名、会话编号等纯 ASCII 的部分）"""
+    if not pid or "-m" not in argv:
+        return False
+    want = ascii_signature(" ".join(str(a) for a in argv[argv.index("-m"):]))
+    got = ascii_signature(process_cmdline(pid, run))
+    return bool(want) and "-m" in got and got[got.index("-m"):] == want
+
+
 def same_command(pid: int, argv: list, run=subprocess.run) -> bool:
     """这个 pid 现在运行的，确实是我们当初用 argv 启动的那个命令吗？（pid 可能被系统复用给别的程序）
     只比较 ASCII 部分；带会话编号的输出路径（20261202-103000-ab12/mic.pcm）在里面，所以别的会话的同类进程也不会误判"""

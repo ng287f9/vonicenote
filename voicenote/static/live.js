@@ -2,7 +2,7 @@
 // 录音由服务器（本机）完成：这里只负责控制和显示。页面刷新、关掉标签都不影响录音。
 // 文字一律用 textContent / el()，不用 innerHTML。
 
-const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null, seq: 0, seen: 0, noted: null, since: 0, textSid: null, stick: true };
+const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null, seq: 0, seen: 0, noted: null, since: 0, textSid: null, stick: true, inflight: null };
 const LIVE_KEEP = ["live-mic", "live-sys", "live-lang"];   // 记住上次的选择
 
 function liveRemember() {
@@ -63,11 +63,20 @@ function liveSchedule() {
   LIVE.timer = setTimeout(() => livePoll(false).finally(liveSchedule), wait);
 }
 
-async function livePoll() {
+// 同一时刻只有一个轮询在路上：已经有的话（定时的那个、点开面板、结束后刷新……）直接用它的结果，不再发第二个同样的请求
+function livePoll() {
+  if (!LIVE.inflight) LIVE.inflight = livePollOnce().finally(() => { LIVE.inflight = null; });
+  return LIVE.inflight;
+}
+
+async function livePollOnce() {
   const mine = ++LIVE.seq;
+  // 要文字才带 since：面板开着、而且这个会话正在录。别的时候（面板没打开、没在录）只要状态：每秒一次，不能每次把整份文字发回来。
+  // 只有在录音中才用带 sid 的地址；否则用不带 sid 的（那样别的标签页新开的会话也能发现）
+  const wantText = !$("#live").hidden && LIVE_ACTIVE.includes(LIVE.state) && LIVE.sid;
   let res;
   try {
-    res = await api("GET", "/api/live" + (LIVE.sid && LIVE.textSid === LIVE.sid ? `/${LIVE.sid}?since=${LIVE.since}` : ""));
+    res = await api("GET", wantText ? `/api/live/${LIVE.sid}?since=${LIVE.textSid === LIVE.sid ? LIVE.since : 0}` : "/api/live");
   } catch (e) {
     LIVE.failures++;
     if (LIVE.failures === 1) showLiveMsg("连不上 VoiceNote 服务器，录音在本机继续；稍后会自动重试…", true);
@@ -126,21 +135,21 @@ function renderText(s) {
   }
   const note = $("#live-text-note");
   const w = s.worker;
-  if (!w) note.textContent = "实时文字没有开启（设置里“实时文字”，需要安装 mlx-whisper）";
+  if (!w) note.textContent = "实时文字没有开启（在 ~/.voicenote/config.json 里把 live_text 设为 true，需要安装 mlx-whisper：pip install -e \".[live]\"）";
   else if (w.gave_up) note.textContent = "实时文字已停止，录音继续";
   else note.textContent = s.lag >= 3 ? `落后约 ${Math.round(s.lag)} 秒` : "";
   const empty = box.querySelector(".live-empty");
-  if (s.segments && s.segments.length) {
+  // 响应里的段是从第 s.from 段开始的；页面已经显示到第 LIVE.since 段。只追加还没显示的（两个请求同时在路上时，后到的那个不会让同一行出现两次）
+  const fresh = (s.segments || []).slice(Math.max(0, LIVE.since - (s.from || 0)));
+  if (fresh.length) {
     if (empty) empty.remove();
-    for (const x of s.segments) {
+    for (const x of fresh) {
       const row = el("div", { class: "live-line" + (x.skipped ? " skipped" : "") }, el("span", { class: "tm", text: fmtClock(x.start) }),
         el("span", { class: "tx", text: x.skipped ? `这里跳过了约 ${Math.max(1, Math.round(x.end - x.start))} 秒（完整转写里会有）` : x.text }));
       box.append(row);
     }
-    LIVE.since = s.next;
+    LIVE.since = (s.from || 0) + s.segments.length;
     if (LIVE.stick) box.scrollTop = box.scrollHeight;
-  } else if (typeof s.next === "number") {
-    LIVE.since = s.next;
   }
   if (!box.children.length) box.append(el("div", { class: "live-empty", text: w && !w.gave_up ? "说话后几秒内，文字会出现在这里……" : "" }));
   $("#live-tolatest").hidden = LIVE.stick;

@@ -303,6 +303,19 @@ class SameCommandTest(unittest.TestCase):
         self.assertEqual(lc.ascii_signature("a @M^]M-gM^ZM^D b"), ["a", "b"])      # ps 转义出来的（M-x、M^x）
         self.assertEqual(lc.ascii_signature(""), [])
 
+    def test_module_commands_are_matched_by_what_follows_dash_m_only(self):
+        """Homebrew / python.org 的 Python 在 ps 里显示成 .../Python.app/Contents/MacOS/Python（审查实测），和 sys.executable 不一样"""
+        argv = ["/opt/homebrew/opt/python@3.11/bin/python3.11", "-m", "voicenote.live_worker", "/x/live/20261202-103000-ab12",
+                "--config", "/x/c.json", "--sid", "20261202-103000-ab12"]
+        shown = "/opt/homebrew/Cellar/python@3.11/3.11.15/Frameworks/Python.framework/Versions/3.11/Resources/Python.app/Contents/MacOS/Python -m voicenote.live_worker /x/live/20261202-103000-ab12 --config /x/c.json --sid 20261202-103000-ab12"
+        self.assertFalse(lc.same_command(5, argv, self.run_ps(shown)))                  # 整串比较在这种环境下对不上
+        self.assertTrue(lc.same_module_command(5, argv, self.run_ps(shown)))
+        other = shown.replace("20261202-103000-ab12", "20261202-999999-ffff")
+        self.assertFalse(lc.same_module_command(5, argv, self.run_ps(other)))            # 别的会话的识别进程不会误认
+        self.assertFalse(lc.same_module_command(5, argv, self.run_ps("/usr/bin/python3 other.py")))
+        self.assertFalse(lc.same_module_command(5, ["ffmpeg", "-i", "x"], self.run_ps(shown)))        # 不是 -m 启动的：不适用
+        self.assertFalse(lc.same_module_command(0, argv, self.run_ps(shown)))
+
     def test_ps_failing_to_run_means_not_the_same(self):
         def boom(argv, **kw):
             raise OSError("no ps")

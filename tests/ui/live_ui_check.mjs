@@ -68,6 +68,23 @@ await ev(`document.querySelector('#live-tolatest').click()`);
 await sleep(300);
 check("点“回到最新”回到底部", await ev(`(() => { const b = document.querySelector('#live-text'); return b.scrollHeight - b.scrollTop - b.clientHeight < 40; })()`));
 await ev(`document.querySelector('#live-text').style.height = ''`);
+// ---- 审查必须改 5：两个请求用同一个 since 同时在途，文字不能重复
+await ev(`window.__dupBefore = document.querySelectorAll('#live-text .live-line').length`);
+for (let k = 0; k < 20; k++) { await ev(`Promise.all([livePoll(true), livePoll(true), livePoll(true)]).then(() => null)`); }
+await sleep(600);
+const texts = await ev(`[...document.querySelectorAll('#live-text .live-line')].map(r => r.querySelector('.tm').textContent + '|' + r.querySelector('.tx').textContent)`);
+check("并发的轮询不会让同一行出现两次", new Set(texts).size === texts.length, `${texts.length} 行，去重后 ${new Set(texts).size}`);
+// ---- 审查必须改 6：面板没打开时，轮询不带整份文字
+await ev(`document.querySelector('#welcome').hidden = false; document.querySelector('#live').hidden = true`);
+await ev(`window.__sizes = []; const f = window.fetch; window.__f0 = f; window.fetch = (u, o) => f(u, o).then(r => { if (String(u).includes('/api/live')) r.clone().text().then(t => window.__sizes.push([String(u), t.length])); return r; })`);
+await sleep(4500);
+const sizes = await ev(`window.__sizes`);
+check("面板没打开时请求的是不带文字的 /api/live", sizes.length >= 3 && sizes.every(([u]) => !u.includes('since=')), JSON.stringify(sizes.slice(0, 3)));
+check("面板没打开时每次响应都很小（没有带整份文字）", sizes.every(([, n]) => n < 1500), JSON.stringify(sizes.map(s => s[1])));
+await ev(`window.fetch = window.__f0`);
+await ev(`document.querySelector('#btn-live').click()`); await sleep(2500);
+const afterOpen = await ev(`document.querySelectorAll('#live-text .live-line').length`);
+check("重新打开面板后，文字补齐，没有丢也没有重复", afterOpen >= texts.length && new Set(await ev(`[...document.querySelectorAll('#live-text .live-line')].map(r => r.querySelector('.tm').textContent + '|' + r.querySelector('.tx').textContent)`)).size === afterOpen, `${texts.length} → ${afterOpen}`);
 
 // 刷新页面：录音在服务器上继续
 await go();

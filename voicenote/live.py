@@ -32,6 +32,8 @@ QUIET_WARN = 10.0                 # 一路最近这么多秒完全没有声音�
 QUIET_PEAK = 0.003
 MIN_FREE_STOP_GB = 0.3            # 录音中剩余空间低于这个值：自动结束并保存
 WORKER_SILENT_S = 20.0            # 识别进程这么久没有心跳：提示“没有响应”
+WORKER_GRACE_S = 3.0              # 结束时先让识别进程自己收尾（把已经切好的最后一两句写出来）最多等这么久，不行再发信号
+WORKER_HUNG_S = 60.0              # 超过这么久没有心跳：它挂住了，杀掉按重启流程处理（加载模型时心跳是 state=loading，同样要保持新鲜）
 WORKER_LAG_WARN = 8.0             # 实时文字落后这么多秒：提示
 WORKER_MAX_RESTARTS = 1           # 识别进程崩了自动重启几次（之后只录音）
 VIRTUAL_RE = re.compile(r"blackhole|loopback|soundflower|teams audio|aggregate|multi-output|多输出", re.I)
@@ -67,12 +69,14 @@ class Deps:
         self.server_pid = os.getpid
         self.process_started = lc.process_started
         self.same_command = lc.same_command
+        self.same_module_command = lc.same_module_command
         self.kill_pid = lc.kill_pid
         self.stop_process = lc.stop_process
         self.caffeinate = True                # 录音期间阻止显示器 / 系统休眠
         self.threads = True                   # 是否起监控线程（测试里关掉，直接调 tick）
         self.startup_wait = 8.0               # 启动后最多等多久，每一路都要有第一批数据
-        self.worker_argv = lambda sdir: [sys.executable, "-m", "voicenote.live_worker", str(sdir), "--config", str(C.CONFIG_PATH)]
+        self.worker_argv = lambda sdir: [sys.executable, "-m", "voicenote.live_worker", str(sdir), "--config", str(C.CONFIG_PATH),
+                                         "--sid", Path(sdir).name]       # 会话编号（纯 ASCII）：主目录是中文时，命令行里别的部分区分不开不同会话
         self.__dict__.update(kw)
         if self.mono is None:
             self.mono = time.monotonic if self.clock is time.time else self.clock
@@ -259,6 +263,7 @@ class Manager:
                                      "exit": None, "seconds": 0.0} for s in specs},
                 "caffeinate": None, "error": None, "result": None}
         sess = _Active(sid, d, meta, specs)
+        sess.cfg = cfg
         sess.starting = True
         with self._lock:
             self._active[sid] = sess
@@ -291,11 +296,8 @@ class Manager:
         return True
 
     def _worker_state(self, sess) -> dict:
-        """worker.json 的内容（心跳）；读不到返回空"""
-        try:
-            return json.loads((sess.dir / "worker.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+        """worker.json 的内容（心跳）；读不到、不是对象、字段不是数字都当作没有 / 用默认值：它只是实时文字的状态，不能让录音的监控出错"""
+        return _clean_beat(sess.dir)
 
     def _supervise_worker(self, cfg, sess, warnings) -> None:
         """每秒看一眼识别进程：死了重启一次，再死就不管了（录音继续）；起不来 / 没响应 / 落后太多都提示"""
@@ -321,23 +323,38 @@ class Manager:
             warnings.append(sess.worker_note or "实时文字已停止，录音继续")
             return
         if code is None and st:
-            if self.deps.clock() - st.get("ts", 0) > WORKER_SILENT_S:
+            age = self.deps.clock() - st.get("ts", 0)
+            if age > WORKER_HUNG_S and not sess.worker_gave_up:
+                activity.error(cfg, "实时转录：实时文字进程挂住，杀掉", f"{int(age)} 秒没有心跳", target=sess.meta["title"])
+                try:
+                    self.deps.stop_process(proc, sleep=self.deps.sleep)
+                except Exception:
+                    pass
+                restarts = (sess.meta.get("worker") or {}).get("restarts", 0)
+                if restarts >= WORKER_MAX_RESTARTS or not self._start_worker(cfg, sess, restart=True):
+                    sess.worker_gave_up = True
+                    sess.worker_note = "实时文字已停止，录音继续（识别进程挂住了）"
+                    warnings.append(sess.worker_note)
+                return
+            if age > WORKER_SILENT_S and st.get("state") != "loading":
                 warnings.append(f"实时文字进程超过 {int(WORKER_SILENT_S)} 秒没有响应（录音不受影响）")
             elif st.get("lag", 0) >= WORKER_LAG_WARN:
                 warnings.append(f"实时文字落后了约 {int(st['lag'])} 秒，录音不受影响；完整转写里不会少")
 
-    def _read_segments(self, d: Path, since: int):
-        """text.jsonl 里第 since 行以后的内容。返回 (段列表, 下一个 since)。最后一行没写完（没有换行）先不给"""
+    def _read_segments(self, d: Path, since):
+        """text.jsonl 里第 since 行以后的内容。返回 (段列表, 下一个 since, 本次返回的第一段的序号 from)。
+        最后一行没写完（没有换行）先不给。since=None：不要文字，只告诉一共有多少行（页面没打开时用）"""
         try:
             raw = (d / "text.jsonl").read_bytes()
         except OSError:
-            return [], max(0, since) if since > 0 else 0
+            return [], 0, 0
         text = raw.decode("utf-8", "replace")
         lines = text.split("\n")
         if not text.endswith("\n"):
             lines = lines[:-1]                  # 最后一段还没写完
         out, idx = [], 0
-        since = max(0, since)
+        want = since is not None
+        since = max(0, since) if want else 0
         for ln in lines:
             if not ln.strip():
                 continue
@@ -345,10 +362,12 @@ class Manager:
                 entry = json.loads(ln)
             except ValueError:
                 continue                         # 坏行跳过
-            if idx >= since:
+            if not isinstance(entry, dict):
+                continue
+            if want and idx >= since:
                 out.append(entry)
             idx += 1
-        return out, max(idx, 0)
+        return out, idx, min(since, idx)
 
     def _start_thread(self, cfg, sess) -> None:
         sess.stop_event = threading.Event()
@@ -471,7 +490,10 @@ class Manager:
             started = sess.meta["started_wall"]
             if now - started >= QUIET_WARN and sess.peak10.get(spec.name, 1.0) < QUIET_PEAK:
                 warnings.append(f"{spec.label}最近 {int(QUIET_WARN)} 秒一直没有声音（检查麦克风、音量、是否静音）")
-        self._supervise_worker(cfg, sess, warnings)
+        try:
+            self._supervise_worker(cfg, sess, warnings)           # 识别进程出任何问题都不能让后面的自动结束被跳过
+        except Exception as e:
+            activity.error(cfg, "实时转录：监督实时文字出错", f"{type(e).__name__}: {e}", target=sess.meta["title"])
         if sess.tick_n % 30 == 0:
             lc.trim_log(sess.dir / "capture.log")             # 录音进程可能一直往日志里写报错
             lc.trim_log(sess.dir / "worker.log")
@@ -491,7 +513,7 @@ class Manager:
             activity.error(cfg, "实时转录：自动结束失败", str(e), target=sess.meta["title"])
 
     # ------------------------------------------------------------ 状态
-    def summary(self, cfg, sid: str = None, sess: _Active = None, since: int = 0) -> dict:
+    def summary(self, cfg, sid: str = None, sess: _Active = None, since=0) -> dict:
         """一个会话现在的情况。没给 sid：当前活动的会话，没有就最近一个"""
         d_ = self.deps
         if sess is None:
@@ -513,7 +535,7 @@ class Manager:
             alive = proc is not None and proc.poll() is None
             sources[spec.name] = {"label": spec.label, "seconds": round(lc.pcm_seconds(spec.out_path), 1), "alive": alive,
                                   "level": round(lc.tail_level(spec.out_path, 0.5), 3) if alive else 0.0}
-        segs, nxt = self._read_segments(sess.dir, since)
+        segs, nxt, frm = self._read_segments(sess.dir, since)
         wst = self._worker_state(sess)
         wproc = sess.procs.get("worker")
         worker = None
@@ -523,10 +545,10 @@ class Manager:
         return {"session": {"sid": sess.sid, "title": meta["title"], "state": meta["state"],
                             "elapsed": round(end - meta["started_wall"], 1), "started": meta["started"],
                             "sources": sources, "warnings": warnings, "error": meta.get("error"),
-                            "result": meta.get("result"), "segments": segs, "next": nxt,
+                            "result": meta.get("result"), "segments": segs, "next": nxt, "from": frm,
                             "lag": wst.get("lag", 0), "skipped_seconds": wst.get("skipped_seconds", 0), "worker": worker}}
 
-    def _summary_from_disk(self, d: Path, since: int = 0) -> dict:
+    def _summary_from_disk(self, d: Path, since=0) -> dict:
         try:
             meta = read_meta(d)
         except LiveError:
@@ -537,15 +559,12 @@ class Manager:
             sec = lc.pcm_seconds(d / f"{name}.pcm")
             sources[name] = {"label": src.get("label", name), "seconds": round(sec or src.get("seconds", 0.0), 1),
                              "alive": False, "level": 0.0}
-        segs, nxt = self._read_segments(d, since)
-        try:
-            wst = json.loads((d / "worker.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            wst = {}
+        segs, nxt, frm = self._read_segments(d, since)
+        wst = _clean_beat(d)
         return {"session": {"sid": meta["sid"], "title": meta["title"], "state": meta["state"],
                             "elapsed": round(max(0.0, end - meta["started_wall"]), 1), "started": meta["started"],
                             "sources": sources, "warnings": [], "error": meta.get("error"), "result": meta.get("result"),
-                            "segments": segs, "next": nxt, "lag": 0, "skipped_seconds": wst.get("skipped_seconds", 0), "worker": None}}
+                            "segments": segs, "next": nxt, "from": frm, "lag": 0, "skipped_seconds": wst.get("skipped_seconds", 0), "worker": None}}
 
     def _latest_dir(self, cfg):
         root = live_dir(cfg)
@@ -602,9 +621,14 @@ class Manager:
             if meta["state"] == "recording":
                 with sess.mlock:
                     meta["state"] = "stopping"
+                    try:
+                        write_meta(d, meta)             # 先落盘：识别进程每秒看一次会话状态，看到不是 recording 就自己收尾
+                    except OSError:
+                        pass                            # 写不了也不影响保存：下面照样会发信号
                 sess.stop_event.set()
                 if sess.thread and sess.thread is not threading.current_thread():
                     sess.thread.join(timeout=5)
+                self._let_worker_finish(sess)
                 self._stop_procs(sess)              # 有进程停不掉就抛错：不能一边还在录一边去编码
                 with sess.mlock:
                     meta["ended_wall"] = d_.clock()
@@ -645,17 +669,52 @@ class Manager:
         except LiveError:
             return ""
 
+    def _let_worker_finish(self, sess) -> None:
+        """给识别进程最多 WORKER_GRACE_S 秒自己收尾退出（它会把已经切好的最后一两句也识别出来写进 text.jsonl）。
+        不等也行（只是草稿，完整转写里有），所以只等这么一小会儿；之后不管它退没退出，下面都会去停它"""
+        proc = sess.procs.get("worker")
+        if proc is None or sess.worker_gave_up:
+            return
+        waited = 0.0
+        while waited < WORKER_GRACE_S and proc.poll() is None:
+            self.deps.sleep(0.2)
+            waited += 0.2
+
     def _stop_procs(self, sess) -> None:
-        """停掉所有录音进程。停不掉的（SIGKILL 之后还活着）：抛错，不继续往下删或编码"""
+        """停掉所有进程，**同时**停（每个进程一个线程）：识别进程可能要几秒才响应（正在识别），不要让录音进程排在它后面等。
+        **录音进程**（麦克风、系统声音）停不掉（SIGKILL 之后还活着）：抛错，不继续往下删或编码，因为它还在写 PCM，这时编码会截断数据。
+        识别进程和 caffeinate 停不掉：只记日志，不影响保存（最高原则：识别进程不能影响录音）"""
         d_ = self.deps
-        stuck = []
-        for name, proc in list(sess.procs.items()):
+        results = {}
+
+        def one(name, proc):
             try:
-                how = d_.stop_process(proc, sleep=d_.sleep)
+                results[name] = d_.stop_process(proc, sleep=d_.sleep)
             except Exception as e:
-                how = f"停止时出错：{e}"
-            if lc.UNKILLABLE in how or how.startswith("停止时出错"):
-                stuck.append(name)
+                results[name] = f"停止时出错：{e}"
+
+        items = list(sess.procs.items())
+        if len(items) == 1:
+            one(*items[0])
+        else:
+            threads = [threading.Thread(target=one, args=it, name=f"stop-{it[0]}", daemon=True) for it in items]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        stuck = []
+        for name, proc in items:
+            how = results.get(name, "没有结果")
+            failed = lc.UNKILLABLE in how or how.startswith("停止时出错")
+            if failed:
+                if name in sess.meta["sources"]:
+                    stuck.append(name)
+                else:
+                    try:
+                        activity.error(self._cfg_for_log(sess), "实时转录：没能停掉辅助进程", f"{name}：{how}（不影响保存录音）",
+                                       target=sess.meta.get("title", ""))
+                    except Exception:
+                        pass
             with sess.mlock:
                 if name in sess.meta["sources"]:
                     code = proc.poll()
@@ -664,6 +723,16 @@ class Manager:
                     src["stopped_by"] = how
         if stuck:
             raise LiveError("有录音进程没停下来（" + "、".join(stuck) + "），为了不丢数据没有继续。请在“活动监视器”里结束它们，再试一次")
+
+    def _cfg_for_log(self, sess) -> dict:
+        """写日志要 cfg；停进程的地方没有，用会话目录推出 log_dir 不可靠，所以记下启动时的 cfg"""
+        cfg = getattr(sess, "cfg", None)
+        if cfg is not None:
+            return cfg
+        try:
+            return C.load_config()
+        except Exception:
+            return {"log_dir": str(Path(sess.dir).parent.parent / "logs")}
 
     def _release(self, sess) -> None:
         if sess.held:
@@ -853,7 +922,8 @@ class Manager:
                 procs.append(("worker", meta["worker"]))
             for name, s in procs:
                 pid, argv = s.get("pid"), s.get("argv")
-                if pid and d_.same_command(pid, argv):
+                matches = d_.same_module_command if name == "worker" else d_.same_command
+                if pid and matches(pid, argv):
                     d_.kill_pid(pid, sleep=d_.sleep)
                     killed.append(f"{name}（pid {pid}）")
             if meta.get("state") == "saved":       # 上次已经保存了 m4a，只是没来得及写完收尾：当作已保存
@@ -889,6 +959,28 @@ class Manager:
                 f.unlink()
             except OSError:
                 pass
+
+
+def _clean_beat(d: Path) -> dict:
+    try:
+        st = json.loads((Path(d) / "worker.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(st, dict):
+        return {}
+    out = dict(st)
+    for key in ("ts", "lag", "skipped_seconds", "processed_to"):
+        try:
+            v = float(st.get(key, 0) or 0)
+            out[key] = v if v == v and abs(v) < 1e12 else 0.0
+        except (TypeError, ValueError):
+            out[key] = 0.0
+    if out.get("state") is not None and not isinstance(out["state"], str):
+        out["state"] = ""
+    for key in ("error", "model"):
+        if not isinstance(out.get(key, ""), str):
+            out[key] = str(out.get(key))
+    return out
 
 
 def _rec_id(path) -> str:

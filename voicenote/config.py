@@ -48,6 +48,11 @@ DEFAULTS = {
     "smooth_fragments": True,     # 转写后把少数几个词单独成句的碎片并回去
     "auto_apply_min_count": 2,     # 同一处改动出现几次后，自动应用到新的转写稿
     "gui_port": 8778,
+    # 实时转录（见 docs/realtime-transcription-plan.md）
+    "live_system_audio": "screencapturekit",   # 电脑声音的来源：screencapturekit | device:<设备名，比如 BlackHole 2ch> | none
+    "live_auto_transcribe": True,              # 结束录音后自动加入完整转写
+    "live_max_hours": 6,                       # 单次最长录多久，到了自动结束并保存
+    "live_min_free_gb": 1.0,                   # 磁盘剩余空间低于这个值时不让开始录音
 }
 
 ENV_KEYS = {

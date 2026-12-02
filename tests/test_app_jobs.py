@@ -290,6 +290,92 @@ class JobTimingTest(h.AppTestCase):
         self.assertIsNone(jobs._probe_duration(self.tmp / "不存在.m4a"))
 
 
+class JobEtaDeviceTest(h.AppTestCase):
+    """换了设备（cpu ↔ mps）速度差很多：预计只拿同设备的历史；没有就标明是粗估"""
+
+    def test_other_device_history_is_not_used_when_same_device_has_some(self):
+        from voicenote import jobs
+        jobs.record_speed(2300, 1000, "local", "cpu")
+        jobs.record_speed(600, 1000, "local", "mps")
+        self.assertEqual(jobs.estimate(dict(self.cfg, device="mps")), (0.6, True))
+        self.assertEqual(jobs.estimate(dict(self.cfg, device="cpu")), (2.3, True))
+
+    def test_no_history_for_this_device_is_marked_rough(self):
+        from voicenote import jobs
+        jobs.record_speed(2300, 1000, "local", "cpu")
+        ratio, known = jobs.estimate(dict(self.cfg, device="mps"))
+        self.assertFalse(known)                       # 只有 cpu 的历史：能给个数，但要说明是粗估
+        self.assertAlmostEqual(ratio, 2.3)
+
+    def test_no_history_at_all_uses_the_default_and_is_rough(self):
+        from voicenote import jobs
+        self.assertEqual(jobs.estimate(self.cfg), (jobs.DEFAULT_RATIO, False))
+
+    def test_old_records_without_device_count_as_cpu(self):
+        import json as _json
+        from voicenote import jobs
+        p = jobs._speed_path(); p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_json.dumps({"speeds": [{"ratio": 2.5, "secs": 2500, "audio": 1000, "backend": "local"}]}))
+        self.assertEqual(jobs.estimate(dict(self.cfg, device="cpu")), (2.5, True))
+        self.assertFalse(jobs.estimate(dict(self.cfg, device="mps"))[1])
+
+    def test_activity_log_history_counts_as_cpu(self):
+        from voicenote import activity, jobs
+        activity.log(self.cfg, "转录完成", "00:10:39，88 句，1 位说话人，引擎 local", target="x", secs=1490.2)
+        self.assertTrue(jobs.estimate(dict(self.cfg, device="cpu"))[1])
+        self.assertFalse(jobs.estimate(dict(self.cfg, device="mps"))[1])
+
+    def test_cloud_backends_ignore_device(self):
+        from voicenote import jobs
+        jobs.record_speed(100, 1000, "assemblyai", "-")
+        self.assertEqual(jobs.estimate(dict(self.cfg, device="mps"), "assemblyai"), (0.1, True))
+        self.assertEqual(jobs.estimate(dict(self.cfg, device="cpu"), "assemblyai"), (0.1, True))
+
+    def test_finished_job_records_the_device_it_ran_on(self):
+        from voicenote import jobs
+        self.write_config(device="mps")
+        def run(path, cfg, **kw):
+            time.sleep(0.05)
+            return str(self.tmp / "out" / "x")
+        jm = JobManager(run=run)
+        jm.submit([dict(item(0), duration=100.0)])
+        for _ in range(200):
+            if jm.snapshot()[0]["status"] == "done":
+                break
+            time.sleep(0.02)
+        time.sleep(0.1)
+        self.assertEqual(jm.snapshot()[0]["device"], "mps")
+
+    def test_snapshot_flags_rough_estimates_and_keeps_the_jobs_own_device(self):
+        gate = threading.Event()
+        def run(path, cfg, **kw):
+            gate.wait(10)
+            return str(self.tmp / "out" / "x")
+        from voicenote import jobs
+        jobs.record_speed(2300, 1000, "local", "cpu")
+        self.write_config(device="mps")
+        jm = JobManager(run=run)
+        jm.submit([dict(item(0), duration=600.0)])
+        try:
+            for _ in range(100):
+                if jm.snapshot()[0]["status"] == "running":
+                    break
+                time.sleep(0.02)
+            snap = jm.snapshot(self.cfg)[0]
+            self.assertTrue(snap["est_rough"])        # 只有 cpu 的历史，这条在 mps 上跑：粗估
+            self.write_config(device="cpu")           # 任务运行中又改了配置：这条任务的预估不能跟着变
+            snap2 = jm.snapshot(self.cfg)[0]
+            self.assertTrue(snap2["est_rough"])
+            self.assertEqual(snap2["device"], "mps")
+        finally:
+            gate.set()
+            for _ in range(200):
+                if all(j["status"] in ("done", "failed") for j in jm.snapshot()):
+                    break
+                time.sleep(0.02)
+            time.sleep(0.15)
+
+
 class JobsApiTest(h.AppTestCase):
     def test_api_reports_server_clock_and_estimates(self):
         import http.client

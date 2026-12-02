@@ -36,7 +36,7 @@ def _probe_duration(path, timeout=15):
 
 
 def load_speeds(cfg=None) -> list:
-    """历史转录速度：[{"ratio": 用时 / 录音时长, "secs", "audio", "backend", "at"}…]，最新的在最后。
+    """历史转录速度：[{"ratio": 用时 / 录音时长, "secs", "audio", "backend", "device", "at"}…]，最新的在最后。
     还没有记录时，从操作日志里的“转录完成”（带用时和时长）补一份"""
     try:
         data = json.loads(_speed_path().read_text(encoding="utf-8"))
@@ -53,19 +53,19 @@ def load_speeds(cfg=None) -> list:
                 if i.get("op") == "转录完成" and m and secs > 0 and "引擎 local" in msg:
                     audio = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
                     if audio >= MIN_DUR and MIN_RATIO <= secs / audio <= MAX_RATIO:
-                        out.append({"ratio": secs / audio, "secs": secs, "audio": audio, "backend": "local", "at": i.get("ts")})
+                        out.append({"ratio": secs / audio, "secs": secs, "audio": audio, "backend": "local", "device": "cpu", "at": i.get("ts")})
         except Exception:   # 日志读不了就用默认值，不影响转录
             pass
     return out[-KEEP_SPEEDS:]
 
 
-def record_speed(secs, audio, backend="local") -> None:
+def record_speed(secs, audio, backend="local", device="cpu") -> None:
     if not audio or audio < MIN_DUR or not (MIN_RATIO <= secs / audio <= MAX_RATIO):
         return
     try:
         cur = load_speeds(None)[-(KEEP_SPEEDS - 1):]
         cur.append({"ratio": round(secs / audio, 3), "secs": round(secs, 1), "audio": round(audio, 1),
-                    "backend": backend, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                    "backend": backend, "device": device, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
         p = _speed_path()
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_name(p.name + ".tmp")
@@ -75,10 +75,26 @@ def record_speed(secs, audio, backend="local") -> None:
         pass
 
 
+def _device_of(cfg, backend):
+    """这条任务用什么设备算。只有本地转录受 device 影响（说话人分离、声纹）；云端引擎和设备无关"""
+    return (cfg or {}).get("device", "cpu") if backend == "local" else "-"
+
+
+def estimate(cfg=None, backend="local") -> tuple:
+    """(预计“用时 / 录音时长”, 是不是有同引擎、同设备的历史)。
+    换了设备（cpu ↔ mps）速度差很多，所以只拿同设备的历史；没有就退回别的设备的历史或默认值，并标明这是粗估"""
+    dev = _device_of(cfg, backend)
+    rows = [x for x in load_speeds(cfg) if x.get("backend", "local") == backend]
+    same = [x["ratio"] for x in rows if x.get("device", "cpu") == dev]
+    if same:
+        return statistics.median(same[-KEEP_SPEEDS:]), True
+    other = [x["ratio"] for x in rows]
+    return (statistics.median(other[-KEEP_SPEEDS:]) if other else DEFAULT_RATIO), False
+
+
 def estimate_ratio(cfg=None, backend="local") -> float:
-    """预计“用时 / 录音时长”：同一引擎最近几次的中位数；没有历史就用默认值"""
-    same = [x["ratio"] for x in load_speeds(cfg) if x.get("backend", "local") == backend]
-    return statistics.median(same[-KEEP_SPEEDS:]) if same else DEFAULT_RATIO
+    """预计“用时 / 录音时长”（兼容旧调用）"""
+    return estimate(cfg, backend)[0]
 
 
 def _default_run(src, cfg, **kw):
@@ -150,9 +166,10 @@ class JobManager:
         ahead = 0.0
         for j in jobs:
             dur = j.get("duration")
-            ratio = estimate_ratio(cfg, j.get("backend") or (cfg or {}).get("backend", "local"))
+            be = j.get("backend") or (cfg or {}).get("backend", "local")
+            ratio, known = estimate(dict(cfg or {}, device=j.get("device") or (cfg or {}).get("device", "cpu")), be)
             est = round(dur * ratio) if dur else None
-            j["est_secs"], j["ratio"] = est, round(ratio, 2)
+            j["est_secs"], j["ratio"], j["est_rough"] = est, round(ratio, 2), not known
             if j["status"] == "running":
                 ahead += max(0.0, (est or 0) - (now - (j.get("started_at") or now)))
             elif j["status"] == "queued":
@@ -185,13 +202,15 @@ class JobManager:
             cfg = None
             try:
                 cfg = load_config()  # 每条任务重新读配置，设置里改了立即生效
+                self._set(job, device=_device_of(cfg, job.get("backend") or cfg.get("backend", "local")))
                 if not job.get("duration"):   # 上传的文件没有语音备忘录里的时长：读一下，用来估计要多久
                     self._set(job, duration=_probe_duration(job["path"]))
                 out = self._run(job["path"], cfg, backend=job["backend"], language=job["language"],
                                 num_speakers=job["num_speakers"], title=job["title"], recorded=job["recorded"],
                                 progress=lambda s, j=job, c=cfg: self._progress(j, c, s))
                 self._set(job, status="done", stage="完成", transcript_id=Path(out).name, finished_at=time.time())
-                record_speed(job["finished_at"] - job["started_at"], job.get("duration"), job.get("backend") or cfg.get("backend", "local"))
+                be = job.get("backend") or cfg.get("backend", "local")
+                record_speed(job["finished_at"] - job["started_at"], job.get("duration"), be, _device_of(cfg, be))
                 activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=job["finished_at"] - job["started_at"])
             except Exception as e:
                 traceback.print_exc(file=sys.stderr)

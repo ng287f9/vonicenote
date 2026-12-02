@@ -319,7 +319,8 @@ function jobTiming(j) {
   }
   const used = Math.max(0, now - (j.started_at || now));
   if (!est) return { text: `已用 ${fmtSpan(used)}（不知道录音多长，没法估计剩余时间）`, frac: null };
-  if (used <= est) return { text: `已用 ${fmtSpan(used)} · 预计共约 ${fmtSpan(est)} · 还剩约 ${fmtSpan(est - used)}`, frac: Math.min(0.97, used / est) };
+  const rough = j.est_rough ? "（粗估：还没有这种设置下的历史，按之前的速度估的，仅供参考）" : "";
+  if (used <= est) return { text: `已用 ${fmtSpan(used)} · 预计共约 ${fmtSpan(est)} · 还剩约 ${fmtSpan(est - used)}${rough}`, frac: Math.min(0.97, used / est) };
   return { text: `已用 ${fmtSpan(used)} · 已超出预计的 ${fmtSpan(est)}，还没结束（估计的是平均速度，这条比平时慢）`, frac: 0.97, over: true };
 }
 

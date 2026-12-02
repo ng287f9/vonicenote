@@ -1,0 +1,11 @@
+- insert:
+    - id: mcp-voicenote
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: voicenote
+        transport: stdio
+        command: /Users/glennchou/Apps/voicenote/.venv/bin/python
+        args: ['-m', 'voicenote.mcp_server']
+        cwd: /Users/glennchou/Apps/voicenote
+        toolCallTimeoutMs: 1800000
+        failOnStartupError: true

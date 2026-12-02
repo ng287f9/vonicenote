@@ -12,8 +12,6 @@ dependencies = ["numpy", "scipy"]
 [project.optional-dependencies]
 # 本地转写 + 本地说话人分离 + 声纹（用云端转写时也需要声纹模型，建议都装）
 local = ["faster-whisper>=1.1.0", "pyannote.audio>=3.3", "torch"]
-# 实时转录（只在 Apple Silicon 的 Mac 上有意义）：用 Apple GPU 跑 Whisper，见 docs/realtime-transcription-plan.md
-live = ["mlx-whisper>=0.4.3; sys_platform == 'darwin' and platform_machine == 'arm64'", "faster-whisper>=1.2.0", "numpy"]   # faster-whisper：实时识别借它自带的语音检测模型（Silero）
 
 [project.scripts]
 voicenote = "voicenote.cli:main"
@@ -22,4 +20,4 @@ voicenote = "voicenote.cli:main"
 packages = ["voicenote"]
 
 [tool.setuptools.package-data]
-voicenote = ["static/*", "native/*"]
+voicenote = ["static/*"]

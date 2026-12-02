@@ -23,7 +23,7 @@ from . import config as C
 
 STATE_FILE = "state.json"            # 在配置目录里，记录上次是哪个版本的程序读写的数据
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".aac", ".mp4", ".qta", ".caf", ".flac", ".ogg", ".webm"}
-DATA_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "log_dir", "backup_dir", "live_dir")
+DATA_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "log_dir", "backup_dir")
 
 
 def program_dir() -> Path:
@@ -42,7 +42,7 @@ def _inside(child: Path, parent: Path) -> bool:
 def location_warnings(cfg) -> list:
     """数据放在程序目录里、或用了相对路径（取决于从哪个目录启动）时的警告"""
     out, prog = [], program_dir()
-    for key in DATA_KEYS:
+    for key in (*DATA_KEYS, "live_dir"):   # 仍检查旧配置中存放历史会话的目录
         v = cfg.get(key)
         if not v:
             continue

@@ -54,6 +54,29 @@ class GuiTest(h.AppTestCase):
             self.assertEqual(self.call("GET", p)[0], 200)
         self.assertEqual(self.call("GET", "/static/../gui.py")[0], 404)
 
+    def test_removed_live_routes_preserve_previous_recordings(self):
+        live_dir = self.tmp / "live" / "20261202-120000-0000"
+        live_dir.mkdir(parents=True)
+        pcm = live_dir / "mic.pcm"
+        pcm.write_bytes(b"\x01\x00")
+        self.write_config(live_dir=str(live_dir.parent))
+        saved = self.tmp / "up" / "会议录音.m4a"
+        saved.parent.mkdir(exist_ok=True)
+        saved.write_bytes(b"saved audio")
+
+        self.assertEqual(self.call("GET", "/api/live")[0], 404)
+        self.assertEqual(self.call("POST", f"/api/live/{live_dir.name}/discard", {"confirm": True})[0], 404)
+        self.assertEqual(self.call("GET", "/static/live.js")[0], 404)
+        self.assertNotIn(b'id="btn-live"', self.call("GET", "/")[1])
+        self.assertNotIn("live_system_audio", self.call("GET", "/api/settings")[1])
+
+        status, recordings = self.call("GET", "/api/recordings")
+        self.assertEqual(status, 200)
+        self.assertIn(str(saved), [r["path"] for r in recordings["items"]])
+        self.assertEqual(saved.read_bytes(), b"saved audio")
+        self.assertEqual(pcm.read_bytes(), b"\x01\x00")
+        self.assertEqual(self.call("GET", "/api/transcripts/t")[0], 200)
+
     # ---- 按编号修改
     def test_get_returns_ids(self):
         st, body = self.call("GET", "/api/transcripts/t")

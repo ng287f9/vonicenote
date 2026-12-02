@@ -24,6 +24,7 @@ class JobManager:
         self._worker = None
         self._keep = keep
         self._seq = 0
+        self._holds = 0          # >0 时不开始新的任务（实时录音期间）；正在转的那条不受影响
 
     def submit(self, items: list, backend="", language="", num_speakers=None) -> list:
         """items: library.scan 返回的录音条目。已在排队或进行中的录音会被跳过。返回新建的任务。"""
@@ -57,6 +58,19 @@ class JobManager:
                 self._worker.start()
         return created
 
+    def hold(self) -> None:
+        """暂停开始新任务（可以多次，每次 hold 要对应一次 release）。已经在转的任务继续转完"""
+        with self._lock:
+            self._holds += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._holds = max(0, self._holds - 1)
+
+    def held(self) -> bool:
+        with self._lock:
+            return self._holds > 0
+
     def snapshot(self) -> list:
         with self._lock:
             return [dict(j) for j in self._jobs]
@@ -67,6 +81,9 @@ class JobManager:
 
     def _loop(self):
         while True:
+            if self.held():     # 等到放开再取下一条；这期间线程不退出，放开后接着干
+                time.sleep(0.2)
+                continue
             try:
                 job = self._q.get(timeout=5)
             except queue.Empty:

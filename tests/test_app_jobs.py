@@ -64,6 +64,82 @@ class JobsTest(h.AppTestCase):
         self.assertIn("boom", j["error"])
 
 
+class HoldTest(h.AppTestCase):
+    """实时录音期间暂停开始新的转录任务（避免和实时识别抢 GPU / 内存）；正在转的那条不受影响"""
+
+    def wait_for(self, jm, status, n=1, secs=5):
+        end = time.time() + secs
+        while time.time() < end:
+            if sum(1 for j in jm.snapshot() if j["status"] == status) >= n:
+                return True
+            time.sleep(0.02)
+        return False
+
+    def test_held_queue_does_not_start_new_jobs_until_released(self):
+        ran = []
+        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm.hold()
+        jm.submit([item(1), item(2)])
+        time.sleep(0.6)
+        self.assertEqual(ran, [])
+        self.assertEqual([j["status"] for j in jm.snapshot()], ["queued", "queued"])
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done", 2))
+        self.assertEqual(ran, ["/x/1.m4a", "/x/2.m4a"])
+
+    def test_running_job_is_not_interrupted_by_hold(self):
+        gate = threading.Event()
+        jm = JobManager(run=lambda path, cfg, **kw: gate.wait(10) and str(self.tmp / "out" / "x"))
+        jm.submit([item(1)])
+        self.assertTrue(self.wait_for(jm, "running"))
+        jm.hold()
+        jm.submit([item(2)])
+        gate.set()
+        self.assertTrue(self.wait_for(jm, "done", 1))
+        time.sleep(0.6)
+        st = {j["rec_id"]: j["status"] for j in jm.snapshot()}
+        self.assertEqual(st, {"r1": "done", "r2": "queued"})   # 第二条在等
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done", 2))
+
+    def test_hold_with_empty_queue_then_submit_then_release(self):
+        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm.hold()
+        jm.submit([item(1)])
+        time.sleep(0.3)
+        self.assertEqual(jm.snapshot()[0]["status"], "queued")
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done"))
+
+    def test_hold_is_counted_so_two_holders_need_two_releases(self):
+        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm.hold(); jm.hold()
+        jm.submit([item(1)])
+        jm.release()
+        time.sleep(0.6)
+        self.assertEqual(jm.snapshot()[0]["status"], "queued")
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done"))
+
+    def test_extra_release_never_goes_negative(self):
+        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm.release(); jm.release()
+        jm.hold()
+        jm.submit([item(1)])
+        time.sleep(0.4)
+        self.assertEqual(jm.snapshot()[0]["status"], "queued")   # 多余的 release 不能让后面的 hold 失效
+        jm.release()
+        self.assertTrue(self.wait_for(jm, "done"))
+
+    def test_snapshot_says_whether_held(self):
+        jm = JobManager(run=lambda *a, **k: "x")
+        self.assertFalse(jm.held())
+        jm.hold()
+        self.assertTrue(jm.held())
+        jm.release()
+        self.assertFalse(jm.held())
+
+
 class ConfigTest(h.AppTestCase):
     def test_concurrent_save_config_keeps_every_key(self):
         def work(k):

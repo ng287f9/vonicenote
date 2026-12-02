@@ -23,6 +23,7 @@
   "upload_dir": "~/VoiceNotes/uploads",
   "log_dir": "~/VoiceNotes/logs",
   "backup_dir": "~/VoiceNotes/backups",
+  "live_dir": "~/VoiceNotes/live",
   "watch_dir": "",
 
   "self_name": "周瑜",

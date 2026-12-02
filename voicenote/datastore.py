@@ -23,7 +23,7 @@ from . import config as C
 
 STATE_FILE = "state.json"            # 在配置目录里，记录上次是哪个版本的程序读写的数据
 AUDIO_EXT = {".m4a", ".mp3", ".wav", ".aac", ".mp4", ".qta", ".caf", ".flac", ".ogg", ".webm"}
-DATA_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "log_dir", "backup_dir")
+DATA_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "log_dir", "backup_dir", "live_dir")
 
 
 def program_dir() -> Path:

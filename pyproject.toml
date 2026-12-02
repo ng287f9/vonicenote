@@ -22,4 +22,4 @@ voicenote = "voicenote.cli:main"
 packages = ["voicenote"]
 
 [tool.setuptools.package-data]
-voicenote = ["static/*"]
+voicenote = ["static/*", "native/*"]

@@ -9,6 +9,7 @@ import json
 import mimetypes
 import re
 import sys
+import threading
 import time
 import traceback
 import webbrowser
@@ -240,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _dispatch(self, method):
         self._op, self._op_seen, self.log_msg, self._t0 = None, None, None, time.time()
+        active_write = False
         try:
             if not self._allowed(method):
                 self.close_connection = True
@@ -261,6 +263,15 @@ class Handler(BaseHTTPRequestHandler):
                 if m == method:
                     hit = re.fullmatch(pattern, path)
                     if hit:
+                        # 打开和导出旧稿也可能迁移说话人数据。
+                        writes = method != "GET" or fn in (Handler.h_transcript, Handler.h_export)
+                        if writes and fn is not Handler.h_quit:
+                            with self.server.quit_lock:
+                                if self.server.quitting:
+                                    self._error(409, "VoiceNote 正在退出")
+                                    return
+                                self.server.active_writes += 1
+                                active_write = True
                         groups = [unquote(g) if g is not None else "" for g in hit.groups()]
                         self._op = self._op_seen = _op_info(fn.__name__, path, groups)
                         fn(self, query, *groups)
@@ -291,6 +302,10 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc(file=sys.stderr)
             self._log_fail(f"内部错误 {type(e).__name__}: {e}")
             self._safe_error(500, "内部错误，详情见「日志」或运行 voicenote 的终端")
+        finally:
+            if active_write:
+                with self.server.quit_lock:
+                    self.server.active_writes -= 1
 
     # ---------------------------------------------------------------- 日志
     def _log_ok(self):
@@ -321,6 +336,26 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"llm_configured": bool(cfg.get("llm_api_key")), "backend": cfg["backend"],
                     "self_name": cfg["self_name"], "notes_language": cfg["notes_language"],
                     "language": cfg["language"], "warnings": list(STARTUP_WARNINGS)})
+
+    def h_quit(self, q):
+        if self._body_json().get("confirm") is not True:
+            raise ValueError("请确认退出 VoiceNote")
+        with self.server.quit_lock:
+            if self.server.quitting:
+                self._error(409, "VoiceNote 正在退出")
+                return
+            if self.server.active_writes:
+                self._error(409, "有上传、保存或其他操作正在进行，请完成后再退出")
+                return
+            if not JOBS.close(only_idle=True):
+                self._error(409, "还有转写任务正在进行或排队，请完成后再退出")
+                return
+            self.server.quitting = True
+        try:
+            self.close_connection = True
+            self._json({"ok": True})
+        finally:
+            self.server.shutdown()    # HTTP 请求线程可以结束主线程的 serve_forever()
 
     def h_recordings(self, q):
         self._json(library.scan(C.load_config()))
@@ -654,6 +689,7 @@ class Handler(BaseHTTPRequestHandler):
 
 ROUTES = [
     ("GET", r"/api/state", Handler.h_state),
+    ("POST", r"/api/quit", Handler.h_quit),
     ("GET", r"/api/recordings", Handler.h_recordings),
     ("POST", r"/api/sync", Handler.h_sync),
     ("POST", r"/api/upload", Handler.h_upload),
@@ -686,10 +722,18 @@ ROUTES = [
 ]
 
 
-def make_server(port: int) -> ThreadingHTTPServer:
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    srv.daemon_threads = True
-    return srv
+class VoiceNoteServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, port):
+        self.quit_lock = threading.Lock()
+        self.active_writes = 0
+        self.quitting = False
+        super().__init__(("127.0.0.1", port), Handler)
+
+
+def make_server(port: int) -> VoiceNoteServer:
+    return VoiceNoteServer(port)
 
 
 def serve(port=None, open_browser=True):

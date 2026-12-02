@@ -3,6 +3,7 @@ import http.client
 import json
 import threading
 import unittest
+from unittest.mock import patch
 
 import helpers as h
 from voicenote import gui
@@ -14,7 +15,8 @@ class GuiTest(h.AppTestCase):
         self.srv = gui.make_server(0)
         self.srv.daemon_threads = False   # 关闭时等处理请求的线程做完（它们可能还在写日志）
         self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.server_thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.server_thread.start()
         self.make("t", ["第零句", "第一句", "第二句"])
 
     def tearDown(self):
@@ -76,6 +78,77 @@ class GuiTest(h.AppTestCase):
         self.assertEqual(saved.read_bytes(), b"saved audio")
         self.assertEqual(pcm.read_bytes(), b"\x01\x00")
         self.assertEqual(self.call("GET", "/api/transcripts/t")[0], 200)
+
+    def test_quit_requires_a_confirmed_local_post(self):
+        path = "/api/quit"
+        self.assertEqual(self.call("GET", path)[0], 404)
+        self.assertEqual(self.call("POST", path, {"confirm": True}, headers={"X-Requested-With": ""})[0], 403)
+        self.assertEqual(self.call("POST", path, {"confirm": True}, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.call("POST", path, {"confirm": "true"})[0], 400)
+        self.assertEqual(self.call("GET", "/api/state")[0], 200)
+        with patch.object(gui, "JOBS", self.job_manager()):
+            self.assertEqual(self.call("POST", path, {"confirm": True}), (200, {"ok": True}))
+            self.server_thread.join(2)
+            self.assertFalse(self.server_thread.is_alive())
+
+    def test_quit_preserves_running_and_queued_transcriptions(self):
+        started, finish = threading.Event(), threading.Event()
+
+        def transcribe(*args, **kwargs):
+            started.set()
+            finish.wait(5)
+            return str(self.tmp / "out" / "t")
+
+        jobs = self.job_manager(run=transcribe)
+        with patch.object(gui, "JOBS", jobs):
+            jobs.submit([{"id": str(i), "title": str(i), "path": "unused", "duration": 1} for i in range(2)])
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.call("POST", "/api/quit", {"confirm": True})[0], 409)
+                self.assertEqual([job["status"] for job in jobs.snapshot()], ["running", "queued"])
+                self.assertEqual(self.call("GET", "/api/state")[0], 200)
+            finally:
+                finish.set()
+                jobs.close()
+
+    def test_quit_waits_for_an_inflight_write_to_finish(self):
+        started, finish = threading.Event(), threading.Event()
+
+        def scan(*args, **kwargs):
+            started.set()
+            finish.wait(5)
+            return {"items": []}
+
+        results = []
+        with patch.object(gui.library, "scan", scan), patch.object(gui, "JOBS", self.job_manager()):
+            syncing = threading.Thread(target=lambda: results.append(self.call("POST", "/api/sync", {})))
+            syncing.start()
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.call("POST", "/api/quit", {"confirm": True})[0], 409)
+            finally:
+                finish.set()
+                syncing.join(5)
+            self.assertEqual(results, [(200, {"items": []})])
+
+    def test_quit_allows_an_opening_transcript_to_finish_its_migration(self):
+        started, finish = threading.Event(), threading.Event()
+        original_get = gui.store.get
+
+        def get(*args):
+            started.set()
+            finish.wait(5)
+            return original_get(*args)
+
+        with patch.object(gui.store, "get", get), patch.object(gui, "JOBS", self.job_manager()):
+            opening = threading.Thread(target=self.call, args=("GET", "/api/transcripts/t"))
+            opening.start()
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.call("POST", "/api/quit", {"confirm": True})[0], 409)
+            finally:
+                finish.set()
+                opening.join(5)
 
     # ---- 按编号修改
     def test_get_returns_ids(self):

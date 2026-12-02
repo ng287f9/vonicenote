@@ -22,7 +22,7 @@ function el(tag, props, ...kids) {
 const S = {
   busyDelete: new Set(), recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   filterSpk: null, selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
-  ops: {},   // 正在进行的慢操作，按转写稿 id：{kind, msg, label, progress}。只锁那一份，别的录音照常校对
+  ops: {}, uploads: 0, exited: false,   // 慢操作按转写稿 id 记录，上传按整批计数
 };
 
 // ------------------------------------------------------------------ 工具
@@ -408,14 +408,19 @@ async function syncNow() {
 }
 
 async function uploadFiles(files) {
-  for (const f of files) {
-    try {
-      toast(`上传 ${f.name}…`);
-      await api("POST", `/api/upload?name=${enc(f.name)}`, undefined, f);
-    } catch (e) { showError(e, f.name); }
+  S.uploads++;
+  try {
+    for (const f of files) {
+      try {
+        toast(`上传 ${f.name}…`);
+        await api("POST", `/api/upload?name=${enc(f.name)}`, undefined, f);
+      } catch (e) { showError(e, f.name); }
+    }
+    await refreshRecordings();
+    toast("上传完成");
+  } finally {
+    S.uploads--;
   }
-  await refreshRecordings();
-  toast("上传完成");
 }
 
 async function transcribeSelected() {
@@ -435,6 +440,7 @@ async function transcribeSelected() {
 let pollTimer = null;
 async function pollJobs() {
   clearTimeout(pollTimer);
+  if (S.exited) return;
   let active = false;
   try {
     const { jobs, now } = await api("GET", "/api/jobs");
@@ -446,7 +452,40 @@ async function pollJobs() {
     S.doneJobs = finished;
     active = jobs.some(j => j.status === "queued" || j.status === "running");
   } catch (_) { /* 服务暂时不可用，稍后重试 */ }
-  pollTimer = setTimeout(pollJobs, active ? 1500 : 6000);
+  if (!S.exited) pollTimer = setTimeout(pollJobs, active ? 1500 : 6000);
+}
+
+async function quitVoiceNote() {
+  if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return; }
+  if (!confirm("退出 VoiceNote 并关闭后台服务？")) return;
+  const button = $("#btn-quit"), side = $("#side"), main = $("#main");
+  button.disabled = true;
+  const editor = document.activeElement;
+  if (editor?.isContentEditable) editor.blur();
+  side.inert = main.inert = true;
+  try {
+    const pending = S.pending;
+    if (await pending === false) {
+      if (S.pending === pending) S.pending = null;
+      toast("最近一次修改未能保存，请检查后再退出", "warn");
+      return;
+    }
+    await api("POST", "/api/quit", { confirm: true });
+    S.exited = true;
+    S.cur = null;
+    clearTimeout(pollTimer);
+    $("#audio").pause();
+    side.hidden = main.hidden = true;
+    const screen = $("#quit-screen");
+    screen.hidden = false;
+    screen.focus();
+  } catch (e) {
+    if (e.status === 409) toast(e.message, "warn");
+    else showError(e, "退出 VoiceNote");
+  } finally {
+    side.inert = main.inert = false;
+    button.disabled = S.exited;
+  }
 }
 
 // ------------------------------------------------------------------ 右侧：转写稿
@@ -491,7 +530,7 @@ async function saveTitle(node) {
   const orig = node.dataset.orig ?? S.cur.title;
   const title = node.textContent.replace(/\s+/g, " ").trim();
   if (title === orig) { node.textContent = orig; return; }
-  if (!title) { node.textContent = orig; toast("录音名称不能为空", "warn"); return; }
+  if (!title) { node.textContent = orig; toast("录音名称不能为空", "warn"); return false; }
   try {
     const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/title`, { title });
     S.cur = res.data;
@@ -499,7 +538,7 @@ async function saveTitle(node) {
     refreshHistory();
     toast("录音名称已修改");
     refreshTranscripts();
-  } catch (e) { node.textContent = orig; showError(e); }
+  } catch (e) { node.textContent = orig; showError(e); return false; }
 }
 
 function renderChips() {
@@ -725,7 +764,7 @@ async function saveText(i, node) {
   const orig = node.dataset.orig ?? S.cur.utterances[i].text;
   const text = node.textContent.replace(/\s+/g, " ").trim();
   if (text === orig) { node.textContent = orig; return; }
-  if (!text) { node.textContent = orig; toast("文字不能为空", "warn"); return; }
+  if (!text) { node.textContent = orig; toast("文字不能为空", "warn"); return false; }
   try {
     const res = await api("PATCH", `/api/transcripts/${enc(S.cur.id)}/utterance/${uid}`, { text, expect: orig });
     S.cur = res.data;
@@ -737,7 +776,7 @@ async function saveText(i, node) {
     updateNoteStale();
     toast(res.rejected_fix ? "已保存。记下了：大模型这样改不对，以后不再这样改" : res.learned.length ? "已保存，已记住：" + res.learned.join("；") : "已保存");
     refreshTranscripts();
-  } catch (e) { node.textContent = orig; await fail(e, text); }
+  } catch (e) { node.textContent = orig; await fail(e, text); return false; }
 }
 
 // ------------------------------------------------------------------ 修改说话人
@@ -1560,6 +1599,7 @@ function init() {
   $("#btn-sync").addEventListener("click", syncNow);
   $("#btn-transcribe").addEventListener("click", transcribeSelected);
   $("#btn-settings").addEventListener("click", openSettings);
+  $("#btn-quit").addEventListener("click", quitVoiceNote);
   $("#btn-learn").addEventListener("click", openLearn);
   $("#btn-log").addEventListener("click", openLog);
   $("#log-refresh").addEventListener("click", loadLog);
@@ -1605,7 +1645,7 @@ function init() {
   $("#btn-redo").addEventListener("click", () => stepHistory("redo"));
   document.addEventListener("keydown", ev => {
     const a = document.activeElement;
-    if (!S.cur || (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))) return;   // 正在输入文字时，用浏览器自己的撤销
+    if ($("#main").inert || !S.cur || (a && (a.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))) return;   // 正在输入文字时，用浏览器自己的撤销
     if (!(ev.ctrlKey || ev.metaKey) || document.querySelector("dialog[open]")) return;
     const k = ev.key.toLowerCase();
     if (k === "z" && !ev.shiftKey) { ev.preventDefault(); stepHistory("undo"); }

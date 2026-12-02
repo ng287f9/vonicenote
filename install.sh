@@ -15,11 +15,7 @@ echo "使用 Python: $PY ($($PY --version))"
 .venv/bin/pip install -U pip wheel
 # av==14.2.0：faster-whisper 1.2.1 依赖的 metadata_errors 参数在 av>=19 中被移除
 .venv/bin/pip install "av==14.2.0"
-if [ "$(uname -s)" = "Darwin" ] && [ "$(uname -m)" = "arm64" ]; then
-  .venv/bin/pip install -e ".[local,live]"   # live：实时转录用的 mlx-whisper
-else
-  .venv/bin/pip install -e ".[local]"
-fi
+.venv/bin/pip install -e ".[local]"
 
 mkdir -p "$HOME/.voicenote"
 if [ ! -f "$HOME/.voicenote/config.json" ]; then

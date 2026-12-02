@@ -111,7 +111,6 @@ class JobManager:
         self._worker = None
         self._keep = keep
         self._seq = 0
-        self._holds = 0          # >0 时不开始新的任务（实时录音期间）；正在转的那条不受影响
         self._closed = False     # close() 之后不再接新任务、不再开始排队的任务
 
     def submit(self, items: list, backend="", language="", num_speakers=None) -> list:
@@ -157,19 +156,6 @@ class JobManager:
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout)
 
-    def hold(self) -> None:
-        """暂停开始新任务（可以多次，每次 hold 要对应一次 release）。已经在转的任务继续转完"""
-        with self._lock:
-            self._holds += 1
-
-    def release(self) -> None:
-        with self._lock:
-            self._holds = max(0, self._holds - 1)
-
-    def held(self) -> bool:
-        with self._lock:
-            return self._holds > 0
-
     def snapshot(self, cfg=None) -> list:
         """所有任务。运行中和排队的带 est_secs（预计总用时）；queue_ahead_secs 是排在前面的任务预计还要多久"""
         with self._lock:
@@ -200,16 +186,9 @@ class JobManager:
                 with self._lock:
                     self._worker = None
                 return
-            if self.held():     # 等到放开再取下一条；这期间线程不退出，放开后接着干
-                time.sleep(0.2)
-                continue
             try:
                 job = self._q.get(timeout=0.2)
                 idle = 0.0
-                if self.held():   # 等在 get 里的时候被 hold 了（审查发现）：放回队首，保持顺序，等放开
-                    with self._q.mutex:
-                        self._q.queue.appendleft(job)
-                    continue
             except queue.Empty:
                 idle += 0.2
                 if idle < 5.0:       # 空闲 5 秒才退出（以前是 get 等 5 秒；现在 0.2 秒一醒，好随时响应 close）

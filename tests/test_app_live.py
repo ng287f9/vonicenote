@@ -231,8 +231,8 @@ class StartTest(LiveCase):
         self.assertEqual(self.holds, [])                                # 队列没有被卡住
         self.assertEqual(self.errors()[0]["op"], "实时转录：开始失败")
         self.start(mic="default")                                       # 之后可以重新开始
-        dirs = sorted((self.tmp / "live").iterdir())
-        self.assertEqual(live.read_meta(dirs[0])["state"], "failed")
+        states = sorted(live.read_meta(d)["state"] for d in (self.tmp / "live").iterdir())   # 假时钟不走，编号顺序是随机的：不依赖顺序
+        self.assertEqual(states, ["failed", "recording"])
 
     def test_no_data_in_time_fails_and_names_the_source(self):
         self.launcher.silent.add("system")

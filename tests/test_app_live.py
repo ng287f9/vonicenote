@@ -964,6 +964,8 @@ class L(lc.Launcher):
     def start(self, argv, log_path=None):
         if argv[0] == "caffeinate":
             return super().start([sys.executable, "-c", "import time; time.sleep(600)"], None)
+        if "voicenote.live_worker" in argv:        # 识别进程：用一个只睡觉的进程代替（否则 argv[1] 是 "-m"，会在当前目录写出一个叫 -m 的文件）
+            return super().start([sys.executable, "-c", "import time; time.sleep(600)"], None)
         out = argv[-1] if argv[0] == "ffmpeg" else argv[1]
         return super().start([sys.executable, {feeder!r}, out], log_path)
 

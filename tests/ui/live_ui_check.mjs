@@ -45,7 +45,29 @@ check("音量条有宽度", await ev(`parseInt(document.querySelector('#live-sou
 check("每路显示已录时长", await ev(`document.querySelector('#live-sources .live-secs').textContent`) !== "00:00");
 check("标题里的 HTML 没有变成元素", await ev(`!document.querySelector('#live img') && !window.__xss && !document.querySelector('#btn-live img')`));
 check("侧栏按钮变成“录音中”", (await ev(`document.querySelector('#btn-live').textContent`)).includes("录音中"));
+// ---- 实时文字
+await sleep(5500);
+const lines = await ev(`[...document.querySelectorAll('#live-text .live-line')].map(r => ({tm: r.querySelector('.tm').textContent, tx: r.querySelector('.tx').textContent, skipped: r.classList.contains('skipped')}))`);
+check("实时文字出现了几行", lines.length >= 2, `${lines.length} 行`);
+check("第一行是第 1 句，时间 00:01", lines[0] && lines[0].tx.startsWith("第 1 句") && lines[0].tm === "00:01", JSON.stringify(lines[0]));
+check("文字里的 HTML 按文字显示，没有变成加粗", await ev(`!document.querySelector('#live-text b') && document.querySelector('#live-text .tx').textContent.includes('<b>这不是加粗</b>')`));
+const before = await ev(`document.querySelectorAll('#live-text .live-line').length`);
+await sleep(4500);
+check("新的文字会追加，旧的不重复", (await ev(`document.querySelectorAll('#live-text .live-line').length`)) > before);
+const idx = await ev(`[...document.querySelectorAll('#live-text .tx')].map(e => e.textContent.slice(0, 5))`);
+check("没有重复的行", new Set(idx.filter(t => t.startsWith("第"))).size === idx.filter(t => t.startsWith("第")).length, idx.join("|"));
 await shot("running");
+// 往上翻：不再自动滚到底，出现“回到最新”
+await ev(`(() => { const b = document.querySelector('#live-text'); b.style.height = '60px'; b.scrollTop = 0; b.dispatchEvent(new Event('scroll')); })()`);
+await sleep(300);
+check("往上翻时出现“回到最新”", await ev(`!document.querySelector('#live-tolatest').hidden`));
+const topBefore = await ev(`document.querySelector('#live-text').scrollTop`);
+await sleep(4500);
+check("往上翻之后新文字来了不会把你拉回底部", (await ev(`document.querySelector('#live-text').scrollTop`)) <= topBefore + 2);
+await ev(`document.querySelector('#live-tolatest').click()`);
+await sleep(300);
+check("点“回到最新”回到底部", await ev(`(() => { const b = document.querySelector('#live-text'); return b.scrollHeight - b.scrollTop - b.clientHeight < 40; })()`));
+await ev(`document.querySelector('#live-text').style.height = ''`);
 
 // 刷新页面：录音在服务器上继续
 await go();

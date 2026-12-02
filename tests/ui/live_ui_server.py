@@ -60,11 +60,40 @@ class Quiet:
         self.code = 0
 
 
+class TextFeeder(Quiet):
+    """假的识别进程：每 2 秒往 text.jsonl 追加一行（偶尔一行“跳过”），并写心跳"""
+
+    def __init__(self, pid, sdir):
+        super().__init__(pid)
+        self.dir, self.stop = Path(sdir), threading.Event()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        i = 0
+        while not self.stop.wait(2.0):
+            entry = {"i": i, "start": 2.0 * i + 1, "end": 2.0 * i + 2.5}
+            if i % 5 == 4:
+                entry["skipped"] = True
+            else:
+                entry.update(text=f"第 {i + 1} 句：<b>这不是加粗</b> & 引号\"", lang="zh")
+            with open(self.dir / "text.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            (self.dir / "worker.json").write_text(json.dumps({"pid": self.pid, "model": "fake", "state": "running", "ts": time.time(),
+                                                                "lag": 0, "skipped_seconds": 0, "segments": i, "error": ""}))
+            i += 1
+
+    def send_signal(self, sig):
+        self.stop.set()
+        self.code = 0
+
+
 class Launcher:
     n = 0
 
     def start(self, argv, log_path=None):
         Launcher.n += 1
+        if "voicenote.live_worker" in argv:
+            return TextFeeder(9500 + Launcher.n, argv[3])
         if argv[0] == "caffeinate":
             return Quiet(9000 + Launcher.n)
         out = argv[1] if argv[0].endswith("vn-syscapture") else argv[-1]
@@ -85,6 +114,7 @@ import voicenote.live_capture as lc  # noqa: E402
 deps = live.Deps(launcher=Launcher(), devices=lambda: ["MacBook Air麦克风", "BlackHole 2ch"], ensure_syscapture=lambda cfg: "/bin/vn-syscapture",
                  encode=encode, probe=lambda p: max(lc.pcm_seconds(x) for x in (tmp / "live").rglob("*.pcm")) if list((tmp / "live").rglob("*.pcm")) else 3.0,
                  submit=lambda items, **kw: [{"id": 1}], startup_wait=3.0)
+deps.worker_argv = lambda sdir: [sys.executable, "-m", "voicenote.live_worker", str(sdir)]
 gui.LIVE = live.Manager(deps)
 gui.LIVE.recover(__import__("voicenote.config", fromlist=["x"]).load_config())
 srv = gui.make_server(0)

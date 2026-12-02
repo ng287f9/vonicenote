@@ -2,7 +2,7 @@
 // 录音由服务器（本机）完成：这里只负责控制和显示。页面刷新、关掉标签都不影响录音。
 // 文字一律用 textContent / el()，不用 innerHTML。
 
-const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null, seq: 0, seen: 0, noted: null };
+const LIVE = { sid: null, state: null, timer: null, failures: 0, devices: null, busy: false, last: null, seq: 0, seen: 0, noted: null, since: 0, textSid: null, stick: true };
 const LIVE_KEEP = ["live-mic", "live-sys", "live-lang"];   // 记住上次的选择
 
 function liveRemember() {
@@ -67,7 +67,7 @@ async function livePoll() {
   const mine = ++LIVE.seq;
   let res;
   try {
-    res = await api("GET", "/api/live");
+    res = await api("GET", "/api/live" + (LIVE.sid && LIVE.textSid === LIVE.sid ? `/${LIVE.sid}?since=${LIVE.since}` : ""));
   } catch (e) {
     LIVE.failures++;
     if (LIVE.failures === 1) showLiveMsg("连不上 VoiceNote 服务器，录音在本机继续；稍后会自动重试…", true);
@@ -115,8 +115,40 @@ function liveRender(s) {
   }
 }
 
+const fmtClock = sec => { sec = Math.max(0, Math.round(sec)); return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`; };
+
+// 实时文字：增量追加。新的会话（sid 变了）清空重来；用户往上翻了就不再自动滚到底，出现“回到最新”
+function renderText(s) {
+  const box = $("#live-text");
+  if (LIVE.textSid !== s.sid) {
+    LIVE.textSid = s.sid; LIVE.since = 0; LIVE.stick = true;
+    box.replaceChildren();
+  }
+  const note = $("#live-text-note");
+  const w = s.worker;
+  if (!w) note.textContent = "实时文字没有开启（设置里“实时文字”，需要安装 mlx-whisper）";
+  else if (w.gave_up) note.textContent = "实时文字已停止，录音继续";
+  else note.textContent = s.lag >= 3 ? `落后约 ${Math.round(s.lag)} 秒` : "";
+  const empty = box.querySelector(".live-empty");
+  if (s.segments && s.segments.length) {
+    if (empty) empty.remove();
+    for (const x of s.segments) {
+      const row = el("div", { class: "live-line" + (x.skipped ? " skipped" : "") }, el("span", { class: "tm", text: fmtClock(x.start) }),
+        el("span", { class: "tx", text: x.skipped ? `这里跳过了约 ${Math.max(1, Math.round(x.end - x.start))} 秒（完整转写里会有）` : x.text }));
+      box.append(row);
+    }
+    LIVE.since = s.next;
+    if (LIVE.stick) box.scrollTop = box.scrollHeight;
+  } else if (typeof s.next === "number") {
+    LIVE.since = s.next;
+  }
+  if (!box.children.length) box.append(el("div", { class: "live-empty", text: w && !w.gave_up ? "说话后几秒内，文字会出现在这里……" : "" }));
+  $("#live-tolatest").hidden = LIVE.stick;
+}
+
 function renderRun(s) {
   liveShow("run");
+  renderText(s);
   $("#live-elapsed").textContent = fmtDur(s.elapsed);
   $("#live-run-title").textContent = s.title;
   const box = $("#live-sources");
@@ -231,6 +263,12 @@ async function liveInit() {
   $("#btn-live").hidden = false;
   $("#btn-live").addEventListener("click", liveOpen);
   $("#live-start").addEventListener("click", liveStart);
+  const tb = $("#live-text");
+  tb.addEventListener("scroll", () => {      // 用户往上翻：停止自动滚动；滚回底部：恢复
+    LIVE.stick = tb.scrollHeight - tb.scrollTop - tb.clientHeight < 40;
+    $("#live-tolatest").hidden = LIVE.stick;
+  });
+  $("#live-tolatest").addEventListener("click", () => { LIVE.stick = true; tb.scrollTop = tb.scrollHeight; $("#live-tolatest").hidden = true; });
   $("#live-stop").addEventListener("click", liveStop);
   $("#live-discard").addEventListener("click", () => liveDiscard());
   $("#live-after-save").addEventListener("click", liveStop);

@@ -498,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
         since = (q.get("since") or ["0"])[0]
         if not since.isdigit():
             raise ValueError("since 必须是数字")
-        self._json(LIVE.summary(C.load_config(), sid or None))
+        self._json(LIVE.summary(C.load_config(), sid or None, since=int(since)))
 
     def h_live_start(self, q):
         self._json(LIVE.start(C.load_config(), self._body_json()))

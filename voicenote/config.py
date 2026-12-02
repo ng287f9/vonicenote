@@ -50,6 +50,10 @@ DEFAULTS = {
     "gui_port": 8778,
     # 实时转录（见 docs/realtime-transcription-plan.md）
     "live_system_audio": "screencapturekit",   # 电脑声音的来源：screencapturekit | device:<设备名，比如 BlackHole 2ch> | none
+    "live_text": True,                         # 录音时在页面上滚动显示实时文字（草稿，最终结果以完整转写为准）；需要装 mlx-whisper
+    "live_model": "mlx-community/whisper-large-v3-turbo",   # 实时识别用的模型；跟不上时可以换 mlx-community/whisper-small-mlx（快 4 倍，错误率高一倍）
+    "live_max_segment": 10,                    # 一段话最长切多少秒（不停顿地说很久时靠它强制切）。实测 15→10 秒：最慢出字 16s→4s，错误率没有变差；再短每段缺少上下文
+    "live_max_lag": 30,                        # 实时文字最多落后多少秒，超过就跳过最早的（完整转写里不会少）
     "live_auto_transcribe": True,              # 结束录音后自动加入完整转写
     "live_max_hours": 6,                       # 单次最长录多久，到了自动结束并保存
     "live_keep_pcm": False,                    # 调试用：保存成功后也留着原始 PCM（测两路对齐 / 漂移）

@@ -9,6 +9,12 @@
   B. 只录麦克风、只录系统声音（各 10 秒）
   C. 服务器被 kill -9：遗留进程会不会被清掉、能不能保存已录的部分
 参数：--long 分钟   额外做一次长时间录音（默认不做）
+      --only-align   只做 A 里的对齐 / 漂移（不等转写，不做 B、C）
+      --speakers     A 期间把默认输出临时切到“MacBook Air扬声器”（结束后切回原来的）：
+                     戴耳机时麦克风听不到声音，两路没有同一个哔声可比，对齐就测不成；用扬声器放，两路才听得到同一个声音。
+                     这时请保持安静，别说话、别放别的声音
+      --mic 设备名   A 里用哪个麦克风（默认系统默认。如果默认是耳机，麦克风听不到扬声器的哔声，对齐就测不成：
+                     这时用 --mic "MacBook Air麦克风"）
 """
 import array
 import http.client
@@ -80,6 +86,176 @@ def read_pcm(path):
     return a
 
 
+class OutputSwitch:
+    """临时切换默认输出设备，不管成败都切回去。run(args) 调 audio_dev 程序（get / set <设备名>），测试里换成假的"""
+
+    def __init__(self, run):
+        self.run = run
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def temporarily(self, target):
+        original = self.run(["get"])
+        if original == target:
+            yield
+            return
+        self.run(["set", target])                      # 切不过去就直接抛出来：函数体不会执行，什么都没改
+        try:
+            yield
+        finally:
+            try:
+                self.run(["set", original])
+            except Exception as e:                     # 切不回去必须说出来，而且写清楚原来是什么，用户才能手动切回去
+                raise RuntimeError(f"没能把默认输出设备切回「{original}」：{e}。请到 系统设置 → 声音 → 输出 手动选回「{original}」") from e
+
+
+def audio_dev_runner(tmp):
+    """编译并返回调用 tools/realtime/audio_dev.swift 的函数"""
+    exe = Path(tmp) / "audio_dev"
+    if not exe.exists():
+        r = subprocess.run(["swiftc", "-O", "-o", str(exe), str(ROOT / "tools" / "realtime" / "audio_dev.swift")], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError("编译不了 audio_dev：" + r.stderr[-300:])
+
+    def run(args):
+        r = subprocess.run([str(exe), *args], capture_output=True, text=True, timeout=20)
+        if r.returncode:
+            raise RuntimeError((r.stdout + r.stderr).strip() or f"退出码 {r.returncode}")
+        return r.stdout.strip()
+    return run
+
+
+def bursts(samples, rate=16000, min_gap=0.8, frac=0.25, floor=1500):
+    """找一段录音里“一阵一阵的声音”：返回 [(起点秒, 终点秒)]。
+    用每 10 毫秒的最大绝对值做包络；超过全程最大值的 frac 倍（并且不低于 floor）算有声音；
+    两阵声音之间的静音短于 min_gap 秒就并成一阵（说话中间的小停顿不会把一句话切开）。整段都很轻 = 没听到，返回空"""
+    step = rate // 100
+    if len(samples) < step:
+        return []
+    env = [max(abs(x) for x in samples[i:i + step]) for i in range(0, len(samples) - step + 1, step)]
+    peak = max(env)
+    if peak < floor:
+        return []
+    thr = max(floor, frac * peak)
+    out, start, last = [], None, None
+    for k, v in enumerate(env):
+        if v >= thr:
+            if start is None:
+                start = k
+            last = k
+        elif start is not None and (k - last) * step / rate >= min_gap:
+            out.append((start * step / rate, (last + 1) * step / rate))
+            start = None
+    if start is not None:
+        out.append((start * step / rate, (last + 1) * step / rate))
+    return out
+
+
+def envelope(samples, rate=16000, step_ms=20):
+    """音量包络：每 step_ms 毫秒的平均绝对值取对数，再去均值、除以标准差（整体音量大小、底噪高低都不影响比较）。
+    说话 / 停顿的起伏形状是两路共同的“指纹”。静音返回全 0"""
+    step = rate * step_ms // 1000
+    n = len(samples) // step
+    if n < 2:
+        return []
+    env = []
+    for i in range(n):
+        seg = samples[i * step:(i + 1) * step]
+        env.append(math.log(1.0 + sum(abs(x) for x in seg) / step))
+    mean = sum(env) / n
+    var = sum((v - mean) ** 2 for v in env) / n
+    sd = math.sqrt(var)
+    if sd < 1e-6:
+        return [0.0] * n
+    return [(v - mean) / sd for v in env]
+
+
+def best_lag(a_env, b_env, max_lag):
+    """b 相对 a 晚了多少个点（b[i] ≈ a[i - lag]）：在 [-max_lag, max_lag] 里找互相关最大的，返回 (lag, 相关系数, 次高峰相关系数)。
+    次高峰（和最佳点至少隔 5 个点）用来判断峰值够不够“尖”：两路其实不相关时，最高峰和次高峰差不多"""
+    n = min(len(a_env), len(b_env))
+    scores = {}
+    for lag in range(-max_lag, max_lag + 1):
+        lo, hi = max(0, lag), min(n, n + lag)
+        if hi - lo < n // 2:
+            continue
+        num = sum(a_env[i - lag] * b_env[i] for i in range(lo, hi))
+        scores[lag] = num / (hi - lo)
+    if not scores:
+        return 0, 0.0, 0.0
+    best = max(scores, key=scores.get)
+    others = [v for k, v in scores.items() if abs(k - best) >= 5]
+    return best, scores[best], max(others) if others else 0.0
+
+
+def compare_alignment(mic, system, rate=16000, max_offset_s=3.0, window_s=20, step_ms=20):
+    """用音量包络的互相关量两路录音的对齐：两路录到的是同一段声音（扬声器放出来，系统声音直接抓、麦克风隔空录），
+    所以起伏形状一样。把录音分成几个窗口各求一次延迟：第一个窗口的延迟 = 起始偏移，最后一个和第一个的差 = 漂移。
+    offset_ms：mic 比 system 晚了多少毫秒（负数 = mic 更早）。峰值不够尖（相关性低、或和次高峰差不多）= 两路不像同一个声音，返回 error"""
+    for name, x in (("mic", mic), ("system", system)):
+        if len(x) < 30 * rate:
+            return {"error": f"{name} 这一路太短（{len(x) / rate:.0f} 秒，至少要 30 秒）"}
+    em, es = envelope(mic, rate, step_ms), envelope(system, rate, step_ms)
+    if not any(em):
+        return {"error": "mic 这一路是静音（设备不对、音量太低或被静音）"}
+    if not any(es):
+        return {"error": "system 这一路是静音"}
+    pts_s = 1000 // step_ms
+    win, max_lag = window_s * pts_s, int(max_offset_s * pts_s)
+    total = min(len(em), len(es))
+    results = []
+    k = max_lag                       # 第一个窗口从 max_lag 之后开始：mic 比 system 早的话，要能往前看
+    while k + win <= total - max_lag:
+        # 窗口：system 取 [k, k+win)；mic 取同一时间段，允许前后各 max_lag 的偏移
+        lo = k - max_lag
+        a_seg, b_seg = es[k:k + win], em[lo:k + win + max_lag]
+        best, corr, second = _lag_in_window(a_seg, b_seg, k - lo, max_lag)
+        results.append({"t": k / pts_s, "lag_pts": best, "corr": corr, "second": second})
+        k += win
+    good = [r for r in results if r["corr"] >= 0.25 and r["corr"] - r["second"] >= 0.08]
+    if len(good) < 2:
+        return {"error": f"两路的声音形状对不上（{len(good)}/{len(results)} 个窗口有清晰的峰）：mic 可能没听到扬声器的声音，或环境噪声太大",
+                "windows": results}
+    first, last = good[0], good[-1]
+    ms = 1000 / pts_s
+    return {"offset_ms": first["lag_pts"] * ms, "drift_ms": (last["lag_pts"] - first["lag_pts"]) * ms,
+            "span_s": last["t"] - first["t"], "windows": [{"t": r["t"], "offset_ms": r["lag_pts"] * ms, "corr": round(r["corr"], 2)} for r in good]}
+
+
+def _lag_in_window(a_seg, b_seg, base, max_lag):
+    """a_seg 是一段固定的包络；b_seg 里 a_seg 可能出现在 base + lag（lag ∈ [-max_lag, max_lag]）。返回 (lag, 相关系数, 次高峰)"""
+    n = len(a_seg)
+    scores = {}
+    for lag in range(-max_lag, max_lag + 1):
+        start = base + lag
+        if start < 0 or start + n > len(b_seg):
+            continue
+        seg = b_seg[start:start + n]
+        scores[lag] = sum(x * y for x, y in zip(a_seg, seg)) / n
+    if not scores:
+        return 0, 0.0, 0.0
+    best = max(scores, key=scores.get)
+    others = [v for k, v in scores.items() if abs(k - best) >= 5]
+    return best, scores[best], max(others) if others else 0.0
+
+
+def compare_beeps(mic, system, rate=16000):
+    """两路录音里各有“哔……（很长一段）……哔”：首尾两个哔声在两路里的位置之差，就是起始偏移（首）和漂移（尾 - 首）。
+    offset_ms：mic 的哔声位置 - system 的哔声位置（负数 = system 晚出现）。drift_ms：尾部偏移 - 首部偏移。
+    任何一路没听到、或者不足两阵声音，返回 {"error": 原因}"""
+    bm, bs = bursts(mic, rate), bursts(system, rate)
+    for name, b in (("mic", bm), ("system", bs)):
+        if len(b) == 0:
+            return {"error": f"{name} 这一路没有听到任何声音（设备不对、音量太低或被静音）"}
+        if len(b) < 2:
+            return {"error": f"{name} 这一路只听到 {len(b)} 阵声音，需要至少两个哔声（首尾各一个）"}
+    first = (bm[0][0] - bs[0][0]) * 1000
+    last = (bm[-1][0] - bs[-1][0]) * 1000
+    return {"offset_ms": first, "drift_ms": last - first, "span_s": bm[-1][0] - bm[0][0],
+            "beeps": {"mic": [(round(a, 2), round(b, 2)) for a, b in bm], "system": [(round(a, 2), round(b, 2)) for a, b in bs]}}
+
+
 def onset(samples, lo_s, hi_s, rate=16000, frac=0.3):
     """lo_s–hi_s 秒之间“哔”的起点：每 10 毫秒取最大绝对值，超过这一段峰值的 frac 倍的第一个点"""
     lo, hi = int(lo_s * rate), min(len(samples), int(hi_s * rate))
@@ -97,6 +273,11 @@ def onset(samples, lo_s, hi_s, rate=16000, frac=0.3):
 
 
 def main():
+    mic_dev = "default"
+    if "--mic" in sys.argv:
+        mic_dev = sys.argv[sys.argv.index("--mic") + 1]
+    only_align = "--only-align" in sys.argv
+    use_speakers = "--speakers" in sys.argv
     long_min = 0
     if "--long" in sys.argv:
         long_min = int(sys.argv[sys.argv.index("--long") + 1])
@@ -125,6 +306,8 @@ def main():
         sh("osascript", "-e", "set volume output volume 45", "-e", "set volume without output muted")
         out("音量太低或静音：临时调到 45，结束后恢复")
     server = None
+    from contextlib import ExitStack
+    stack = ExitStack()
     try:
         sh("caffeinate", "-u", "-t", "3")      # 唤醒显示器
         time.sleep(1.5)
@@ -152,18 +335,25 @@ def main():
         sh("say", "-v", "Tingting", "-r", "190", "-o", speech, TEXT)
         dur_speech = float(sh("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", speech).stdout)
         out(f"合成语音 {dur_speech:.0f} 秒")
+        from contextlib import nullcontext
+        switch = OutputSwitch(audio_dev_runner(tmp)) if use_speakers else None
+        out_ctx = switch.temporarily("MacBook Air扬声器") if switch else nullcontext()
+        if switch:
+            out(f"对齐测试：默认输出临时切到 MacBook Air扬声器（原来是「{switch.run(['get'])}」，结束后切回）")
+        stack.enter_context(out_ctx)              # 收尾的 finally 里 stack.close()：不管中途哪一步抛错，输出设备都会切回去
         t0 = time.time()
-        st, r = api("POST", "/api/live/start", {"mic": "default", "system": "screencapturekit", "title": "验收A", "language": "zh"})
+        st, r = api("POST", "/api/live/start", {"mic": mic_dev, "system": "screencapturekit", "title": "验收A", "language": "zh"})
         out("start:", st, r.get("error") or "ok")
         if st != 200:
             raise SystemExit("开始失败，验收中止")
         sid = r["session"]["sid"]
         time.sleep(3)
-        sh("afplay", "/System/Library/Sounds/Ping.aiff")
+        beep = "/System/Library/Sounds/Sosumi.aiff"          # 比 Ping 响、起音干脆
+        sh("afplay", "-v", "2", beep)
         time.sleep(1.5)
         sh("afplay", speech)
         time.sleep(2)
-        sh("afplay", "/System/Library/Sounds/Ping.aiff")
+        sh("afplay", "-v", "2", beep)
         time.sleep(2)
         procs = pgrep_ours()
         cpu = sh("bash", "-c", "ps -Ao pcpu,comm | grep -E 'ffmpeg|vn-syscapture' | awk '{s+=$1} END {print s+0}'").stdout.strip()
@@ -173,6 +363,9 @@ def main():
         for n, src in s["sources"].items():
             out(f"  {n}: {src['label']} 已录 {src['seconds']:.1f}s 活着={src['alive']}")
         out("遗留进程（录音中应该有）：", [p.split(None, 1)[1][:60] for p in procs])
+        stack.close()                                # 播放完了：马上切回原来的输出（后面的步骤不需要扬声器）
+        if switch:
+            out(f"输出设备已恢复为「{switch.run(['get'])}」")
         t_stop = time.time()
         st, res = api("POST", f"/api/live/{sid}/stop", {})
         out(f"stop: {st} 用时 {time.time() - t_stop:.1f}s", res.get("error") or {k: res[k] for k in ("duration", "path", "job_id", "note") if k in res})
@@ -184,21 +377,25 @@ def main():
         sysp = read_pcm(d / "system.pcm")
         out(f"PCM：mic {len(mic) / 16000:.2f}s，system {len(sysp) / 16000:.2f}s；代码按第一帧时间算的延迟：mic {meta['sources']['mic'].get('delay_ms')}ms，"
             f"system {meta['sources']['system'].get('delay_ms')}ms")
-        total = len(mic) / 16000
-        m1, s1 = onset(mic, 1, 8), onset(sysp, 1, 8)
-        m2, s2 = onset(mic, total - 12, total), onset(sysp, len(sysp) / 16000 - 12, len(sysp) / 16000)
-        out(f"第一个“哔”的起点：mic {m1}，system {s1}；最后一个：mic {m2}，system {s2}")
-        if None not in (m1, s1, m2, s2):
-            true_delay = (m1 - s1) * 1000       # 系统声音比麦克风晚开始多少毫秒（真实值）
+        wall = res.get("duration") or 0
+        out(f"文件时长 vs 真实时长：mic {len(mic) / 16000:.1f}s、system {len(sysp) / 16000:.1f}s，录音期间墙钟 {s['elapsed']:.1f}s"
+            f"（mic 占 {len(mic) / 16000 / s['elapsed'] * 100:.1f}%，system 占 {len(sysp) / 16000 / s['elapsed'] * 100:.1f}%）")
+        cmp = compare_alignment(mic, sysp)
+        if "error" in cmp:
+            out("对齐 / 漂移：没测成 ——", cmp["error"])
+            for w in cmp.get("windows", [])[:6]:
+                out(f"    窗口 {w['t']:.0f}s：延迟 {w['lag_pts'] * 20}ms 相关 {w['corr']:.2f} 次高峰 {w['second']:.2f}")
+        else:
             est = meta["sources"]["system"].get("delay_ms", 0) - meta["sources"]["mic"].get("delay_ms", 0)
-            drift = ((m2 - s2) - (m1 - s1)) * 1000
-            out(f"对齐：真实延迟（system 晚于 mic）{true_delay:.0f}ms；代码估计 {est}ms；差 {est - true_delay:+.0f}ms")
-            out(f"漂移：{len(mic) / 16000:.0f} 秒里两路相差变化了 {drift:+.0f}ms（{drift / (len(mic) / 16000) * 3600:+.0f}ms/小时，线性外推）")
+            out("各窗口的偏移（mic 比 system 晚多少毫秒）：", [(round(w["t"]), round(w["offset_ms"]), w["corr"]) for w in cmp["windows"]])
+            out(f"对齐：起始偏移 {cmp['offset_ms']:+.0f}ms（mic 晚于 system）；代码按第一帧估计 system 比 mic 晚 {est}ms，"
+                f"也就是预期 mic 晚于 system {-est:+d}ms；差 {cmp['offset_ms'] + est:+.0f}ms")
+            out(f"漂移：{cmp['span_s']:.0f} 秒内两路偏移变化 {cmp['drift_ms']:+.0f}ms（线性外推 {cmp['drift_ms'] / cmp['span_s'] * 3600:+.0f}ms/小时）")
         saved = Path(res["path"])
         out(f"保存的 m4a：{saved.name}，{saved.stat().st_size / 1e6:.2f} MB，修改时间 {time.strftime('%T', time.localtime(saved.stat().st_mtime))}"
             f"（开始录音 {time.strftime('%T', time.localtime(t0))}）")
         # 转写
-        if res.get("job_id"):
+        if res.get("job_id") and not only_align:
             out("等自动转写完成（本地 whisper + pyannote，几分钟）…")
             tt = time.time()
             job = None
@@ -217,6 +414,9 @@ def main():
                 out(f"转写稿：时长 {data['duration']}s（录音 {res['duration']}s），{len(data['utterances'])} 句，说话人 {len(data['speakers'])}，"
                     f"错误率 {b.error_rate(TEXT, text):.0%}")
                 out("转写稿前 80 字：", text[:80])
+        if only_align:
+            out("\n== 完成（只测了对齐，没做转写 / B / C）")
+            return
         # ------------------------------------------------------------ B
         out("\n== B. 只录麦克风 / 只录系统声音（各 10 秒，期间播放测试语音）")
         for name, body in (("只录麦克风", {"mic": "default", "system": None}), ("只录系统声音", {"mic": None, "system": "screencapturekit"})):
@@ -273,6 +473,10 @@ def main():
             out(f"长时间 stop: {st} {res4.get('error') or ''} 时长 {res4.get('duration')}s，{Path(res4['path']).stat().st_size / 1e6:.1f} MB" if st == 200 else f"stop {st} {res4}")
         out("\n== 完成")
     finally:
+        try:
+            stack.close()                          # 输出设备：兜底恢复（正常流程里已经恢复过，重复调用没有副作用）
+        except Exception as e:
+            out("⚠", e)
         if restore_vol:
             sh("osascript", "-e", f"set volume output volume {restore_vol[0]}")
             if restore_vol[1] == "true":

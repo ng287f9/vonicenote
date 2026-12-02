@@ -327,3 +327,10 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .live-actions { display: flex; gap: 10px; margin-top: 16px; }
 #live-after-text { line-height: 1.7; }
 .live-btn.warn { background: #fff8e1; border-color: #e0a800; color: #8a6100; }
+
+/* 转录进度条：已用时间 / 预计时间 */
+.job-time { margin-top: 2px; }
+.job-bar { height: 4px; border-radius: 99px; background: var(--line); margin-top: 4px; overflow: hidden; }
+.job-bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .9s linear; }
+.job-bar.unknown .job-bar-fill { opacity: .35; animation: job-pulse 1.6s ease-in-out infinite; }
+@keyframes job-pulse { 50% { opacity: .8; } }

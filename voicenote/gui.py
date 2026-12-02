@@ -410,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"created": len(created), "skipped": skipped})
 
     def h_jobs(self, q):
-        self._json({"jobs": JOBS.snapshot()})
+        self._json({"jobs": JOBS.snapshot(C.load_config()), "now": time.time()})
 
     # ---------------------------------------------------------------- 转写稿
     def h_transcripts(self, q):

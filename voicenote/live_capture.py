@@ -81,8 +81,10 @@ class CaptureSpec:
 
 def build_mic_argv(device: str, out_path) -> list:
     """用 ffmpeg 录一个 avfoundation 音频输入：16 kHz 单声道 16 位小端，边录边写（flush_packets）"""
+    # -af aresample=async=1000：真机实测 avfoundation 的时间戳比采样钟慢，不补的话文件只有真实时长的 87%（一小时少 7 分钟，
+    # 两路混音会错位）；有了它是 99%。时间戳有空洞就用静音补齐，让文件时长跟着墙钟走
     return ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-f", "avfoundation", "-i", f":{device}",
-            "-ac", "1", "-ar", str(SR), "-f", "s16le", "-flush_packets", "1", "-y", str(out_path)]
+            "-af", "aresample=async=1000", "-ac", "1", "-ar", str(SR), "-f", "s16le", "-flush_packets", "1", "-y", str(out_path)]
 
 
 def resolve_mic(value, devices: list) -> str:

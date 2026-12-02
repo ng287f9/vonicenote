@@ -289,6 +289,40 @@ function updateTranscribeBtn() {
   b.textContent = n ? `转录所选（${n}）` : "转录所选";
 }
 
+// ------------------------------------------------------------------ 转录进度：已用时间、预计时间（每秒更新）
+const FALLBACK_RATIO = 2.3;   // 旧版服务器没有给出预计时：按本机实测的“用时 ≈ 录音时长的 2.3 倍”估
+const fmtSpan = sec => {
+  sec = Math.max(0, Math.round(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), r = sec % 60;
+  const mm = String(m).padStart(h ? 2 : 1, "0"), ss = String(r).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+};
+const nowSec = () => (Date.now() + (S.clockOffset || 0)) / 1000;   // 用服务器的时间，不受浏览器时钟偏差影响
+
+function jobEstimate(j) {
+  if (j.est_secs) return j.est_secs;
+  const dur = j.duration || (S.recordings.find(r => r.id === j.rec_id) || {}).duration;
+  return dur ? Math.round(dur * FALLBACK_RATIO) : null;
+}
+
+// 这一刻这条任务该显示的时间文字和进度（0–1，没法估计时为 null）
+function jobTiming(j) {
+  const now = nowSec();
+  if (j.status === "done" || j.status === "failed") {
+    const used = j.started_at && j.finished_at ? j.finished_at - j.started_at : null;
+    return { text: used != null ? `用时 ${fmtSpan(used)}` : "", frac: null };
+  }
+  const est = jobEstimate(j);
+  if (j.status === "queued") {
+    const wait = j.wait_secs != null ? `，预计 ${fmtSpan(j.wait_secs)} 后开始` : "";
+    return { text: `已等待 ${fmtSpan(now - j.queued_at)}${wait}${est ? `；轮到后预计约 ${fmtSpan(est)}` : ""}`, frac: null };
+  }
+  const used = Math.max(0, now - (j.started_at || now));
+  if (!est) return { text: `已用 ${fmtSpan(used)}（不知道录音多长，没法估计剩余时间）`, frac: null };
+  if (used <= est) return { text: `已用 ${fmtSpan(used)} · 预计共约 ${fmtSpan(est)} · 还剩约 ${fmtSpan(est - used)}`, frac: Math.min(0.97, used / est) };
+  return { text: `已用 ${fmtSpan(used)} · 已超出预计的 ${fmtSpan(est)}，还没结束（估计的是平均速度，这条比平时慢）`, frac: 0.97, over: true };
+}
+
 function renderJobs() {
   const jobs = S.jobs.slice(-8).reverse();
   $("#jobs-block").hidden = jobs.length === 0;
@@ -296,12 +330,33 @@ function renderJobs() {
   box.replaceChildren();
   for (const j of jobs) {
     const state = j.status === "done" ? "✔ 完成" : j.status === "failed" ? "✖ 失败" : j.status === "queued" ? "排队中" : j.stage;
+    const timing = el("div", { class: "muted small job-time", "data-job": j.id });
+    const bar = j.status === "running" ? el("div", { class: "job-bar", "data-job": j.id }, el("div", { class: "job-bar-fill" })) : null;
     box.append(el("div", { class: "job " + j.status },
       el("div", { text: j.title }),
       el("div", { class: "muted small", text: state }),
+      timing, bar,
       j.error ? el("div", { class: "err small", text: j.error }) : null));
   }
+  tickJobs();
 }
+
+// 每秒只改时间文字和进度条宽度，不重画整块（不会打断你在侧栏里的操作）
+function tickJobs() {
+  for (const node of document.querySelectorAll("#jobs-list .job-time")) {
+    const j = S.jobs.find(x => String(x.id) === node.dataset.job);
+    if (!j) continue;
+    const t = jobTiming(j);
+    if (node.textContent !== t.text) node.textContent = t.text;
+    node.classList.toggle("warn", !!t.over);
+    const bar = document.querySelector(`#jobs-list .job-bar[data-job="${j.id}"]`);
+    if (bar) {
+      bar.classList.toggle("unknown", t.frac == null);
+      bar.firstChild.style.width = t.frac == null ? "100%" : `${Math.round(t.frac * 100)}%`;
+    }
+  }
+}
+setInterval(tickJobs, 1000);
 
 function renderDone() {
   const q = $("#search").value.trim().toLowerCase();
@@ -381,8 +436,9 @@ async function pollJobs() {
   clearTimeout(pollTimer);
   let active = false;
   try {
-    const { jobs } = await api("GET", "/api/jobs");
+    const { jobs, now } = await api("GET", "/api/jobs");
     S.jobs = jobs;
+    if (now) S.clockOffset = now * 1000 - Date.now();
     renderJobs();
     const finished = jobs.filter(j => j.status === "done" || j.status === "failed").length;
     if (S.doneJobs !== null && finished !== S.doneJobs) await refreshLists();

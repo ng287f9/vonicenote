@@ -112,6 +112,18 @@ class SpecTest(unittest.TestCase):
         self.assertEqual(spec.argv[-1], str(self.d / "mic.pcm"))
         self.assertIn("-nostdin", spec.argv)
 
+    def test_mic_command_pads_gaps_so_the_file_length_follows_the_wall_clock(self):
+        """真机实测（2026-12-02）：ffmpeg 的 avfoundation 输入时间戳比采样钟慢，30 秒只写出 26.2 秒（87%），一小时会少 7 分钟，
+        两路混音就会错位。输出端加 aresample=async=1000（时间戳有空洞就用静音补齐）后是 99%。这个滤镜不能丢"""
+        spec = lc.build_specs(self.d, "MacBook Air麦克风", None)[0]
+        self.assertIn("-af", spec.argv)
+        self.assertEqual(spec.argv[spec.argv.index("-af") + 1], "aresample=async=1000")
+        self.assertLess(spec.argv.index("-af"), spec.argv.index("-f", spec.argv.index("-i")) + 5)   # 在输出选项里（-i 之后）
+        self.assertGreater(spec.argv.index("-af"), spec.argv.index("-i"))
+        for kind in (("device", "BlackHole 2ch"),):
+            s2 = lc.build_specs(self.d, "", kind)[0]            # 虚拟声卡走的是同一个函数，同样要补
+            self.assertIn("aresample=async=1000", s2.argv)
+
     def test_nasty_device_name_stays_one_argument(self):
         name = 'a"; rm -rf ~ #'
         spec = lc.build_specs(self.d, name, None)[0]

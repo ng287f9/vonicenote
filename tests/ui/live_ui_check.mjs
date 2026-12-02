@@ -109,7 +109,9 @@ check("按钮不再是录音中", !(await ev(`document.querySelector('#btn-live'
 await ev(`document.querySelector('#live-sys').value = 'none'; document.querySelector('#live-title').value = '周会'`);
 await ev(`document.querySelector('#live-start').click()`); await sleep(2500);
 check("只录麦克风时只有一行音源", await ev(`document.querySelectorAll('#live-sources .live-src').length`) === 1);
-await ev(`document.querySelector('#live-stop').click()`); await sleep(2500);
+await ev(`document.querySelector('#live-stop').click()`);
+// 结束要等识别进程收尾（最多 3 秒宽限）再混音保存，所以不能固定睡一会儿，要等到出现“已保存”（最多 15 秒）
+for (let i = 0; i < 30 && !(await ev(`document.querySelector('#live-after-text').textContent`)).includes("已保存"); i++) await sleep(500);
 check("结束后显示已保存", (await ev(`document.querySelector('#live-after-text').textContent`)).includes("已保存「周会」"), await ev(`document.querySelector('#live-after-text').textContent`));
 check("显示“再录一段”", await ev(`!document.querySelector('#live-again').hidden`));
 await shot("done");

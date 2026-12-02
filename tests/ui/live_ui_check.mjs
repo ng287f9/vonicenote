@@ -1,0 +1,83 @@
+// 用无头 Edge（CDP）点一遍实时转录页面。用法：node tests/ui/live_ui_check.mjs <端口>
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+const port = process.argv[2];
+const edge = spawn("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+  ["--headless=new", "--disable-gpu", "--remote-debugging-port=9340", "--user-data-dir=/tmp/edge-live-ui", "--window-size=1100,900", "about:blank"], { stdio: "ignore" });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let targets; for (let i = 0; i < 40; i++) { try { targets = await (await fetch("http://127.0.0.1:9340/json")).json(); if (targets.find(t => t.type === "page")) break; } catch (e) {} await sleep(250); }
+const ws = new WebSocket(targets.find(t => t.type === "page").webSocketDebuggerUrl); await new Promise(r => ws.onopen = r);
+let id = 0; const pend = new Map(); const errors = [];
+ws.onmessage = e => { const m = JSON.parse(e.data); if (m.id && pend.has(m.id)) { pend.get(m.id)(m); pend.delete(m.id); }
+  if (m.method === "Runtime.exceptionThrown") errors.push(m.params.exceptionDetails.text + " " + (m.params.exceptionDetails.exception?.description || ""));
+  if (m.method === "Runtime.consoleAPICalled" && m.params.type === "error") errors.push("console.error " + m.params.args.map(a => a.value).join(" ")); };
+const send = (method, params = {}) => new Promise(r => { const i = ++id; pend.set(i, r); ws.send(JSON.stringify({ id: i, method, params })); });
+const ev = async expr => { const r = (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })).result; if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text); return r.result.value; };
+const shot = async n => fs.writeFileSync(`/tmp/live_ui_${n}.png`, Buffer.from((await send("Page.captureScreenshot", { format: "png" })).result.data, "base64"));
+await send("Page.enable"); await send("Runtime.enable");
+const ok = [], bad = [];
+const check = (name, cond, extra = "") => (cond ? ok : bad).push(name + (extra ? `（${extra}）` : ""));
+const go = async () => { await send("Page.navigate", { url: `http://127.0.0.1:${port}/` }); await sleep(2500); };
+await go();
+
+check("侧栏有“实时转录”按钮", await ev(`!document.querySelector('#btn-live').hidden`));
+check("面板一开始是隐藏的", await ev(`document.querySelector('#live').hidden`));
+await ev(`document.querySelector('#btn-live').click()`); await sleep(1200);
+check("点按钮出现面板，欢迎页隐藏", await ev(`!document.querySelector('#live').hidden && document.querySelector('#welcome').hidden`));
+check("设置区显示，录音区隐藏", await ev(`!document.querySelector('#live-setup').hidden && document.querySelector('#live-run').hidden`));
+const mics = await ev(`[...document.querySelectorAll('#live-mic option')].map(o => o.textContent)`);
+check("麦克风选项来自设备列表", mics.includes("MacBook Air麦克风") && mics[0] === "系统默认麦克风", mics.join("|"));
+const syss = await ev(`[...document.querySelectorAll('#live-sys option')].map(o => o.value)`);
+check("电脑声音选项含 ScreenCaptureKit 和 BlackHole", syss.includes("screencapturekit") && syss.includes("device:BlackHole 2ch"), syss.join("|"));
+check("默认的电脑声音是 ScreenCaptureKit", await ev(`document.querySelector('#live-sys').value`) === "screencapturekit");
+await shot("setup");
+
+// 标题里带 HTML：必须按文字显示，不能变成元素
+await ev(`document.querySelector('#live-title').value = '<img src=x onerror=window.__xss=1>会议'`);
+await ev(`document.querySelector('#live-start').click()`); await sleep(2500);
+check("开始后显示录音区", await ev(`!document.querySelector('#live-run').hidden && document.querySelector('#live-setup').hidden`));
+check("两路音源各一行", await ev(`document.querySelectorAll('#live-sources .live-src').length`) === 2);
+const t1 = await ev(`document.querySelector('#live-elapsed').textContent`);
+await sleep(2500);
+const t2 = await ev(`document.querySelector('#live-elapsed').textContent`);
+check("计时在走", t1 !== t2, `${t1} → ${t2}`);
+check("音量条有宽度", await ev(`parseInt(document.querySelector('#live-sources i').style.width) > 0`));
+check("每路显示已录时长", await ev(`document.querySelector('#live-sources .live-secs').textContent`) !== "00:00");
+check("标题里的 HTML 没有变成元素", await ev(`!document.querySelector('#live img') && !window.__xss && !document.querySelector('#btn-live img')`));
+check("侧栏按钮变成“录音中”", (await ev(`document.querySelector('#btn-live').textContent`)).includes("录音中"));
+await shot("running");
+
+// 刷新页面：录音在服务器上继续
+await go();
+check("刷新后按钮仍显示录音中", (await ev(`document.querySelector('#btn-live').textContent`)).includes("录音中"));
+await ev(`document.querySelector('#btn-live').click()`); await sleep(1500);
+check("刷新后点按钮回到录音区", await ev(`!document.querySelector('#live-run').hidden`));
+
+// 切到别的页面再回来
+await ev(`document.querySelector('#welcome').hidden = false; document.querySelector('#live').hidden = true`);
+await sleep(1500);
+check("面板隐藏时轮询继续，按钮计时还在更新", (await ev(`document.querySelector('#btn-live').textContent`)).includes("录音中"));
+
+// 放弃：取消确认框时什么都不发生
+await ev(`document.querySelector('#btn-live').click()`); await sleep(800);
+await ev(`window.confirm = () => false; document.querySelector('#live-discard').click()`); await sleep(800);
+check("放弃时点取消：录音继续", await ev(`!document.querySelector('#live-run').hidden`));
+await ev(`window.confirm = () => true; document.querySelector('#live-discard').click()`); await sleep(2000);
+check("确认放弃后回到设置区", await ev(`!document.querySelector('#live-setup').hidden`));
+check("按钮不再是录音中", !(await ev(`document.querySelector('#btn-live').textContent`)).includes("录音中"));
+
+// 再录一段，结束并保存
+await ev(`document.querySelector('#live-sys').value = 'none'; document.querySelector('#live-title').value = '周会'`);
+await ev(`document.querySelector('#live-start').click()`); await sleep(2500);
+check("只录麦克风时只有一行音源", await ev(`document.querySelectorAll('#live-sources .live-src').length`) === 1);
+await ev(`document.querySelector('#live-stop').click()`); await sleep(2500);
+check("结束后显示已保存", (await ev(`document.querySelector('#live-after-text').textContent`)).includes("已保存「周会」"), await ev(`document.querySelector('#live-after-text').textContent`));
+check("显示“再录一段”", await ev(`!document.querySelector('#live-again').hidden`));
+await shot("done");
+await ev(`document.querySelector('#live-again').click()`);
+check("再录一段回到设置区", await ev(`!document.querySelector('#live-setup').hidden`));
+
+check("页面没有 JS 报错", errors.length === 0, errors.join(" | "));
+console.log(JSON.stringify({ 通过: ok.length, 失败: bad, 报错: errors }, null, 1));
+ws.close(); edge.kill();
+process.exit(bad.length ? 1 : 0);

@@ -266,7 +266,7 @@ class Manager:
         with self._lock:
             self._active.pop(sess.sid, None)
         with sess.mlock:
-            sess.meta.update(state="failed", error=reason, ended_wall=self.deps.clock())
+            sess.meta.update(state="failed", error=reason, ended_wall=self.deps.clock(), start_failed=True)   # 没开始录：留着排查，页面上不显示
             try:
                 write_meta(sess.dir, sess.meta)
             except OSError:
@@ -391,7 +391,13 @@ class Manager:
         if not root.is_dir():
             return None
         dirs = sorted((p for p in root.iterdir() if SID_RE.match(p.name) and (p / "meta.json").is_file()), key=lambda p: p.name)
-        return dirs[-1] if dirs else None
+        for d in reversed(dirs):
+            try:
+                if not read_meta(d).get("start_failed"):
+                    return d
+            except LiveError:
+                continue
+        return None
 
     # ------------------------------------------------------------ 结束
     def stop(self, cfg, sid: str, reason: str = "用户结束") -> dict:

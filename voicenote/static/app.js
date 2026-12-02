@@ -275,7 +275,7 @@ async function deleteTranscript(t) {
   S.busyDelete.add(t.id); renderDone();
   try {
     await api("POST", `/api/transcripts/${enc(t.id)}/delete`, { confirm: true });
-    if (S.cur && S.cur.id === t.id) { S.cur = null; $("#viewer").hidden = true; $("#welcome").hidden = false; $("#audio").removeAttribute("src"); }
+    if (S.cur && S.cur.id === t.id) { S.cur = null; $("#viewer").hidden = true; $("#welcome").hidden = !$("#live").hidden; $("#audio").removeAttribute("src"); }
     toast(`已删除「${t.title}」的转写稿`);
   } catch (e) { showError(e, `删除「${t.title}」`); }
   finally { S.busyDelete.delete(t.id); }
@@ -409,6 +409,7 @@ async function openTranscript(id) {
 function renderViewer() {
   const d = S.cur;
   $("#welcome").hidden = true;
+  $("#live").hidden = true;   // 实时转录的面板：录音照常进行，点侧栏的按钮回来
   $("#viewer").hidden = false;
   $("#v-title").textContent = d.title;
   const audio = $("#audio");

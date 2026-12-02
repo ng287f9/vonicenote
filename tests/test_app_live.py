@@ -603,6 +603,18 @@ class SummaryTest(LiveCase):
         self.assertEqual((out["sid"], out["state"], out["title"]), (s["sid"], "done", "周会"))
         self.assertTrue(out["result"]["path"].endswith("周会.m4a"))
 
+    def test_a_start_that_failed_is_not_shown_as_the_latest_session(self):
+        self.launcher.exit_at_start["mic"] = 1
+        with self.assertRaises(live.LiveError):
+            self.start()
+        self.assertEqual(self.m.summary(self.cfg), {"session": None})
+        d = next((self.tmp / "live").iterdir())
+        self.assertTrue(live.read_meta(d)["start_failed"])             # 但留着，排查用
+        self.launcher.exit_at_start.clear()
+        s = self.start()
+        self.m.stop(self.cfg, s["sid"])
+        self.assertEqual(self.m.summary(self.cfg)["session"]["sid"], s["sid"])
+
     def test_devices_info(self):
         info = self.m.devices_info(self.cfg)
         self.assertEqual(info["mics"], DEVS)

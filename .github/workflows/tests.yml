@@ -20,4 +20,6 @@ jobs:
       - name: Run unit tests
         run: python -m unittest discover -s tests -p "test_app_*.py" -v
       - name: Syntax check of the frontend
-        run: node --check voicenote/static/app.js
+        run: |
+          node --check voicenote/static/app.js
+          node --check voicenote/static/live.js

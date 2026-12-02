@@ -17,12 +17,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import config as C
-from . import activity, learning, library, llm, notes, store
+from . import activity, learning, library, live, llm, notes, store
 from . import transcript as T
 from .jobs import JobManager
 
 STATIC = Path(__file__).parent / "static"
-STATIC_FILES = {"app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
+STATIC_FILES = {"app.js": "text/javascript; charset=utf-8", "live.js": "text/javascript; charset=utf-8",
+                "style.css": "text/css; charset=utf-8"}
 MAX_JSON = 1 << 20
 MAX_UPLOAD = 2 << 30
 BACKENDS = ("local", "assemblyai", "deepgram")
@@ -30,6 +31,7 @@ AUDIO_TYPES = {".m4a": "audio/mp4", ".mp4": "audio/mp4", ".mp3": "audio/mpeg", "
 LANG_RE = re.compile(r"^(auto|multi|[a-z]{2,3}(-[A-Za-z]{2,4})?)$")
 
 JOBS = JobManager()
+LIVE = live.Manager(live.Deps(submit=JOBS.submit, hold=JOBS.hold, release=JOBS.release))   # 实时转录；测试里换成假的
 STARTUP_WARNINGS = []   # 启动时发现的数据问题（数据放在程序目录里、升级前备份失败…），界面打开时显示
 
 # 设置页可修改的项：{键: (类型, 可选值)}。secret 类的值不会发给浏览器，只告诉它“是否已设置”
@@ -124,6 +126,8 @@ OP_LABELS = {
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
     "h_llm_test": "测试大模型连接", "h_export": "导出转写稿", "h_review_progress": "读取 AI 核对进度",
     "h_delete_transcript": "删除转写稿",
+    "h_live_devices": "读取音频设备", "h_live_status": "读取实时录音状态", "h_live_start": "实时转录：开始",
+    "h_live_stop": "实时转录：结束", "h_live_discard": "实时转录：放弃",
 }
 KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings",
            "h_delete_transcript"}
@@ -284,6 +288,8 @@ class Handler(BaseHTTPRequestHandler):
         except llm.LLMError as e:
             self._log_fail(str(e))
             self._safe_error(502, str(e))
+        except live.LiveError as e:   # 实时录音的错误：管理器已经把重要的写进日志了，这里不重复记
+            self._safe_error(409 if isinstance(e, live.Busy) else 400, str(e))
         except ValueError as e:
             self._log_fail(str(e))
             self._safe_error(400, str(e))
@@ -320,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
         cfg = C.load_config()
         self._json({"llm_configured": bool(cfg.get("llm_api_key")), "backend": cfg["backend"],
                     "self_name": cfg["self_name"], "notes_language": cfg["notes_language"],
-                    "language": cfg["language"], "warnings": list(STARTUP_WARNINGS)})
+                    "language": cfg["language"], "warnings": list(STARTUP_WARNINGS),
+                    "live_supported": sys.platform == "darwin"})
 
     def h_recordings(self, q):
         self._json(library.scan(C.load_config()))
@@ -478,6 +485,27 @@ class Handler(BaseHTTPRequestHandler):
     def h_title(self, q, tid):
         body = self._body_json()
         self._json(store.rename_title(C.load_config(), tid, body.get("title")))
+
+    # ---------------------------------------------------------------- 实时转录
+    def h_live_devices(self, q):
+        self._json(LIVE.devices_info(C.load_config()))
+
+    def h_live_status(self, q, sid=None):
+        since = (q.get("since") or ["0"])[0]
+        if not since.isdigit():
+            raise ValueError("since 必须是数字")
+        self._json(LIVE.summary(C.load_config(), sid or None))
+
+    def h_live_start(self, q):
+        self._json(LIVE.start(C.load_config(), self._body_json()))
+
+    def h_live_stop(self, q, sid):
+        self._body_json()
+        self._json(LIVE.stop(C.load_config(), sid))
+
+    def h_live_discard(self, q, sid):
+        body = self._body_json()
+        self._json(LIVE.discard(C.load_config(), sid, confirm=body.get("confirm")))
 
     def h_delete_transcript(self, q, tid):
         """永久删除转写稿。只删转写稿，不碰「语音备忘录」里的录音"""
@@ -658,6 +686,12 @@ ROUTES = [
     ("POST", r"/api/sync", Handler.h_sync),
     ("POST", r"/api/upload", Handler.h_upload),
     ("POST", r"/api/transcribe", Handler.h_transcribe),
+    ("GET", r"/api/live/devices", Handler.h_live_devices),
+    ("GET", r"/api/live", Handler.h_live_status),
+    ("POST", r"/api/live/start", Handler.h_live_start),
+    ("GET", r"/api/live/([^/]+)", Handler.h_live_status),
+    ("POST", r"/api/live/([^/]+)/stop", Handler.h_live_stop),
+    ("POST", r"/api/live/([^/]+)/discard", Handler.h_live_discard),
     ("GET", r"/api/jobs", Handler.h_jobs),
     ("GET", r"/api/transcripts", Handler.h_transcripts),
     ("GET", r"/api/transcripts/([^/]+)", Handler.h_transcript),
@@ -696,6 +730,11 @@ def serve(port=None, open_browser=True):
     cfg = C.load_config()
     port = port or int(cfg.get("gui_port", 8778))
     srv = make_server(port)
+    try:   # 上次还在录的会话：结束遗留的录音进程，标成“中断”，等用户选择保存还是放弃
+        for sid in LIVE.recover(cfg):
+            print(f"发现上次中断的实时录音 {sid}：在网页里选择保存还是放弃", file=sys.stderr)
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
     url = f"http://127.0.0.1:{port}"
     print(f"VoiceNote 已启动：{url}（Ctrl+C 退出）")
     if open_browser:

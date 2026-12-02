@@ -8,7 +8,7 @@ import unittest
 
 import helpers as h
 from voicenote import config as C
-from voicenote.jobs import JobManager
+from voicenote.jobs import JobManager  # noqa: F401  （CloseTest 里的 JobManager 要自己控制 close，所以那里仍直接创建）
 
 
 def item(i):
@@ -23,7 +23,7 @@ class JobsTest(h.AppTestCase):
             gate.wait(10)
             return str(self.tmp / "out" / "x")
 
-        jm = JobManager(run=run, keep=3)
+        jm = self.job_manager(run=run, keep=3)
         jm.submit([item(i) for i in range(8)])     # 一个运行中，七个排队，远超 keep
         try:
             snap = jm.snapshot()
@@ -33,7 +33,7 @@ class JobsTest(h.AppTestCase):
             gate.set()
 
     def test_finished_jobs_are_trimmed_oldest_first(self):
-        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"), keep=2)
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"), keep=2)
         jm.submit([item(0), item(1)])
         for _ in range(100):
             if all(j["status"] == "done" for j in jm.snapshot()):
@@ -50,7 +50,7 @@ class JobsTest(h.AppTestCase):
             gate.wait(10)
             raise RuntimeError("boom")
 
-        jm = JobManager(run=run)
+        jm = self.job_manager(run=run)
         with contextlib.redirect_stderr(io.StringIO()):   # 任务失败时会把 traceback 打到 stderr，测试里不需要
             self.assertEqual(len(jm.submit([item(1)])), 1)
             self.assertEqual(jm.submit([item(1)]), [])
@@ -77,7 +77,7 @@ class HoldTest(h.AppTestCase):
 
     def test_held_queue_does_not_start_new_jobs_until_released(self):
         ran = []
-        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
         jm.hold()
         jm.submit([item(1), item(2)])
         time.sleep(0.6)
@@ -89,7 +89,7 @@ class HoldTest(h.AppTestCase):
 
     def test_running_job_is_not_interrupted_by_hold(self):
         gate = threading.Event()
-        jm = JobManager(run=lambda path, cfg, **kw: gate.wait(10) and str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda path, cfg, **kw: gate.wait(10) and str(self.tmp / "out" / "x"))
         jm.submit([item(1)])
         self.assertTrue(self.wait_for(jm, "running"))
         jm.hold()
@@ -103,7 +103,7 @@ class HoldTest(h.AppTestCase):
         self.assertTrue(self.wait_for(jm, "done", 2))
 
     def test_hold_with_empty_queue_then_submit_then_release(self):
-        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
         jm.hold()
         jm.submit([item(1)])
         time.sleep(0.3)
@@ -112,7 +112,7 @@ class HoldTest(h.AppTestCase):
         self.assertTrue(self.wait_for(jm, "done"))
 
     def test_hold_is_counted_so_two_holders_need_two_releases(self):
-        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
         jm.hold(); jm.hold()
         jm.submit([item(1)])
         jm.release()
@@ -122,7 +122,7 @@ class HoldTest(h.AppTestCase):
         self.assertTrue(self.wait_for(jm, "done"))
 
     def test_extra_release_never_goes_negative(self):
-        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
         jm.release(); jm.release()
         jm.hold()
         jm.submit([item(1)])
@@ -134,7 +134,7 @@ class HoldTest(h.AppTestCase):
     def test_idle_worker_blocked_in_get_still_respects_a_later_hold(self):
         """审查发现：上一条任务做完后，线程空闲地卡在 queue.get 里；这时 hold 再 submit，线程拿到任务就直接跑了"""
         ran = []
-        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
         jm.submit([item(1)])
         self.assertTrue(self.wait_for(jm, "done"))
         time.sleep(0.5)                       # 线程现在空闲，阻塞在 get 里
@@ -149,7 +149,7 @@ class HoldTest(h.AppTestCase):
 
     def test_order_is_kept_for_jobs_that_were_put_back(self):
         ran = []
-        jm = JobManager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda path, cfg, **kw: ran.append(path) or str(self.tmp / "out" / "x"))
         jm.submit([item(0)])
         self.assertTrue(self.wait_for(jm, "done"))
         time.sleep(0.5)
@@ -161,12 +161,56 @@ class HoldTest(h.AppTestCase):
         self.assertEqual(ran, [f"/x/{i}.m4a" for i in range(4)])
 
     def test_snapshot_says_whether_held(self):
-        jm = JobManager(run=lambda *a, **k: "x")
+        jm = self.job_manager(run=lambda *a, **k: "x")
         self.assertFalse(jm.held())
         jm.hold()
         self.assertTrue(jm.held())
         jm.release()
         self.assertFalse(jm.held())
+
+
+class CloseTest(h.AppTestCase):
+    """JobManager.close()：让 worker 尽快退出并等它；不打断正在转的那条，也不再开始排队的。
+    （没有它，测试结束时 worker 可能还在往临时目录写活动日志，清理目录会遇到 “Directory not empty”）"""
+
+    def test_close_waits_for_the_running_job_and_does_not_start_queued_ones(self):
+        gate = threading.Event()
+        ran = []
+
+        def run(path, cfg, **kw):
+            ran.append(path)
+            gate.wait(5)
+            return str(self.tmp / "out" / "x")
+        jm = self.job_manager(run=run)
+        jm.submit([item(1), item(2)])
+        for _ in range(100):
+            if ran:
+                break
+            time.sleep(0.02)
+        threading.Timer(0.3, gate.set).start()
+        t0 = time.time()
+        jm.close(timeout=5)
+        self.assertGreaterEqual(time.time() - t0, 0.25)        # 等了正在跑的那条
+        self.assertEqual(ran, ["/x/1.m4a"])                      # 排队的没有被开始
+        self.assertFalse(jm._worker and jm._worker.is_alive())
+
+    def test_close_when_idle_returns_quickly_and_is_repeatable(self):
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm.submit([item(1)])
+        time.sleep(0.4)
+        t0 = time.time()
+        jm.close(timeout=5)
+        jm.close(timeout=5)
+        self.assertLess(time.time() - t0, 2.0)                  # 空闲的 worker 在 get(timeout=5) 里：不能等满 5 秒
+        self.assertFalse(jm._worker and jm._worker.is_alive())
+
+    def test_submit_after_close_is_refused_not_silently_queued(self):
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm.close()
+        self.assertEqual(jm.submit([item(1)]), [])
+
+    def test_close_with_nothing_ever_submitted(self):
+        JobManager(run=lambda *a, **k: "x").close()
 
 
 class ConfigTest(h.AppTestCase):
@@ -240,7 +284,7 @@ class JobTimingTest(h.AppTestCase):
             gate.wait(10)
             return str(self.tmp / "out" / "x")
 
-        jm = JobManager(run=run)
+        jm = self.job_manager(run=run)
         a = dict(item(0), duration=600.0)
         b = dict(item(1), duration=300.0)
         jm.submit([a, b])
@@ -264,7 +308,7 @@ class JobTimingTest(h.AppTestCase):
             time.sleep(0.1)
 
     def test_unknown_duration_has_no_estimate(self):
-        jm = JobManager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
+        jm = self.job_manager(run=lambda *a, **k: str(self.tmp / "out" / "x"))
         jm.submit([item(0)])
         for _ in range(100):
             if jm.snapshot()[0]["status"] == "done":
@@ -277,7 +321,7 @@ class JobTimingTest(h.AppTestCase):
         def run(path, cfg, **kw):
             time.sleep(0.15)
             return str(self.tmp / "out" / "x")
-        jm = JobManager(run=run)
+        jm = self.job_manager(run=run)
         jm.submit([dict(item(0), duration=1.0)])   # 1 秒的录音：太短，不记
         for _ in range(100):
             if jm.snapshot()[0]["status"] == "done":

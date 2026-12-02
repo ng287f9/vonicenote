@@ -99,7 +99,7 @@
         <li>线上会议请<strong>戴耳机</strong>：用外放时麦克风会把对方的声音再录一遍（有回声）。</li>
         <li>录音由本机完成，页面刷新或关掉不影响。录音期间会阻止显示器和电脑休眠。</li>
         <li>需要给运行 VoiceNote 的程序（通常是“终端”）开「麦克风」和「屏幕与系统录音」权限。</li>
-        <li>点“结束并转写”后，录音会保存并自动加入转录队列。实时文字（会中滚动显示）还没有，之后的版本提供。</li>
+        <li>会中滚动显示的文字只是<strong>草稿</strong>（识别得快但不如完整转写准）；点“结束并转写”后，录音会保存并自动加入转录队列，最终结果以完整转写为准。</li>
       </ul>
     </section>
 
@@ -107,6 +107,9 @@
       <div class="live-time"><span class="live-dot">●</span> <span id="live-elapsed">00:00</span> <strong id="live-run-title"></strong></div>
       <div id="live-sources"></div>
       <div id="live-warn" class="live-warn" role="alert" hidden></div>
+      <div class="live-text-head"><strong>实时文字</strong><span id="live-text-note" class="muted small"></span>
+        <button id="live-tolatest" class="ghost small" type="button" hidden>回到最新 ↓</button></div>
+      <div id="live-text" class="live-text" tabindex="0" aria-live="off"></div>
       <div class="live-actions">
         <button id="live-stop" class="primary" type="button">结束并转写</button>
         <button id="live-discard" class="ghost" type="button">放弃</button>

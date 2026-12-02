@@ -79,7 +79,7 @@ class Clock:
 class LiveCase(h.AppTestCase):
     def setUp(self):
         super().setUp()
-        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"))
+        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_text=False)
         self.clock = Clock()
         self.launcher = FakeLauncher()
         self.encodes, self.submitted, self.holds = [], [], []
@@ -293,7 +293,7 @@ class TickTest(LiveCase):
         self.assertTrue(any("没有声音" in w for w in out["warnings"]), out["warnings"])
 
     def test_max_hours_stops_and_saves(self):
-        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_max_hours=1)
+        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_text=False, live_max_hours=1)
         s = self.start()
         self.clock.t += 3600
         self.m.tick(self.cfg, self.m._active[s["sid"]])
@@ -425,7 +425,7 @@ class StopTest(LiveCase):
 
     def test_keep_pcm_option_keeps_the_raw_audio_after_saving(self):
         """调试 / 测对齐用：live_keep_pcm 打开时，保存成功后 PCM 也留着；默认（上面的测试）是删掉"""
-        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_keep_pcm=True)
+        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_text=False, live_keep_pcm=True)
         s = self.record()
         d = self.sess_dir(s["sid"])
         self.m.stop(self.cfg, s["sid"])
@@ -433,7 +433,7 @@ class StopTest(LiveCase):
         self.assertEqual(self.meta(s["sid"])["state"], "done")
 
     def test_auto_transcribe_off_only_saves(self):
-        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_auto_transcribe=False)
+        self.write_config(live_dir=str(self.tmp / "live"), upload_dir=str(self.tmp / "up"), live_text=False, live_auto_transcribe=False)
         s = self.record()
         res = self.m.stop(self.cfg, s["sid"])
         self.assertTrue(Path(res["path"]).is_file())

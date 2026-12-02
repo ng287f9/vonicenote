@@ -121,6 +121,15 @@ class LiveApiTest(LiveCase):
     def test_since_must_be_a_number(self):
         self.assertEqual(self.call("GET", "/api/live?since=abc")[0], 400)
 
+    def test_no_since_means_no_text_in_the_response(self):
+        sid = self.call("POST", "/api/live/start", self.START)[1]["session"]["sid"]
+        with open(self.sess_dir(sid) / "text.jsonl", "w", encoding="utf-8") as f:
+            f.write('{"i": 0, "start": 1, "end": 2, "text": "很长"}\n')
+        r = self.call("GET", f"/api/live/{sid}")[1]["session"]
+        self.assertEqual((r["segments"], r["next"]), ([], 1))
+        r = self.call("GET", f"/api/live/{sid}?since=0")[1]["session"]
+        self.assertEqual([x["text"] for x in r["segments"]], ["很长"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -334,3 +334,14 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .job-bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .9s linear; }
 .job-bar.unknown .job-bar-fill { opacity: .35; animation: job-pulse 1.6s ease-in-out infinite; }
 @keyframes job-pulse { 50% { opacity: .8; } }
+
+/* 点发言人只看他的句子 */
+.chip { cursor: pointer; user-select: none; }
+.chip.on { background: var(--sel); border-color: var(--accent); font-weight: 600; }
+.chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.chip-n { color: var(--dim); font-size: 11px; font-variant-numeric: tabular-nums; margin-left: 2px; }
+.chip.on .chip-n { color: var(--accent); }
+.chip-edit { border: 0; background: none; color: var(--dim); cursor: pointer; padding: 0 2px; margin-left: 2px; font-size: 12px; line-height: 1; border-radius: 4px; }
+.chip-edit:hover { color: var(--accent); background: var(--panel2); }
+.filter-bar { display: flex; align-items: center; gap: 8px; margin: 6px 0; padding: 6px 10px; border: 1px solid var(--accent); background: var(--sel); border-radius: 8px; font-size: 13px; }
+.filter-bar[hidden], .utt[hidden] { display: none; }

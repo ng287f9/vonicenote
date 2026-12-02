@@ -58,8 +58,15 @@
     <input id="search" type="search" placeholder="搜索标题或说话人">
     <div id="done-list" class="list scroll"></div>
   </section>
+  <footer class="block">
+    <button id="btn-quit" class="ghost" type="button" title="关闭 VoiceNote 后台服务">退出 VoiceNote</button>
+  </footer>
 </aside>
 
+<main id="quit-screen" hidden tabindex="-1">
+  <h2>VoiceNote 已退出</h2>
+  <p>可以关闭此标签页。再次打开 VoiceNote 即可继续使用。</p>
+</main>
 <main id="main">
   <div id="welcome">
     <h2>开始使用</h2>

@@ -147,14 +147,16 @@ class JobManager:
                 self._worker.start()
         return created
 
-    def close(self, timeout=30) -> None:
-        """让 worker 尽快退出并等它：正在转的那条做完（不打断），排队的不再开始，之后 submit 不再接新任务。
-        服务器退出、测试结束时用；可以重复调用"""
+    def close(self, timeout=30, *, only_idle=False) -> bool:
+        """关闭队列并等待 worker 收尾。only_idle 为真时，有任务在转写或排队就返回 False。"""
         with self._lock:
+            if only_idle and any(j["status"] in ("queued", "running") for j in self._jobs):
+                return False
             self._closed = True
             worker = self._worker
         if worker is not None and worker is not threading.current_thread():
             worker.join(timeout)
+        return True
 
     def snapshot(self, cfg=None) -> list:
         """所有任务。运行中和排队的带 est_secs（预计总用时）；queue_ahead_secs 是排在前面的任务预计还要多久"""
@@ -209,18 +211,24 @@ class JobManager:
                 out = self._run(job["path"], cfg, backend=job["backend"], language=job["language"],
                                 num_speakers=job["num_speakers"], title=job["title"], recorded=job["recorded"],
                                 progress=lambda s, j=job, c=cfg: self._progress(j, c, s))
-                self._set(job, status="done", stage="完成", transcript_id=Path(out).name, finished_at=time.time())
+                finished_at = time.time()
+                elapsed = finished_at - job["started_at"]
+                self._set(job, transcript_id=Path(out).name)
                 be = job.get("backend") or cfg.get("backend", "local")
-                record_speed(job["finished_at"] - job["started_at"], job.get("duration"), be, _device_of(cfg, be))
-                activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=job["finished_at"] - job["started_at"])
+                record_speed(elapsed, job.get("duration"), be, _device_of(cfg, be))
+                activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=elapsed)
+                self._set(job, status="done", stage="完成", finished_at=finished_at)
             except Exception as e:
                 traceback.print_exc(file=sys.stderr)
-                self._set(job, status="failed", stage="失败", error=f"{type(e).__name__}: {e}", finished_at=time.time())
+                finished_at = time.time()
+                error = f"{type(e).__name__}: {e}"
                 try:   # 连配置都读不出来时也别让后台线程退出
-                    activity.error(cfg or load_config(), "转录失败", job["error"], target=job["title"],
-                                   secs=job["finished_at"] - job["started_at"])
+                    activity.error(cfg or load_config(), "转录失败", error, target=job["title"],
+                                   secs=finished_at - job["started_at"])
                 except Exception:
                     traceback.print_exc(file=sys.stderr)
+                self._set(job, status="failed", stage="失败", error=error, finished_at=finished_at)
+
 
     def _progress(self, job, cfg, s):
         s = str(s)

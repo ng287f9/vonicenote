@@ -23,6 +23,7 @@
       <input id="file-upload" type="file" multiple hidden accept="audio/*,.m4a,.qta,.caf,.mp3,.wav,.aac,.mp4">
     </label>
     <div id="sync-msg" class="muted small"></div>
+    <button id="btn-live" class="ghost wide live-btn" hidden title="用麦克风（和电脑播放的声音）录会议，结束后自动转写">● 实时转录</button>
   </section>
 
   <section class="block" id="pending-block">
@@ -70,6 +71,56 @@
       <li>在录音下方点“会议摘要”或“教练”生成 Markdown 文件。</li>
     </ol>
     <p id="welcome-hint" class="muted"></p>
+  </div>
+
+  <div id="live" hidden>
+    <header class="live-head"><h2>实时转录</h2></header>
+    <div id="live-net" class="live-warn" role="status" hidden></div>
+
+    <section id="live-setup">
+      <label class="live-row">标题（可选）<input id="live-title" type="text" maxlength="60" placeholder="不填就用“实时 日期 时间”"></label>
+      <label class="live-row">麦克风 <select id="live-mic"></select></label>
+      <label class="live-row">电脑声音（Teams、微信、浏览器…） <select id="live-sys"></select></label>
+      <div class="live-row opts">
+        <label>语言
+          <select id="live-lang">
+            <option value="">默认</option>
+            <option value="auto">自动识别（中英德混合）</option>
+            <option value="zh">中文</option>
+            <option value="en">English</option>
+            <option value="de">Deutsch</option>
+          </select>
+        </label>
+        <label>人数 <input id="live-n" type="number" min="1" max="20" placeholder="自动"></label>
+      </div>
+      <button id="live-start" class="primary" type="button">开始录音</button>
+      <div id="live-msg" class="muted small"></div>
+      <ul class="live-notes small muted">
+        <li>线上会议请<strong>戴耳机</strong>：用外放时麦克风会把对方的声音再录一遍（有回声）。</li>
+        <li>录音由本机完成，页面刷新或关掉不影响。录音期间会阻止显示器和电脑休眠。</li>
+        <li>需要给运行 VoiceNote 的程序（通常是“终端”）开「麦克风」和「屏幕与系统录音」权限。</li>
+        <li>点“结束并转写”后，录音会保存并自动加入转录队列。实时文字（会中滚动显示）还没有，之后的版本提供。</li>
+      </ul>
+    </section>
+
+    <section id="live-run" hidden>
+      <div class="live-time"><span class="live-dot">●</span> <span id="live-elapsed">00:00</span> <strong id="live-run-title"></strong></div>
+      <div id="live-sources"></div>
+      <div id="live-warn" class="live-warn" role="alert" hidden></div>
+      <div class="live-actions">
+        <button id="live-stop" class="primary" type="button">结束并转写</button>
+        <button id="live-discard" class="ghost" type="button">放弃</button>
+      </div>
+    </section>
+
+    <section id="live-after" hidden>
+      <div id="live-after-text"></div>
+      <div class="live-actions">
+        <button id="live-after-save" class="primary" type="button" hidden>保存已录的部分并转写</button>
+        <button id="live-after-discard" class="ghost" type="button" hidden>放弃</button>
+        <button id="live-again" class="ghost" type="button" hidden>再录一段</button>
+      </div>
+    </section>
   </div>
 
   <div id="viewer" hidden>
@@ -203,5 +254,6 @@
 </dialog>
 
 <script src="/static/app.js"></script>
+<script src="/static/live.js"></script>
 </body>
 </html>

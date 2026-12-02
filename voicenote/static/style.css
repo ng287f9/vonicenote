@@ -304,3 +304,33 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .trash:hover:not(:disabled) { background: #fdecea; border: 0; }
 #side:has(#done-block.folded) #pending-list { max-height: 60vh; }   /* 已转录收起后，待转录多占些地方 */
 .item.working { opacity: .55; pointer-events: none; }
+
+/* 实时转录 */
+.live-btn { color: #c62828; }
+.live-btn.on { background: #fdecea; border-color: #c62828; }
+#live { padding: 20px 28px; max-width: 760px; }
+.live-head h2 { margin-bottom: 12px; }
+.live-row { display: flex; flex-direction: column; gap: 4px; margin: 10px 0; font-size: 13px; }
+.live-row input[type=text], .live-row select { padding: 6px 8px; }
+.live-row.opts { flex-direction: row; gap: 18px; }
+.live-row.opts input { width: 90px; }
+.live-notes { margin: 14px 0 0; padding-left: 18px; line-height: 1.7; }
+.live-time { font-size: 22px; margin: 6px 0 14px; }
+.live-time strong { font-size: 15px; font-weight: 600; margin-left: 10px; }
+.live-dot { color: #c62828; animation: livepulse 1.4s ease-in-out infinite; }
+@keyframes livepulse { 50% { opacity: .25; } }
+.live-src { display: grid; grid-template-columns: 220px 1fr 70px; gap: 10px; align-items: center; margin: 8px 0; font-size: 13px; }
+.live-bar { height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
+.live-bar > i { display: block; height: 100%; width: 0; background: var(--ok, #2e7d32); transition: width .25s; }
+.live-src.dead .live-bar > i { background: #c62828; }
+.live-warn { margin: 12px 0; padding: 8px 12px; border: 1px solid #e0a800; background: #fff8e1; border-radius: 8px; font-size: 13px; line-height: 1.6; }
+.live-actions { display: flex; gap: 10px; margin-top: 16px; }
+#live-after-text { line-height: 1.7; }
+.live-btn.warn { background: #fff8e1; border-color: #e0a800; color: #8a6100; }
+
+/* 转录进度条：已用时间 / 预计时间 */
+.job-time { margin-top: 2px; }
+.job-bar { height: 4px; border-radius: 99px; background: var(--line); margin-top: 4px; overflow: hidden; }
+.job-bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .9s linear; }
+.job-bar.unknown .job-bar-fill { opacity: .35; animation: job-pulse 1.6s ease-in-out infinite; }
+@keyframes job-pulse { 50% { opacity: .8; } }

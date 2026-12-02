@@ -24,6 +24,7 @@ DEFAULTS = {
     "learning_dir": "~/VoiceNotes/learning",   # 你的修改记录与学到的词条
     "upload_dir": "~/VoiceNotes/uploads",      # 在网页里上传的音频
     "log_dir": "~/VoiceNotes/logs",            # 操作日志（界面里的「日志」）
+    "live_dir": "~/VoiceNotes/live",           # 实时转录的会话（录音的原始数据、实时文字草稿）
     "backup_dir": "~/VoiceNotes/backups",      # 程序升级前自动备份数据的位置（不会自动删除）
     "watch_dir": "",               # 留空 = 自动查找 macOS 语音备忘录文件夹
     "self_name": "周瑜",          # 你在转写稿里的名字，“教练”按这个人的发言给建议
@@ -47,6 +48,12 @@ DEFAULTS = {
     "smooth_fragments": True,     # 转写后把少数几个词单独成句的碎片并回去
     "auto_apply_min_count": 2,     # 同一处改动出现几次后，自动应用到新的转写稿
     "gui_port": 8778,
+    # 实时转录（见 docs/realtime-transcription-plan.md）
+    "live_system_audio": "screencapturekit",   # 电脑声音的来源：screencapturekit | device:<设备名，比如 BlackHole 2ch> | none
+    "live_auto_transcribe": True,              # 结束录音后自动加入完整转写
+    "live_max_hours": 6,                       # 单次最长录多久，到了自动结束并保存
+    "live_keep_pcm": False,                    # 调试用：保存成功后也留着原始 PCM（测两路对齐 / 漂移）
+    "live_min_free_gb": 1.0,                   # 磁盘剩余空间低于这个值时不让开始录音
 }
 
 ENV_KEYS = {
@@ -59,7 +66,7 @@ ENV_KEYS = {
 LLM_ENV_FALLBACK = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 SECRET_KEYS = ("assemblyai_api_key", "deepgram_api_key", "hf_token", "llm_api_key")
-PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir", "log_dir", "backup_dir")
+PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir", "log_dir", "backup_dir", "live_dir")
 
 
 def load_config() -> dict:

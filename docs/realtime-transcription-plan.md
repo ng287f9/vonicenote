@@ -101,7 +101,7 @@ VoiceNote 服务器（gui.py → live.py：会话管理，标准库）
   ├─ 录音进程 2（线上会议时）：
   │     ScreenCaptureKit 小程序 vn-syscapture → system.pcm
   │     或 ffmpeg 录 BlackHole → system.pcm
-  ├─ caffeinate -i -w <服务器 pid>：录音期间不让 Mac 空闲睡眠
+  ├─ caffeinate -d -i -w <服务器 pid>：录音期间不让显示器休眠、不让 Mac 空闲睡眠（实测显示器休眠时 ScreenCaptureKit 看不到显示器，系统声音录不了）
   └─ 识别进程：python -m voicenote.live_worker <会话目录>
         读 mic.pcm / system.pcm 的新数据 → 对齐、混成一路 → VAD 切段 → mlx-whisper 识别
         → 追加写 text.jsonl；心跳和落后秒数写 worker.json
@@ -132,6 +132,8 @@ VoiceNote 服务器（gui.py → live.py：会话管理，标准库）
 同一时间**只允许一个**会话处于 `recording / stopping / finalizing`。
 
 ### 5.4 两路声音怎么对齐、怎么混
+
+> **阶段 1 真机验收后的补充**：麦克风的 ffmpeg 命令**必须带 `-af aresample=async=1000`**。实测 avfoundation 的时间戳比采样钟慢，不补的话 30 秒只写出 26.2 秒（87%），一小时少 7 分钟，两路混音会错位；加了之后是 99.6%。所以阶段 2 的识别进程可以把文件时长直接当时间轴，不用再按墙钟校正。详见 `docs/realtime/acceptance-p1.md`。
 
 - 两个录音进程各自写自己的文件，开始时间不同（相差几十到几百毫秒）。`meta.json` 里记录每个来源**第一帧数据到达**时的单调时钟时间；混音时把晚开始的那一路前面补静音对齐。
 - 两块“声卡”的时钟有微小差异，一小时可能漂几百毫秒。对转写影响很小（两路本来就是不同的人在说话），第一版不处理，阶段 1 验收时量一下实际漂移并记录。
@@ -200,7 +202,7 @@ VoiceNote 服务器（gui.py → live.py：会话管理，标准库）
 | 系统声音的权限拿不到 / 某个程序的声音录不到 | 阶段 0 先测；BlackHole 作为备选；页面上明确提示“电脑声音一直没有声音” |
 | 开会时机器忙，识别跟不上 | 跳过规则保延迟；页面显示跳过了多少秒；可以换 small 模型；录音和最终转写不受影响 |
 | 外放时回声（麦克风录到对方的声音） | 建议戴耳机；最终录音里对方会有轻微回声，阶段 1 验收时用外放试一次并记录对转写的影响 |
-| Mac 睡眠、合盖 | `caffeinate -i` 防空闲睡眠；合盖仍会停，页面提示“录音中断”，已录部分保留 |
+| Mac 睡眠、合盖 | `caffeinate -d -i` 防显示器和空闲睡眠；合盖仍会停，页面提示“录音中断”，已录部分保留 |
 | 服务器意外退出 | 子进程 pid 和命令行记在 `meta.json`；重启时找到 `recording` 状态的会话，确认 pid 的命令行确实是我们启动的录音进程后才结束它们，会话标为 `interrupted`，等用户保存或放弃 |
 | 磁盘写满 | 开始前检查剩余空间；录音中每分钟检查；PCM 每小时每路约 115 MB |
 | 两路时钟漂移 | 第一版不修正，阶段 1 量出实际数值写进记录 |
@@ -210,7 +212,7 @@ VoiceNote 服务器（gui.py → live.py：会话管理，标准库）
 
 # 第二部分：执行手册
 
-> 进度：阶段 0 已完成（2026-12-02），见 `docs/realtime/acceptance-p0.md`。0.6（会中负载测速）推迟到阶段 2 的真机验收。
+> 进度：阶段 0 已完成（2026-12-02），见 `docs/realtime/acceptance-p0.md`。0.6（会中负载测速）推迟到阶段 2 的真机验收。阶段 1 代码、审查、真机验收已做，见 `docs/realtime/review-p1.md`、`acceptance-p1.md`（60 分钟长录音、真实会议还没做）。
 
 ## 10. 总规则（每个阶段都适用）
 

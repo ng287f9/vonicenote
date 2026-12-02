@@ -1,5 +1,10 @@
 """后台转写队列：一次只转写一条（模型很占内存），其余排队。界面轮询 snapshot() 显示进度。"""
+import json
+import os
 import queue
+import re
+import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -7,7 +12,73 @@ import traceback
 from pathlib import Path
 
 from . import activity
+from . import config as _config
 from .config import load_config
+
+DEFAULT_RATIO = 2.0     # 还没有历史时的假设：转录用时 ≈ 录音时长的 2 倍（本机 CPU 实测约 2.3 倍）
+KEEP_SPEEDS = 8         # 只看最近几次，换了设备 / 设置后很快就能跟上
+MIN_DUR, MIN_RATIO, MAX_RATIO = 20.0, 0.05, 12.0   # 太短的录音（固定开销占比大）、快得不正常（没真的转）或慢得离谱的数据，不拿来估速度
+
+
+def _speed_path() -> Path:
+    return _config.CONFIG_PATH.parent / "speed.json"   # 每次现取：测试里会把 CONFIG_PATH 换成临时目录
+
+
+def _probe_duration(path, timeout=15):
+    """录音时长（秒）。读不出来返回 None（没有 ffprobe 等）。只用标准库，测试环境里没有 ffprobe 也没关系"""
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, timeout=timeout)
+        v = float(r.stdout.strip())
+        return v if v > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def load_speeds(cfg=None) -> list:
+    """历史转录速度：[{"ratio": 用时 / 录音时长, "secs", "audio", "backend", "at"}…]，最新的在最后。
+    还没有记录时，从操作日志里的“转录完成”（带用时和时长）补一份"""
+    try:
+        data = json.loads(_speed_path().read_text(encoding="utf-8"))
+        return [x for x in data.get("speeds", []) if isinstance(x.get("ratio"), (int, float))]
+    except (OSError, ValueError):
+        pass
+    out = []
+    if cfg:
+        try:
+            for i in reversed(activity.recent(cfg, 500)):
+                msg = i.get("msg") or ""
+                m = re.match(r"(\d+):(\d\d):(\d\d)", msg)
+                secs = i.get("secs") or 0
+                if i.get("op") == "转录完成" and m and secs > 0 and "引擎 local" in msg:
+                    audio = int(m[1]) * 3600 + int(m[2]) * 60 + int(m[3])
+                    if audio >= MIN_DUR and MIN_RATIO <= secs / audio <= MAX_RATIO:
+                        out.append({"ratio": secs / audio, "secs": secs, "audio": audio, "backend": "local", "at": i.get("ts")})
+        except Exception:   # 日志读不了就用默认值，不影响转录
+            pass
+    return out[-KEEP_SPEEDS:]
+
+
+def record_speed(secs, audio, backend="local") -> None:
+    if not audio or audio < MIN_DUR or not (MIN_RATIO <= secs / audio <= MAX_RATIO):
+        return
+    try:
+        cur = load_speeds(None)[-(KEEP_SPEEDS - 1):]
+        cur.append({"ratio": round(secs / audio, 3), "secs": round(secs, 1), "audio": round(audio, 1),
+                    "backend": backend, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        p = _speed_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + ".tmp")
+        tmp.write_text(json.dumps({"speeds": cur}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        pass
+
+
+def estimate_ratio(cfg=None, backend="local") -> float:
+    """预计“用时 / 录音时长”：同一引擎最近几次的中位数；没有历史就用默认值"""
+    same = [x["ratio"] for x in load_speeds(cfg) if x.get("backend", "local") == backend]
+    return statistics.median(same[-KEEP_SPEEDS:]) if same else DEFAULT_RATIO
 
 
 def _default_run(src, cfg, **kw):
@@ -24,6 +95,7 @@ class JobManager:
         self._worker = None
         self._keep = keep
         self._seq = 0
+        self._holds = 0          # >0 时不开始新的任务（实时录音期间）；正在转的那条不受影响
 
     def submit(self, items: list, backend="", language="", num_speakers=None) -> list:
         """items: library.scan 返回的录音条目。已在排队或进行中的录音会被跳过。返回新建的任务。"""
@@ -35,7 +107,7 @@ class JobManager:
                     continue
                 self._seq += 1
                 job = {"id": self._seq, "rec_id": it["id"], "title": it["title"], "path": it["path"],
-                       "recorded": it.get("recorded"), "status": "queued", "stage": "排队中", "error": None,
+                       "recorded": it.get("recorded"), "duration": it.get("duration"), "status": "queued", "stage": "排队中", "error": None,
                        "transcript_id": None, "backend": backend or None, "language": language or None,
                        "num_speakers": int(num_speakers) if num_speakers else None,
                        "queued_at": time.time(), "started_at": None, "finished_at": None}
@@ -57,9 +129,36 @@ class JobManager:
                 self._worker.start()
         return created
 
-    def snapshot(self) -> list:
+    def hold(self) -> None:
+        """暂停开始新任务（可以多次，每次 hold 要对应一次 release）。已经在转的任务继续转完"""
         with self._lock:
-            return [dict(j) for j in self._jobs]
+            self._holds += 1
+
+    def release(self) -> None:
+        with self._lock:
+            self._holds = max(0, self._holds - 1)
+
+    def held(self) -> bool:
+        with self._lock:
+            return self._holds > 0
+
+    def snapshot(self, cfg=None) -> list:
+        """所有任务。运行中和排队的带 est_secs（预计总用时）；queue_ahead_secs 是排在前面的任务预计还要多久"""
+        with self._lock:
+            jobs = [dict(j) for j in self._jobs]
+        now = time.time()
+        ahead = 0.0
+        for j in jobs:
+            dur = j.get("duration")
+            ratio = estimate_ratio(cfg, j.get("backend") or (cfg or {}).get("backend", "local"))
+            est = round(dur * ratio) if dur else None
+            j["est_secs"], j["ratio"] = est, round(ratio, 2)
+            if j["status"] == "running":
+                ahead += max(0.0, (est or 0) - (now - (j.get("started_at") or now)))
+            elif j["status"] == "queued":
+                j["wait_secs"] = round(ahead) if est else None
+                ahead += est or 0
+        return jobs
 
     def _set(self, job, **kw):
         with self._lock:
@@ -67,8 +166,15 @@ class JobManager:
 
     def _loop(self):
         while True:
+            if self.held():     # 等到放开再取下一条；这期间线程不退出，放开后接着干
+                time.sleep(0.2)
+                continue
             try:
                 job = self._q.get(timeout=5)
+                if self.held():   # 等在 get 里的时候被 hold 了（审查发现）：放回队首，保持顺序，等放开
+                    with self._q.mutex:
+                        self._q.queue.appendleft(job)
+                    continue
             except queue.Empty:
                 with self._lock:
                     if self._q.empty():
@@ -79,10 +185,13 @@ class JobManager:
             cfg = None
             try:
                 cfg = load_config()  # 每条任务重新读配置，设置里改了立即生效
+                if not job.get("duration"):   # 上传的文件没有语音备忘录里的时长：读一下，用来估计要多久
+                    self._set(job, duration=_probe_duration(job["path"]))
                 out = self._run(job["path"], cfg, backend=job["backend"], language=job["language"],
                                 num_speakers=job["num_speakers"], title=job["title"], recorded=job["recorded"],
                                 progress=lambda s, j=job, c=cfg: self._progress(j, c, s))
                 self._set(job, status="done", stage="完成", transcript_id=Path(out).name, finished_at=time.time())
+                record_speed(job["finished_at"] - job["started_at"], job.get("duration"), job.get("backend") or cfg.get("backend", "local"))
                 activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=job["finished_at"] - job["started_at"])
             except Exception as e:
                 traceback.print_exc(file=sys.stderr)

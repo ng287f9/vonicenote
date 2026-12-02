@@ -240,6 +240,35 @@ def cmd_pronounce(cfg, a):
         print(f"  {i['word']}: {i['count']} 次，平均 {i['avg_accuracy']}")
 
 
+def doctor_live(cfg, ok):
+    """实时转录需要的东西：音频设备、swiftc（编译录系统声音的小程序）、mlx-whisper（阶段 2 的实时识别）"""
+    import platform
+    print("—— 实时转录 ——")
+    if platform.system() != "Darwin":
+        print("ℹ️ 不是 macOS，没有实时转录")
+        return
+    from . import live_capture as lc
+    try:
+        devs = lc.list_audio_devices()
+        print(f"音频输入设备：{ok(bool(devs))} {'、'.join(devs) or '没有读到（需要给终端“麦克风”权限？）'}")
+    except lc.CaptureError as e:
+        print(f"音频输入设备：❌ {e}")
+    print(f"swiftc：{ok(shutil.which('swiftc'))}" + ("" if shutil.which("swiftc") else "（运行 xcode-select --install 安装）"))
+    try:
+        path = lc.ensure_syscapture(CONFIG_PATH.parent)
+        print(f"vn-syscapture（录系统声音）：✅ {path}")
+    except lc.CaptureError as e:
+        print(f"vn-syscapture（录系统声音）：❌ {e}")
+    print(f"caffeinate / ffprobe：{ok(shutil.which('caffeinate'))} / {ok(shutil.which('ffprobe'))}")
+    try:
+        __import__("mlx_whisper")
+        print("mlx_whisper（实时识别，阶段 2 用）：✅")
+    except Exception as e:
+        print(f"mlx_whisper（实时识别，阶段 2 用）：❌ {e}（pip install -e '.[live]'）")
+    print(f"实时录音目录：{cfg.get('live_dir')}")
+    print("ℹ️ 系统声音和麦克风的权限算在启动 VoiceNote 的程序（通常是“终端”）头上；DSH / IDE 里直接启动的服务器没有这些权限")
+
+
 def cmd_doctor(cfg, a):
     from .library import LibraryError, find_memo_dir as find_watch_dir
     ok = lambda b: "✅" if b else "❌"
@@ -273,6 +302,7 @@ def cmd_doctor(cfg, a):
             pass
     print(f"语音备忘录文件夹：{d or '未找到'} {ok(readable)}"
           + ("" if readable else "（需要给终端“完全磁盘访问权限”）"))
+    doctor_live(cfg, ok)
     print(f"默认后端：{cfg['backend']}   语言：{cfg['language']}   我的名字：{cfg['self_name']}")
     print(f"输出目录：{cfg['output_dir']}")
     print(f"声纹库：{cfg['db_path']}")

@@ -72,7 +72,8 @@ def _list_dir(d: Path):
         names = list(d.iterdir())
     except PermissionError:
         raise LibraryError("没有权限读取语音备忘录文件夹。请到 系统设置 → 隐私与安全性 → 完全磁盘访问权限，"
-                           "给运行 voicenote 的终端打开权限后重试。") from None
+                           "给启动 VoiceNote 的程序（VoiceNote.app，或从「终端」启动时的「终端」）打开权限，"
+                           "然后重新打开 VoiceNote 再试。") from None
     except FileNotFoundError:
         raise LibraryError(f"录音文件夹不存在：{d}") from None
     files, stubs = [], []

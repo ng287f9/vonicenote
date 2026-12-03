@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import unittest
+from unittest import mock
 
 import helpers as h
 from voicenote import config as C
@@ -334,6 +335,69 @@ class JobsApiTest(h.AppTestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class JobRunnerTest(h.AppTestCase):
+    """转写放在子进程里跑：子进程退出时模型占的内存全部还给系统。
+    （实测在服务器进程里清缓存收不回：清空后仍占 3.6 GB，8 分钟录音后进程一直占 6 GB）"""
+
+    class FakeProc:
+        def __init__(self, lines, code=0):
+            self.stdout = iter(lines)
+            self.code = code
+            self.argv = None
+
+        def wait(self, timeout=None):
+            return self.code
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def run_default(self, proc, **kw):
+        from voicenote import jobs
+        captured = {}
+
+        def popen(argv, **kwargs):
+            captured["argv"] = argv
+            return proc
+
+        progress = kw.pop("progress", None)
+        with mock.patch.object(jobs.subprocess, "Popen", popen):
+            out = jobs._default_run("/x/a.m4a", self.cfg, progress=progress, **kw)
+        return out, captured["argv"]
+
+    def test_progress_and_the_result_come_back_from_the_subprocess(self):
+        seen = []
+        proc = self.FakeProc(['@@progress "转码音频…"\n', "一些噪声\n", '@@progress "✔ 完成"\n', '@@result {"out": "/out/t1"}\n'])
+        out, argv = self.run_default(proc, backend="local", language="zh", title="会议", progress=seen.append)
+        self.assertEqual(out, "/out/t1")
+        self.assertEqual(seen, ["转码音频…", "✔ 完成"])
+        self.assertIn("voicenote.job_runner", argv)
+        opts = json.loads(argv[-1])
+        self.assertEqual(opts["path"], "/x/a.m4a")
+        self.assertEqual((opts["backend"], opts["language"], opts["title"]), ("local", "zh", "会议"))
+        self.assertEqual(opts["config"], str(C.CONFIG_PATH))
+
+    def test_an_error_from_the_subprocess_is_raised_with_its_message(self):
+        proc = self.FakeProc(['@@result {"error": "没有可播放的音频"}\n'])
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_default(proc)
+        self.assertIn("没有可播放的音频", str(ctx.exception))
+
+    def test_a_subprocess_that_dies_without_a_result_says_so_and_shows_the_tail(self):
+        proc = self.FakeProc(["Traceback (most recent call last):\n", "MemoryError\n"], code=1)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_default(proc)
+        self.assertIn("MemoryError", str(ctx.exception))
+
+    def test_a_nonzero_exit_after_a_result_is_still_a_failure(self):
+        proc = self.FakeProc(['@@result {"out": "/out/t1"}\n'], code=3)
+        with self.assertRaises(RuntimeError) as ctx:
+            self.run_default(proc)
+        self.assertIn("3", str(ctx.exception))
 
 
 if __name__ == "__main__":

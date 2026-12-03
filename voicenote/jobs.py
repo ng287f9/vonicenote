@@ -97,9 +97,46 @@ def estimate_ratio(cfg=None, backend="local") -> float:
     return estimate(cfg, backend)[0]
 
 
+RUNNER_PROGRESS = "@@progress "
+RUNNER_RESULT = "@@result "
+
+
+def _consume(lines, progress=None) -> str:
+    """读转写子进程的输出：@@progress 交给回调，@@result 给出结果，其余留作报错时的现场。返回转写稿目录"""
+    out, tail = None, []
+    for raw in lines:
+        line = raw.rstrip("\n")
+        if line.startswith(RUNNER_PROGRESS):
+            if progress:
+                progress(json.loads(line[len(RUNNER_PROGRESS):]))
+        elif line.startswith(RUNNER_RESULT):
+            data = json.loads(line[len(RUNNER_RESULT):])
+            if data.get("error"):
+                raise RuntimeError(data["error"])
+            out = data.get("out")
+        else:
+            tail = (tail + [line])[-20:]
+    if not out:
+        raise RuntimeError("转写子进程没有给出结果" + ("：\n" + "\n".join(tail[-8:]) if tail else ""))
+    return out
+
+
 def _default_run(src, cfg, **kw):
-    from .pipeline import process  # 延迟导入：numpy / 模型只在真正转写时才加载
-    return process(src, cfg, **kw)
+    """在子进程里转写这一条：进程退出时，模型占的内存全部还给系统。
+
+    不这么做的话，转完之后模型一直留在服务器进程里（实测一条 8 分钟的录音之后占 6.2 GB，
+    在同一个进程里清掉模型也只收回 70 MB，内存被原生库攥着）"""
+    progress = kw.pop("progress", None)
+    opts = {"path": str(src), "config": str(_config.CONFIG_PATH), **kw}
+    argv = [sys.executable, "-m", "voicenote.job_runner", json.dumps(opts, ensure_ascii=False)]
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1) as proc:
+        try:
+            out = _consume(proc.stdout, progress)
+        finally:
+            code = proc.wait()
+    if code != 0:
+        raise RuntimeError(f"转写子进程异常退出（退出码 {code}）")
+    return out
 
 
 class JobManager:

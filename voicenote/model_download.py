@@ -8,7 +8,13 @@
     voicenote download-model                     # 默认 large-v3-turbo
     voicenote download-model medium --set        # 下完顺便把配置改成它
     voicenote download-model --endpoint https://hf-mirror.com
+
+断点续传怎么保证不出错：下载时文件先撑到完整大小（好按段随机写），所以**不能**用文件大小判断下到哪了——
+中断后文件“看起来”已经是完整的，其实大部分是零。真正的进度记在旁边的 `<文件>.part.json` 里：
+每一段写完才登记，下次只补没登记的段；没有进度文件的 `.part` 一律不信，重新下。
+全部下完后，如果仓库给出了 SHA-256（LFS 大文件都有），再校验一遍，对不上就删掉重来。
 """
+import hashlib
 import json
 import os
 import threading
@@ -21,6 +27,7 @@ USER_AGENT = "VoiceNote/0.3 (+local download)"
 CHUNK = 4 << 20          # 每段 4 MB
 WORKERS = 16             # 同时开几个连接
 TIMEOUT = 60
+RANGE_TRIES = 3          # 每一段最多试几次（网络抖一下不该让 1.5 GB 的下载整个失败）
 
 # faster-whisper 的模型名 → Hugging Face 上的 CT2 仓库（和 faster_whisper.utils._MODELS 一致）
 REPOS = {
@@ -52,7 +59,7 @@ def _get(url: str, headers=None, timeout=TIMEOUT):
 
 
 def list_files(repo: str, endpoint: str = DEFAULT_ENDPOINT) -> list:
-    """仓库里的文件与大小：[(文件名, 字节数)]。只要转写需要的那些"""
+    """仓库里转写需要的文件：[(文件名, 字节数, sha256)]。sha256 只有 LFS 大文件有，没有就是空串"""
     url = f"{endpoint.rstrip('/')}/api/models/{repo}?blobs=true"
     with _get(url) as r:
         info = json.loads(r.read().decode("utf-8"))
@@ -61,10 +68,11 @@ def list_files(repo: str, endpoint: str = DEFAULT_ENDPOINT) -> list:
         name = s.get("rfilename") or ""
         if not name or not name.endswith(NEEDED) or "/" in name:
             continue
-        size = s.get("size")
+        size, sha = s.get("size"), ""
         if isinstance(s.get("lfs"), dict):
             size = size or s["lfs"].get("size")
-        out.append((name, int(size or 0)))
+            sha = str(s["lfs"].get("sha256") or "")
+        out.append((name, int(size or 0), sha))
     out.sort()
     return out
 
@@ -73,26 +81,67 @@ def file_url(repo: str, name: str, endpoint: str = DEFAULT_ENDPOINT) -> str:
     return f"{endpoint.rstrip('/')}/{repo}/resolve/main/{urllib.parse.quote(name)}"
 
 
-def _download_range(url: str, path: Path, start: int, end: int, errors: list):
-    """下载 [start, end] 这一段，写进 path 的对应位置（写失败就记下原因，别炸掉别的段）"""
+# ---------------------------------------------------------------- 进度记录
+def _progress_path(part: Path) -> Path:
+    return part.with_name(part.name + ".json")
+
+
+def _load_progress(part: Path, size: int) -> set:
+    """上次已经完整写完的段的序号。进度文件缺失、损坏或和这次的参数对不上，就当作什么都没下"""
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end}"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-            with open(path, "r+b") as f:
-                f.seek(start)
-                left = end - start + 1
-                while left > 0:
-                    block = r.read(min(1 << 20, left))
-                    if not block:
-                        raise IOError("连接提前断开")
-                    f.write(block)
-                    left -= len(block)
-    except Exception as e:      # noqa: BLE001  记录后由上层决定要不要重试
-        errors.append(f"{start}-{end}: {type(e).__name__}: {e}")
+        data = json.loads(_progress_path(part).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict) or data.get("size") != size or data.get("chunk") != CHUNK:
+        return set()
+    total = (size + CHUNK - 1) // CHUNK
+    return {int(i) for i in data.get("done") or [] if isinstance(i, int) and 0 <= i < total}
 
 
-def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progress=print) -> Path:
-    """把 url 下到 dest。已有部分内容就接着下（断点续传）；下完校验大小。"""
+def _save_progress(part: Path, size: int, done: set) -> None:
+    p = _progress_path(part)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps({"size": size, "chunk": CHUNK, "done": sorted(done)}), encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(8 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ---------------------------------------------------------------- 下载
+def _download_range(url: str, path: Path, start: int, end: int, errors: list):
+    """下载 [start, end] 这一段，写进 path 的对应位置。失败（重试 RANGE_TRIES 次后）记进 errors，不炸掉别的段"""
+    last = None
+    for _ in range(RANGE_TRIES):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end}"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                if start > 0 and getattr(r, "status", 206) != 206:
+                    # 服务器不认 Range、回了整个文件：照写会把头部内容写到 start 的位置，整份模型就坏了
+                    raise IOError(f"服务器不支持分段下载（HTTP {r.status}）")
+                with open(path, "r+b") as f:
+                    f.seek(start)
+                    left = end - start + 1
+                    while left > 0:
+                        block = r.read(min(1 << 20, left))
+                        if not block:
+                            raise IOError("连接提前断开")
+                        f.write(block)
+                        left -= len(block)
+                    f.flush()
+            return
+        except Exception as e:      # noqa: BLE001  记录后重试
+            last = e
+    errors.append(f"{start}-{end}: {type(last).__name__}: {last}")
+
+
+def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progress=print, sha256: str = "") -> Path:
+    """把 url 下到 dest。可断点续传；下完校验大小（和 sha256，如果给了）。"""
     say = progress or (lambda *a, **k: None)
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -100,7 +149,7 @@ def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progr
     if dest.exists() and size and dest.stat().st_size == size:
         say(f"  已有：{dest.name}")
         return dest
-    if not size:
+    if not size:                    # 不知道大小（小文件）：整个读下来，不分段
         with _get(url) as r, open(part, "wb") as f:
             while True:
                 block = r.read(1 << 20)
@@ -111,47 +160,53 @@ def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progr
         say(f"  ✔ {dest.name}")
         return dest
 
-    # 按已有的 .part 大小决定从哪继续
-    done = part.stat().st_size if part.exists() else 0
-    if done > size:
-        done = 0
-        part.unlink(missing_ok=True)
-    with open(part, "ab") as f:      # 先让文件有需要的长度（后面按段随机写）
-        f.truncate(size)
+    done = _load_progress(part, size)
+    if not part.exists() or part.stat().st_size != size:
+        done = set()                # 进度文件在、但 .part 不对：进度作废
+        with open(part, "wb") as f:  # 先撑到完整大小，后面按段随机写
+            f.truncate(size)
+    if not done:
+        _save_progress(part, size, done)
 
-    spans = [(s, min(s + CHUNK - 1, size - 1)) for s in range(0, size, CHUNK)]
-    todo = [(s, e) for s, e in spans if e >= done]
-    if todo and todo[0][0] < done:      # 第一段从断点接着下，不重复下已经有的部分
-        todo[0] = (done, todo[0][1])
-    if not todo:
-        part.replace(dest)
-        return dest
-    errors, threads = [], []
+    spans = [(i, i * CHUNK, min((i + 1) * CHUNK - 1, size - 1)) for i in range((size + CHUNK - 1) // CHUNK)]
+    todo = [s for s in spans if s[0] not in done]
+    if done and todo:
+        say(f"  接着下：{dest.name}（已有 {len(done)}/{len(spans)} 段）")
+    errors = []
     lock = threading.Lock()
-    counter = {"done": size - (todo[0][0] if todo else size)}
 
-    def worker(spans_left):
+    def worker():
         while True:
             with lock:
-                if not spans_left or errors:
+                if not todo or errors:
                     return
-                s, e = spans_left.pop(0)
+                idx, s, e = todo.pop(0)
             _download_range(url, part, s, e, errors)
             with lock:
-                counter["done"] += e - s + 1
+                if not errors:
+                    done.add(idx)       # 这一段完整写完才登记
+                    _save_progress(part, size, done)
 
-    queue_ = list(todo)
-    for _ in range(max(1, min(workers, len(queue_)))):
-        t = threading.Thread(target=worker, args=(queue_,), daemon=True)
-        threads.append(t)
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(workers, len(todo) or 1)))]
+    for t in threads:
         t.start()
     for t in threads:
         t.join()
     if errors:
-        raise IOError(f"{dest.name} 有 {len(errors)} 段没下成功（可以再运行一次接着下）：{errors[0]}")
+        raise IOError(f"{dest.name} 有段没下成功（再运行一次会接着下，已完成的段不会重下）：{errors[0]}")
+    if len(done) != len(spans):
+        raise IOError(f"{dest.name} 还有 {len(spans) - len(done)} 段没下完")
     if part.stat().st_size != size:
         raise IOError(f"{dest.name} 大小不对：{part.stat().st_size} != {size}")
+    if sha256:
+        say(f"  校验 {dest.name} …")
+        got = _sha256(part)
+        if got != sha256:
+            part.unlink(missing_ok=True)            # 内容不对：丢掉，下次从头来，不留一个坏文件
+            _progress_path(part).unlink(missing_ok=True)
+            raise IOError(f"{dest.name} 校验失败（SHA-256 {got[:12]}… ≠ {sha256[:12]}…），已删除，请重新下载")
     part.replace(dest)
+    _progress_path(part).unlink(missing_ok=True)
     say(f"  ✔ {dest.name}（{size / 1048576:.0f} MB）")
     return dest
 
@@ -169,10 +224,11 @@ def download_repo(model: str, dest_dir=None, workers: int = WORKERS, endpoint: s
     files = list_files(repo, endpoint)
     if not files:
         raise RuntimeError(f"{repo} 里没有找到模型文件（检查模型名，或在 {endpoint} 上能否访问）")
-    total = sum(size for _, size in files)
+    total = sum(size for _, size, _ in files)
     progress(f"共 {len(files)} 个文件，{total / 1048576:.0f} MB")
-    for name, size in files:
-        download_file(file_url(repo, name, endpoint), target / name, size, workers=workers, progress=progress)
+    for name, size, sha in files:
+        download_file(file_url(repo, name, endpoint), target / name, size, workers=workers, progress=progress,
+                      sha256=sha)
     return target
 
 

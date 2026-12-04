@@ -43,28 +43,61 @@ class Embedder:
         except TypeError:   # 老版本没有 batch_size：结果一样，只是慢一点
             self.inf = Inference(model, window="whole", device=device)
         self.model_name = name
+        self.dim = None          # 单段声纹的维度；第一次提取时记下，批量结果必须和它一致
+        self.batch_ok = True     # 批量结果和逐段对不上一次，就再也不用批量
 
     def embed(self, samples: np.ndarray) -> np.ndarray:
         wav = self.torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32))[None]
         v = np.asarray(self.inf({"waveform": wav, "sample_rate": SR}), dtype=np.float32).reshape(-1)
-        return _norm(v)
+        v = _norm(v)
+        if self.dim is None:
+            self.dim = int(v.shape[0])
+        return v
+
+    def _embed_batch(self, chunks: list):
+        """一次前向算 N 段等长音频。返回 N 个声纹；任何一点对不上就返回 None（调用方退回逐段）。
+
+        注意形状：`Inference.__call__` 的输入是**一个**音频（通道 × 时间），N 段叠成 (N, T) 会被它当成
+        N 个声道、混成一条，只给出**一个**声纹——再硬改形状，就得到维度错误的“声纹”（N 能整除 256 时
+        不报错，悄悄存进库里）。批量必须走 `infer`，输入 (N, 1, T)，输出 (N, 维度)。"""
+        wav = self.torch.from_numpy(np.stack(chunks).astype(np.float32))[:, None, :]
+        try:     # __call__ 每次都会做这一步（固定随机性、关 TF32）；批量也保持一致，结果才和逐段可比
+            from pyannote.audio.utils.reproducibility import fix_reproducibility
+            fix_reproducibility(self.torch.device(self.device))
+        except Exception:
+            pass
+        arr = np.asarray(self.inf.infer(wav), dtype=np.float32)
+        if self.dim is None:
+            self.embed(chunks[0])
+        if arr.ndim != 2 or arr.shape != (len(chunks), self.dim) or not np.all(np.isfinite(arr)):
+            return None
+        return [_norm(v) for v in arr]
 
     def embed_many(self, chunks: list) -> list:
-        """一次算多段。pyannote 的 Inference 支持成批输入时走批量前向，不支持就退回逐段。"""
+        """一次算多段（GPU 上更快）。批量结果不可信时一律退回逐段，宁可慢，不能错。"""
         chunks = [c for c in chunks if len(c)]
         if not chunks:
             return []
-        if self.device.startswith("cuda") and len(chunks) > 1:
+        lengths = {len(c) for c in chunks}
+        if self.device.startswith("cuda") and self.batch_ok and len(chunks) > 1 and len(lengths) == 1:
             try:
-                lens = [len(c) for c in chunks]
-                if max(lens) == min(lens):      # 批处理要求等长，长度差太多就逐段算
-                    wav = self.torch.from_numpy(np.stack(chunks).astype(np.float32))
-                    out = self.inf({"waveform": wav, "sample_rate": SR})
-                    arr = np.asarray(out, dtype=np.float32).reshape(len(chunks), -1)
-                    return [_norm(v) for v in arr]
-            except Exception:   # 批量失败不影响结果，逐段来
+                out = self._embed_batch(chunks)
+                if out is not None and self._first_batch_matches_single(chunks[0], out[0]):
+                    return out
+            except Exception:   # 批量失败（显存不够等）不影响结果，逐段来
                 pass
         return [self.embed(c) for c in chunks]
+
+    def _first_batch_matches_single(self, chunk, batched_vec) -> bool:
+        """第一次用批量时，拿第一段和逐段算出来的比一下；对不上就关掉批量。之后不再重复检查（省时间）"""
+        if getattr(self, "_batch_checked", False):
+            return True
+        single = self.embed(chunk)
+        same = float(np.dot(single, batched_vec)) > 0.98
+        self._batch_checked = True
+        if not same:
+            self.batch_ok = False
+        return same
 
 
 

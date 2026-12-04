@@ -84,10 +84,23 @@ def record_speed(secs, audio, backend="local", device="cpu") -> None:
 
 
 def _device_of(cfg, backend):
-    """这条任务用什么设备算。只有本地转录受 device 影响（说话人分离、声纹）；云端引擎和设备无关"""
+    """这条任务用什么设备算。只有本地转录受 device 影响（Whisper、说话人分离、声纹）；云端引擎和设备无关。
+
+    配置是 auto 时要落到具体设备（cuda / mps / cpu），否则和转写稿里记下的实际设备永远对不上，
+    “同设备的历史速度”一条也找不到，预计用时永远是粗估。具体设备由探测过的缓存给出（不 import torch）"""
     if backend != "local":
         return "-"
-    return str((cfg or {}).get("device") or "auto")
+    want = str((cfg or {}).get("device") or "auto").strip().lower()
+    if want in ("cpu", "mps"):
+        return want
+    try:
+        from . import hardware
+        cached = hardware.cached(cfg)
+        if cached.get("probed") and cached.get("device") in ("cuda", "mps", "cpu"):
+            return cached["device"]
+    except Exception:
+        pass
+    return want
 
 
 def _actual_device(out) -> str:

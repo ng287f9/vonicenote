@@ -53,6 +53,36 @@ class ProofreadLabelTest(unittest.TestCase):
         self.assertEqual(proofread._strip_label("就是TC这边", "S1"), "就是TC这边")     # 没有标签就不动
         self.assertEqual(proofread._strip_label("S10: 不是标签", "S1"), "S10: 不是标签")  # 不能误伤 S10
 
+    def test_a_spoken_name_is_not_a_label(self):
+        """原来的缺陷：把空格也当分隔符，说话人叫 Alice、句子是 “Alice sent …” 时，真正说出口的名字被删掉"""
+        from voicenote import proofread
+        self.assertEqual(proofread._strip_label("Alice sent the draft on Tuesday.", "Alice"),
+                         "Alice sent the draft on Tuesday.")
+        self.assertEqual(proofread._strip_label("周瑜 说了这件事", "周瑜"), "周瑜 说了这件事")
+        self.assertEqual(proofread._strip_label("Alice - the manager said so", "Alice"),
+                         "Alice - the manager said so")
+
+    def test_label_that_the_sentence_itself_starts_with_is_kept(self):
+        from voicenote import proofread
+        self.assertEqual(proofread._strip_label("Alice: ok then.", "Alice", original="Alice: ok thn."), "Alice: ok then.")
+        # 原句没有这个前缀、模型加上去的，才去掉
+        self.assertEqual(proofread._strip_label("Alice: ok then.", "Alice", original="ok thn."), "ok then.")
+
+    def test_end_to_end_through_run(self):
+        from unittest import mock
+        from voicenote import proofread
+        utts = [{"id": 12, "speaker": "S1", "start": 0, "end": 5, "text": "Alice sent teh spreadsheet to Finance."},
+                {"id": 13, "speaker": "S1", "start": 5, "end": 9, "text": "就是踢西这边需要完成"}]
+        reply = {"fixes": [{"id": 12, "text": "Alice sent the spreadsheet to Finance.", "reason": "typo"},
+                           {"id": 13, "text": "S1: 就是TC这边需要完成", "reason": "term"}]}
+        with mock.patch.object(proofread.learning, "proofread_context", return_value={"terms": ["TC"]}), \
+                mock.patch.object(proofread.llm, "check_configured"), \
+                mock.patch.object(proofread.llm, "complete_json", return_value=reply):
+            fixes = proofread.run({}, utts, name_of=lambda u: "Alice" if u["id"] == 12 else "S1")
+        after = {f["id"]: f["after"] for f in fixes}
+        self.assertEqual(after[12], "Alice sent the spreadsheet to Finance.")   # 名字还在
+        self.assertEqual(after[13], "就是TC这边需要完成")                          # 抄回来的标签去掉了
+
 
 class HardwareChoiceTest(unittest.TestCase):
     def test_explicit_devices(self):
@@ -68,6 +98,22 @@ class HardwareChoiceTest(unittest.TestCase):
         self.assertEqual(hardware.whisper_compute_type({}, "cpu"), "int8")
         self.assertEqual(hardware.whisper_compute_type({"whisper_compute_type": "int8_float16"}, "cuda"),
                          "int8_float16")   # 写死就用写死的
+
+    def test_whisper_never_gets_mps(self):
+        """CTranslate2 只认 cpu / cuda。macOS 上 device=auto 解析成 mps 是给 PyTorch 的，传给 Whisper 会直接报错"""
+        from unittest import mock
+        with mock.patch.object(hardware, "resolve_device", return_value="mps"):
+            self.assertEqual(hardware.whisper_device({}), "cpu")
+            self.assertEqual(hardware.whisper_compute_type({}), "int8")          # 在 CPU 上算，就按 CPU 的精度
+            d = hardware.describe({})
+            self.assertEqual((d["device"], d["whisper_device"], d["compute_type"]), ("mps", "cpu", "int8"))
+            self.assertIn("转写用 CPU", hardware.summary({}))
+            self.assertIn("Apple GPU", hardware.summary({}))
+        with mock.patch.object(hardware, "resolve_device", return_value="cuda"):
+            self.assertEqual(hardware.whisper_device({}), "cuda")
+            self.assertEqual(hardware.whisper_compute_type({}), "float16")
+        with mock.patch.object(hardware, "resolve_device", return_value="cpu"):
+            self.assertEqual(hardware.whisper_device({}), "cpu")
 
     def test_batch_size(self):
         self.assertEqual(hardware.whisper_batch_size({}, "cpu"), 0)    # 默认不用批处理

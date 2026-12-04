@@ -24,6 +24,24 @@ def get_embedder(cfg):
     return _EMBEDDER[key]
 
 
+def recorded_device(cfg, backend: str, run_info: dict) -> str:
+    """写进转写稿的设备：**实际**用的，不是配置里想用的。
+
+    显卡转写失败退回 CPU 时记 cpu；云端引擎不在本机算，记 "-"。任务耗时历史（预计用时）按它分类，
+    记成请求的设备，一次降级就会把“显卡很快”的历史搅乱。"""
+    if backend != "local":
+        return "-"
+    return "cpu" if (run_info or {}).get("fell_back") else hardware.resolve_device(cfg)
+
+
+def report_run_info(run_info: dict, progress) -> None:
+    """转写时发生了降级就说出来。消息以“⚠”开头：界面的日志里会记成报错，用户才不会只看到“变慢了”或“没分人”"""
+    if run_info.get("fell_back"):
+        progress(f"⚠ 显卡转写没用上，这条改用 CPU（会慢很多）：{run_info['fell_back']}")
+    if run_info.get("diarization") == "unavailable":
+        progress(f"⚠ 说话人分离没用上，这条不区分说话人（文字照常转写）：{run_info.get('diarization_error', '')}")
+
+
 def out_dir_for(src: Path, cfg) -> Path:
     """同一个录音文件永远对应同一个目录（和修改时间无关），重新转写不会产生重复记录"""
     rid = rec_id_for(src)
@@ -214,9 +232,11 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         wav = load_wav(wav_path)
 
         progress(f"转写并区分说话人（{backend}）…")
+        run_info = {}           # 本地转写会写进来：实际用了什么设备、有没有降级（见 backends.transcribe_local）
         if backend == "local":
             utts, lang = transcribe_local(wav_path, wav, cfg, language, num_speakers, min_speakers, max_speakers,
-                                          initial_prompt=learning.initial_prompt(cfg) or None)
+                                          initial_prompt=learning.initial_prompt(cfg) or None, run_info=run_info)
+            report_run_info(run_info, progress)
         elif backend == "assemblyai":
             utts, lang = transcribe_assemblyai(src, cfg, language, num_speakers)
         elif backend == "deepgram":
@@ -256,7 +276,8 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         data = {
             "title": title or src.stem, "source": str(src), "rec_id": rec_id_for(src),
             "backend": backend, "language": lang, "languages": T.detect_languages(utts), "recorded": recorded, "rev": 0,
-            "device": hardware.resolve_device(cfg),
+            "device": recorded_device(cfg, backend, run_info),
+            "whisper_device": run_info.get("device", "-"),
             "duration": round(len(wav) / SR, 2), "created": datetime.datetime.now().isoformat(timespec="seconds"),
             "embedding_model": cfg["embedding_model"], "utterances": utts,
             "speakers": {s: {} for s in dict.fromkeys(u["speaker"] for u in utts)},

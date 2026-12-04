@@ -3,7 +3,7 @@
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const enc = encodeURIComponent;
-const PALETTE = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#d97706", "#0891b2", "#db2777", "#65a30d", "#7c3aed", "#ea580c"];
+const PALETTE = ["var(--spk-1)", "var(--spk-2)", "var(--spk-3)", "var(--spk-4)", "var(--spk-5)", "var(--spk-6)", "var(--spk-7)", "var(--spk-8)", "var(--spk-9)", "var(--spk-10)"];
 
 function el(tag, props, ...kids) {
   const e = document.createElement(tag);

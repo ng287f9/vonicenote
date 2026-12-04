@@ -241,3 +241,49 @@ class InstallerStaticTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# ---------------------------------------------------------------- 打包成 exe 后的子进程入口
+class FrozenLaunchTest(unittest.TestCase):
+    """冻结后 `sys.executable` 是 exe 自己，`-m voicenote.job_runner` 不再成立，必须换成内部开关"""
+
+    def test_unfrozen_uses_module_flag(self):
+        from voicenote import frozen
+        with mock.patch.object(frozen.sys, "frozen", False, create=True):
+            argv = frozen.module_argv("job_runner", "{}")
+        self.assertEqual(argv[1:], ["-m", "voicenote.job_runner", "{}"])
+
+    def test_frozen_reinvokes_the_exe_with_an_internal_flag(self):
+        from voicenote import frozen
+        with mock.patch.object(frozen.sys, "frozen", True, create=True):
+            argv = frozen.module_argv("hardware_probe")
+        self.assertEqual(argv[0], frozen.sys.executable)
+        self.assertEqual(argv[1:], ["--voicenote-internal=hardware_probe"])
+
+    def test_dispatch_ignores_ordinary_command_lines(self):
+        from voicenote import frozen
+        self.assertFalse(frozen.dispatch_internal([]))
+        self.assertFalse(frozen.dispatch_internal(["doctor"]))
+        self.assertFalse(frozen.dispatch_internal(["gui", "--port", "8799"]))
+
+    def test_dispatch_refuses_unknown_modules(self):
+        from voicenote import frozen
+        with self.assertRaises(SystemExit) as ctx:
+            frozen.dispatch_internal(["--voicenote-internal=os;rm"])
+        self.assertIn("未知", str(ctx.exception))
+
+# ---------------------------------------------------------------- 打包配置
+class PackagingSpecTest(unittest.TestCase):
+    SPEC = ROOT / "packaging" / "voicenote.spec"
+
+    def test_bundles_frontend_and_whisper_assets(self):
+        """静态文件、faster_whisper 的 VAD 模型（silero_vad_v6.onnx）漏了，打出来的 exe 一用就失败"""
+        text = self.SPEC.read_text(encoding="utf-8")
+        self.assertIn("voicenote/static", text)
+        self.assertIn('collect_data_files("faster_whisper")', text)
+        self.assertIn("nvidia", text)          # cuBLAS / cuDNN 的 DLL
+        self.assertIn(".runtime", text)        # ffmpeg
+
+    def test_launcher_dispatches_internal_subprocesses(self):
+        text = (ROOT / "packaging" / "launcher.py").read_text(encoding="utf-8")
+        self.assertIn("dispatch_internal", text)
+        self.assertIn("freeze_support", text)

@@ -69,7 +69,7 @@ PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir",
 def load_config() -> dict:
     cfg = dict(DEFAULTS)
     if CONFIG_PATH.exists():
-        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
     for key, env in ENV_KEYS.items():
         if os.environ.get(env):
             cfg[key] = os.environ[env]
@@ -91,7 +91,7 @@ def save_config(updates: dict) -> None:
     with file_lock(CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")):   # 读—改—写期间，别的进程不能同时改
         current = {}
         if CONFIG_PATH.exists():
-            current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            current = json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig"))
         current.update(updates)
         with tempfile.NamedTemporaryFile(dir=CONFIG_PATH.parent, prefix=CONFIG_PATH.name + ".", suffix=".tmp",
                                          delete=False) as f:

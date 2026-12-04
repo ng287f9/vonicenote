@@ -98,6 +98,8 @@ Windows 使用文件 ACL，只授权当前账户、SYSTEM 和本机管理员组�
 
 ## 使用流程
 
+界面按 macOS 的习惯做：左边是录音列表（可折叠的「待转录 / 已转录」两段），右边是转写校对区，内容优先、控件克制。亮色和暗色跟随系统外观（`prefers-color-scheme`），没有应用内的明暗开关；键盘 Tab 走到哪里都有清晰的焦点框；系统打开「减少动态效果 / 增强对比度」时，动画和描边会跟着调整。侧栏和顶部的工具条用了半透明材质，正文区始终是不透明的——模糊只留给功能层，不压内容。
+
 1. 点 **同步 iCloud 新录音**：列出所有录音，上次同步之后出现的标「新」；没下载到本机的 iCloud 录音会请求下载。也可以点「上传音频文件」。
    （Windows 上没有语音备忘录，这个按钮显示为 **刷新录音列表**，重新扫描「上传的音频」和设置里指定的录音文件夹。）
 2. 勾选要转录的录音（可选：语言、说话人数），点 **转录所选**，侧栏显示进度。一次转一条，其余排队。
@@ -200,6 +202,22 @@ powershell -ExecutionPolicy Bypass -File .\install-windows.ps1   # Windows
 - **术语**：你改出来的词，以及文字里新出现的英文缩写（2–7 位、基本全大写）；记录它们曾被听成什么样。也可以在「学习」里直接添加术语，比如先把 DSG、DSW、TC 都录进去。
 - **词条**（错 → 对）：只改了一个词时，会连同相邻一个词一起记（`Cloud Code → Claude Code`），避免把普通词全局替换；`the → a` 这类依赖上下文的改动不学；你把自动修正的结果又改回去，那条词条自动停用。所有词条在「学习」里可以查看、关闭、删除、手动添加。
 - **说话人**：改名时该说话人的声纹存入声纹库，下次自动识别；`voicenote calibrate` 根据已标记的数据调识别阈值。
+
+## 打包成 exe（Windows，文件夹版）
+
+不想装 Python 的人可以直接用打包好的程序：一个 `VoiceNote.exe` 加它旁边的依赖目录（PyInstaller 的文件夹版，启动比单文件快，也方便看日志）。
+
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller packaging\voicenote.spec --noconfirm
+.\dist\VoiceNote\VoiceNote.exe                  # 打开界面（等价于 voicenote gui）
+.\dist\VoiceNote\VoiceNote.exe doctor           # 检查环境
+.\dist\VoiceNote\VoiceNote.exe migrate "D:\从Mac拷来的\VoiceNotes" --dry-run
+```
+
+- 打包版仍然读 `~/.voicenote/config.json`，数据目录、模型、ffmpeg 都和源码版共用，不需要重新导入。
+- 转写和硬件探测是子进程：冻结后 `python -m` 不再成立，改用 `VoiceNote.exe --voicenote-internal=job_runner|hardware_probe` 再启自己（见 `voicenote/frozen.py`）。
+- 打包的是命令行程序（会带一个控制台窗口），`doctor`、`migrate` 这些子命令才有输出可看。
+- 文件比较大（torch + CUDA 运行时 + 模型依赖都在里面）；模型和 ffmpeg 不进包，仍按原来的位置读取。
 
 ## 命令行（可选）
 

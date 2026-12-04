@@ -13,6 +13,7 @@ from pathlib import Path
 
 from . import activity
 from . import config as _config
+from . import frozen
 from .config import load_config
 
 DEFAULT_RATIO = 2.0     # 还没有历史时的假设：转录用时 ≈ 录音时长的 2 倍（本机 CPU 实测约 2.3 倍）
@@ -164,7 +165,7 @@ def _default_run(src, cfg, **kw):
 
     progress = kw.pop("progress", None)
     opts = {"path": str(src), "config": str(_config.CONFIG_PATH), **kw}
-    argv = [sys.executable, "-m", "voicenote.job_runner", json.dumps(opts, ensure_ascii=False)]
+    argv = frozen.module_argv("job_runner", json.dumps(opts, ensure_ascii=False))
     with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                           encoding="utf-8", errors="replace", bufsize=1, env=child_env()) as proc:
         try:

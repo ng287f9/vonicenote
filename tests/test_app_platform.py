@@ -264,8 +264,23 @@ class MigrateTest(h.AppTestCase):
         new_dir = self.tmp / "out" / f"2026-11-30_1200_会议_{self.OLD_RID}"
         self.assertTrue(new_dir.is_dir())                 # 编号没变（靠播放副本回听）
         self.assertEqual(rep["audio_linked"], 0)
-        self.assertTrue(any("原录音不在新位置" in w for w in rep["warnings"]))
+        self.assertTrue(any("用播放副本回听" in w for w in rep["warnings"]))
         self.assertEqual(T.load(new_dir)["source"], f"{self.MAC_ROOT}/uploads/会议.m4a")
+
+    def test_without_any_audio_says_playback_will_not_work(self):
+        mac = self.mac_tree(with_audio=False)
+        (mac / "transcripts" / f"2026-11-30_1200_会议_{self.OLD_RID}" / "audio.m4a").unlink()
+        rep = migrate.migrate(self.cfg, mac, progress=None)
+        self.assertTrue(any("重新识别声纹" in w and "用不了" in w for w in rep["warnings"]), rep["warnings"])
+        self.assertIn(f"2026-11-30_1200_会议_{self.OLD_RID}", rep.get("no_audio") or [])
+
+    def test_learning_lock_file_is_not_copied(self):
+        mac = self.mac_tree()
+        (mac / "learning" / ".lock").write_bytes(b"")
+        migrate.migrate(self.cfg, mac, audio_maps=[(f"{self.MAC_ROOT}/uploads", str(self.tmp / "up"))],
+                        progress=None)
+        self.assertFalse((Path(self.cfg["learning_dir"]) / ".lock").exists())
+        self.assertTrue((Path(self.cfg["learning_dir"]) / "corrections.jsonl").exists())
 
     def test_existing_transcript_is_not_overwritten(self):
         mac = self.mac_tree()

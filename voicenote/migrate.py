@@ -99,8 +99,13 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
             report["audio_linked"] += 1
         else:                      # 原录音没搬过来：沿用旧编号，靠播放副本也能回听
             new_rid = old_rid
-            if old_source:
-                report["warnings"].append(f"{d.name}：原录音不在新位置（{old_source}），沿用旧编号，靠播放副本回听")
+            has_copy = (d / "audio.m4a").is_file()
+            if old_source and has_copy:
+                report["warnings"].append(f"{d.name}：原录音不在新位置（{old_source}），用播放副本回听")
+            elif old_source:
+                report["warnings"].append(
+                    f"{d.name}：原录音和播放副本都没有——文字、摘要能看，但回听和「重新识别声纹」用不了")
+                report.setdefault("no_audio", []).append(d.name)
         new_name = _rename_dir(d.name, old_rid, new_rid)
         if new_name != d.name:
             report["renamed"] += 1
@@ -195,8 +200,8 @@ def _migrate_learning(src: Path, dst: Path, name_map: dict, report: dict, say) -
         return
     dst.mkdir(parents=True, exist_ok=True)
     for p in sorted(src.iterdir()):
-        if not p.is_file():
-            continue
+        if not p.is_file() or p.name == ".lock" or p.suffix == ".lock":
+            continue                      # 锁文件是那台机器上运行时留下的，搬过来没意义
         target = dst / p.name
         if target.exists():
             report["warnings"].append(f"学习记录里已有 {p.name}，保留本机的，跳过")

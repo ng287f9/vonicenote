@@ -107,6 +107,8 @@ def import_pyannote():
     if not _TORCHCODEC_WARNING_OFF:
         # pyannote 这条警告的文字以换行开头，所以正则前面要允许空白
         warnings.filterwarnings("ignore", message=r"\s*torchcodec is not installed correctly")
+        # pyannote 会自己把 TF32 关掉（为可复现性）；这一条只是通知，不是问题
+        warnings.filterwarnings("ignore", message=r"\s*TensorFloat-32 \(TF32\) has been disabled")
         _TORCHCODEC_WARNING_OFF = True
     import pyannote.audio
     return pyannote.audio

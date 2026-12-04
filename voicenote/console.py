@@ -25,6 +25,8 @@ def setup_stdio() -> None:
             pass
     # 子进程继承：命令行与网页界面都会用到
     os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    # Windows 上没法给 HF 缓存建符号链接：huggingface_hub 每次都警告一遍，纯噪声
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 
 def child_env(base=None) -> dict:

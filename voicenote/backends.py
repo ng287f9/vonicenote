@@ -138,10 +138,13 @@ def _single_speaker(wav: np.ndarray) -> list:
     return [(0.0, len(wav) / SR, "SPEAKER_00")]
 
 
-def diarize(wav: np.ndarray, cfg, num_speakers=None, min_speakers=None, max_speakers=None):
+def diarize(wav: np.ndarray, cfg, num_speakers=None, min_speakers=None, max_speakers=None, info=None):
     """说话人分离。auto（默认）下模型不可用（没 token、条款没接受、断网）就退化为不区分，
-    让转写照常出结果；配置成 on 时失败就报错，配置成 off 时不做分离。"""
+    让转写照常出结果；配置成 on 时失败就报错，配置成 off 时不做分离。
+    info（dict，可选）收到这次实际发生了什么：diarization = ok / off / unavailable，不可用时附 diarization_error"""
+    info = info if info is not None else {}
     if not hardware.diarization_enabled(cfg):
+        info["diarization"] = "off"
         return _single_speaker(wav)
     mode = str((cfg or {}).get("diarization") or "auto").strip().lower()
     try:
@@ -151,7 +154,9 @@ def diarize(wav: np.ndarray, cfg, num_speakers=None, min_speakers=None, max_spea
             raise
         print(f"  ⚠ {e}")
         print("  ⚠ 说话人分离不可用，这次不区分说话人（文字照常转写；配好 hf_token 后重新转写即可）")
+        info["diarization"], info["diarization_error"] = "unavailable", str(e)
         return _single_speaker(wav)
+    info["diarization"] = "ok"
     import torch
 
     kw = {}
@@ -229,10 +234,15 @@ def _decode(engine, wav_path, kw, multilingual):
 
 
 def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
-                     num_speakers=None, min_speakers=None, max_speakers=None, initial_prompt=None):
-    device = hardware.resolve_device(cfg)
+                     num_speakers=None, min_speakers=None, max_speakers=None, initial_prompt=None, run_info=None):
+    """run_info（dict，可选）收到这次**实际**发生了什么，而不是配置里想要什么：
+    device = Whisper 真正用的设备（GPU 失败退回 CPU 后是 cpu）、fell_back = 退回的原因、
+    diarization = ok / off / unavailable。流水线据此写进转写稿，并把降级告诉用户。"""
+    run_info = run_info if run_info is not None else {}
+    device = hardware.whisper_device(cfg)           # CTranslate2 只认 cpu / cuda；mps 是 PyTorch 的设备，不能传给它
     compute_type = hardware.whisper_compute_type(cfg, device)
     batch_size = hardware.whisper_batch_size(cfg, device)
+    run_info["device"] = device
     print(f"  · 本地转写（{cfg['whisper_model']}，{hardware.summary(cfg)}）…")
 
     kw = dict(language=None if language == "auto" else language, word_timestamps=True,
@@ -259,10 +269,11 @@ def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
             raise
         # GPU 不可用（缺 cuDNN / cuBLAS、显存被占、驱动不匹配）：退回 CPU 也要把这条录完
         print(f"  ⚠ GPU 转写不可用（{type(e).__name__}: {e}），改用 CPU")
+        run_info["device"], run_info["fell_back"] = "cpu", f"{type(e).__name__}: {e}"
         model, _ = _load_whisper(cfg, "cpu", "int8")
         segments, info = _decode(model, wav_path, kw, multilingual)
 
     words = [(w.start, w.end, w.word) for s in segments for w in (s.words or [])]
     print("  · 本地说话人分离（pyannote）…")
-    turns = diarize(wav, cfg, num_speakers, min_speakers, max_speakers)
+    turns = diarize(wav, cfg, num_speakers, min_speakers, max_speakers, info=run_info)
     return assign_words(words, turns), info.language

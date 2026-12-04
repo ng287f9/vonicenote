@@ -281,7 +281,8 @@ def cmd_doctor(cfg, a):
         print(f"      设备 {info['device']}｜精度 {info['compute_type']}｜批 {info['batch_size']}｜"
               f"CPU 线程 {info['cpu_threads']}｜说话人分离 {'开' if info['diarization'] else '关'}")
         if info["device"] == "cuda":
-            print("      提示：GPU 上一小时录音通常只要一分钟左右；显存报错就把「批处理大小」保持 0，或换小一点的模型")
+            print("      提示：实测一份 50 分钟的 9 人会议，从音频到转写稿约 3.4 分钟（含说话人分离）；"
+                  "显存报错就把「批处理大小」保持 0，或换小一点的模型")
         elif info["gpu"]:
             print(f"      ⚠ 检测到 {info['gpu']}，但配置里 device={cfg.get('device')}，没有用上 GPU")
     except Exception as e:
@@ -321,8 +322,10 @@ def cmd_migrate(cfg, a):
         maps.append((old, new))
     rep = migrate(cfg, a.source, dry_run=a.dry_run, audio_maps=maps, progress=print)
     print()
-    print(f"转写稿 {rep['transcripts']} 份（改编号 {rep['renamed']} 份，找到原录音 {rep['audio_linked']} 份）")
-    print(f"声纹库改了 {rep['voiceprint_rows']} 组来源路径｜学习记录 {rep['learning']} 个文件｜其它文件 {len(rep['copied'])} 个")
+    print(f"转写稿 {rep['transcripts']} 份（改编号 {rep['renamed']} 份，原地升级 {rep['relinked']} 份，"
+          f"找到原录音 {rep['audio_linked']} 份）")
+    print(f"声纹库：合并进 {rep['voiceprint_rows']} 条声纹，改了 {rep['voiceprint_sources']} 组来源路径｜"
+          f"撤销记录改写 {rep['history_files']} 个｜学习记录 {rep['learning']} 个文件｜其它文件 {len(rep['copied'])} 个")
     for w in rep["warnings"]:
         print(f"⚠ {w}")
     if a.dry_run:
@@ -342,11 +345,6 @@ def main(argv=None):
     from .console import setup_stdio
     setup_stdio()        # Windows 控制台是 GBK：✔ / ⚠️ / ✅ 之类的符号会让 print 直接抛 UnicodeEncodeError
     cfg = load_config()
-    from . import datastore
-    # 数据位置检查；程序升级后第一次启动先备份数据（见 datastore.py）
-    start = datastore.on_start(cfg, log=lambda m: print(m, file=sys.stderr))
-    from . import gui
-    gui.STARTUP_WARNINGS[:] = start["warnings"]
     ap = argparse.ArgumentParser(prog="voicenote", description="录音转写 + 说话人区分 + 声纹识别 + 会议摘要 / 教练")
     sub = ap.add_subparsers(dest="cmd")
     ap.set_defaults(fn=cmd_gui, port=None, no_open=False)  # 不带子命令 = 打开网页界面
@@ -429,6 +427,12 @@ def main(argv=None):
     p.set_defaults(fn=cmd_download_model)
 
     a = ap.parse_args(argv)
+    # 数据位置检查；程序升级后第一次启动先备份数据（见 datastore.py）。
+    # 放在解析参数之后：--help、参数写错、以及承诺“什么都不写”的 migrate --dry-run，都不该先触发备份和写状态文件
+    if not (a.cmd == "migrate" and a.dry_run):
+        from . import datastore, gui
+        start = datastore.on_start(cfg, log=lambda m: print(m, file=sys.stderr))
+        gui.STARTUP_WARNINGS[:] = start["warnings"]
     try:
         a.fn(cfg, a)
     except KeyboardInterrupt:

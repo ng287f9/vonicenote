@@ -1,13 +1,14 @@
 @echo off
-rem VoiceNote 启动器（Windows）：用仓库里的 .venv 跑，不用改 PATH
-rem   voicenote.cmd           打开网页界面
-rem   voicenote.cmd doctor    检查环境
-rem   voicenote.cmd migrate "D:\VoiceNotes-mac"   把 Mac 上拷过来的数据搬进来
+rem VoiceNote launcher (Windows): runs from the repo's .venv, no PATH changes needed.
+rem   voicenote.cmd           open the web UI
+rem   voicenote.cmd doctor    check the environment
+rem   voicenote.cmd migrate "D:\VoiceNotes-mac"   import data copied from a Mac
+rem (Messages here are ASCII on purpose: cmd.exe reads this file with the console code page, not UTF-8.)
 setlocal
 set "ROOT=%~dp0"
 if exist "%ROOT%.venv\Scripts\voicenote.exe" (
   "%ROOT%.venv\Scripts\voicenote.exe" %*
 ) else (
-  echo 还没有安装：先运行  powershell -ExecutionPolicy Bypass -File "%ROOT%install-windows.ps1"
+  echo Not installed yet. Run:  powershell -ExecutionPolicy Bypass -File "%ROOT%install-windows.ps1"
   exit /b 1
 )

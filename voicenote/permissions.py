@@ -11,13 +11,20 @@ _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 
 def _icacls(path: Path, directory: bool) -> bool:
+    """去掉继承，只留：当前用户、SYSTEM、管理员组（用 SID，中文系统上名字不一样）。
+
+    只授权当前用户会连 SYSTEM 和管理员一起关在门外：杀毒、备份软件（以 SYSTEM 运行）读不到，
+    管理员排查问题时也得先改权限。其它普通账户照样进不来，这才是要的效果。"""
     user = os.environ.get("USERNAME") or ""
     if not user:
         return False
-    grant = f"{user}:(OI)(CI)F" if directory else f"{user}:F"
+    inherit = "(OI)(CI)" if directory else ""
+    grants = [f"{user}:{inherit}F", f"*S-1-5-18:{inherit}F", f"*S-1-5-32-544:{inherit}F"]
+    args = ["icacls", str(path), "/inheritance:r"]
+    for g in grants:
+        args += ["/grant:r", g]
     try:
-        r = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", grant],
-                           capture_output=True, text=True, timeout=20, creationflags=_CREATE_NO_WINDOW)
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20, creationflags=_CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return False
     return r.returncode == 0

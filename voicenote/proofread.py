@@ -79,9 +79,13 @@ def _chunks(lines: list) -> list:
     return out
 
 
-def _strip_label(text: str, label: str) -> str:
+def _strip_label(text: str, label: str, original: str = "") -> str:
     """模型有时会把行首的说话人标签一起抄回来（“S1: 就是TC这边…”），那不是句子内容，去掉。
-    也顺手去掉 [#12] 之类的行号。"""
+    也顺手去掉 [#12] 之类的行号。
+
+    只认“标签 + 冒号”：提示里每行的格式就是 `[#12] S1: 文字`。不能把空格当分隔符——说话人叫 Alice、
+    句子是 “Alice sent the draft” 时，会把真正说出口的名字删掉。原句本来就以同样的“标签 + 冒号”开头
+    （比如有人在转述 “Alice: …”）时，也不去掉。"""
     if not text:
         return text
     out = text.lstrip()
@@ -91,9 +95,9 @@ def _strip_label(text: str, label: str) -> str:
             break
         out = out[end + 1:].lstrip()
     if label:
-        for sep in (": ", "：", ":", " - ", " "):
+        for sep in (": ", "：", ":"):
             head = f"{label}{sep}"
-            if out.startswith(head):
+            if out.startswith(head) and not original.lstrip().startswith(head):
                 out = out[len(head):].lstrip()
                 break
     return out
@@ -139,7 +143,7 @@ def run(cfg, utts: list, name_of=None, skip=None, progress=None, failures=None, 
                 continue
             old, new = utts[i]["text"], f.get("text")
             if isinstance(new, str):
-                new = keep_punct(old, _strip_label(new.strip(), str(name_of(utts[i]))))
+                new = keep_punct(old, _strip_label(new.strip(), str(name_of(utts[i])), old))
             if accept(old, new):
                 seen.add(uid)
                 fixes.append({"index": i, "id": uid, "before": old, "after": new.strip(),

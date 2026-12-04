@@ -114,13 +114,22 @@ def import_pyannote():
     return pyannote.audio
 
 
+def whisper_device(cfg=None) -> str:
+    """Whisper（CTranslate2）实际用的设备：只有 cuda 和 cpu。
+
+    和 resolve_device 不是一回事：macOS 上 resolve_device 可以是 mps（给 PyTorch 的 pyannote 用），
+    但 CTranslate2 不认 mps（faster-whisper 的 device 只有 cpu / cuda / auto），传进去会直接报错。"""
+    return "cuda" if resolve_device(cfg) == "cuda" else "cpu"
+
+
 def whisper_compute_type(cfg=None, device=None) -> str:
-    """CTranslate2 的计算精度：GPU 用 float16（比 int8_float16 更快且更准），CPU 用 int8"""
+    """CTranslate2 的计算精度：GPU 用 float16（比 int8_float16 更快且更准），CPU 用 int8。
+    device 是 Whisper 实际用的设备（见 whisper_device）；mps 之类 CTranslate2 用不了的，按 CPU 算"""
     want = str((cfg or {}).get("whisper_compute_type") or "auto").strip().lower()
     if want not in ("", "auto"):
         return want
-    device = device or resolve_device(cfg)
-    return "float16" if device in ("cuda", "mps") else "int8"
+    device = device or whisper_device(cfg)
+    return "float16" if device == "cuda" else "int8"
 
 
 def whisper_batch_size(cfg=None, device=None) -> int:
@@ -170,7 +179,8 @@ def tune_torch(cfg=None) -> None:
 
 def describe(cfg=None) -> dict:
     """给 doctor、界面的「设置」和日志用的一段硬件说明"""
-    device = resolve_device(cfg)
+    device = resolve_device(cfg)              # PyTorch（说话人分离、声纹）用的设备
+    wdev = whisper_device(cfg)                # Whisper 用的设备
     has_cuda, name, vram = gpu_info()
     return {
         "os": "windows" if is_windows() else sys.platform,
@@ -179,8 +189,9 @@ def describe(cfg=None) -> dict:
         "gpu": name if has_cuda else "",
         "vram_mb": vram,
         "device": device,
-        "compute_type": whisper_compute_type(cfg, device),
-        "batch_size": whisper_batch_size(cfg, device),
+        "whisper_device": wdev,
+        "compute_type": whisper_compute_type(cfg, wdev),
+        "batch_size": whisper_batch_size(cfg, wdev),
         "diarization": diarization_enabled(cfg),
     }
 
@@ -188,11 +199,11 @@ def describe(cfg=None) -> dict:
 def summary(cfg=None) -> str:
     """一行话，写在转录日志和 doctor 里"""
     d = describe(cfg)
-    if d["device"] == "cuda":
+    if d["whisper_device"] == "cuda":
         extra = f"，批 {d['batch_size']}" if d["batch_size"] else ""
         return f"GPU {d['gpu']}（{d['vram_mb']} MB，{d['compute_type']}{extra}）"
     if d["device"] == "mps":
-        return f"Apple GPU（{d['compute_type']}）"
+        return f"转写用 CPU（{d['cpu_threads']} 线程，{d['compute_type']}），说话人分离和声纹用 Apple GPU"
     return f"CPU（{d['cpu_threads']} 线程，{d['compute_type']}）"
 
 
@@ -227,7 +238,7 @@ def cached(cfg=None) -> dict:
         "device": str((cfg or {}).get("device") or "auto"),
         "compute_type": whisper_compute_type(cfg, str((cfg or {}).get("device") or "auto")),
         "diarization": diarization_enabled(cfg),
-        "gpu": "", "vram_mb": 0, "batch_size": 0, "probed": False,
+        "gpu": "", "vram_mb": 0, "batch_size": 0, "whisper_device": "", "probed": False,
     }
     try:
         info = json.loads(cache_path().read_text(encoding="utf-8"))

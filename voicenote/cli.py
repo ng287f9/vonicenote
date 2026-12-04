@@ -214,6 +214,18 @@ def cmd_sync(cfg, a):
 
 
 def cmd_gui(cfg, a):
+    """界面入口。
+
+    默认（尤其是打包成 exe 后）打开原生程序窗口，网页内嵌在里面，不弹系统浏览器、不显示地址栏。
+    只有明确写 `--server` 时才退回「只跑 HTTP 服务」模式（给测试 / 远程排查用），
+    那种情况下才允许 `--open` 由浏览器打开。"""
+    if not getattr(a, "server", False):
+        try:
+            from .window import run_window
+            return run_window(cfg)
+        except (ImportError, RuntimeError) as e:
+            # 没装 pywebview（源码版最小化安装）或 WebView2 缺失：退回浏览器模式，但要说清楚
+            print(f"原生窗口不可用（{e}），改用浏览器界面")
     from .gui import serve
     serve(port=a.port, open_browser=not a.no_open)
 
@@ -341,11 +353,12 @@ def main(argv=None):
     cfg = load_config()
     ap = argparse.ArgumentParser(prog="voicenote", description="录音转写 + 说话人区分 + 声纹识别 + 会议摘要 / 教练")
     sub = ap.add_subparsers(dest="cmd")
-    ap.set_defaults(fn=cmd_gui, port=None, no_open=False)  # 不带子命令 = 打开网页界面
+    ap.set_defaults(fn=cmd_gui, port=None, no_open=False, server=False)  # 不带子命令 = 原生窗口
 
-    p = sub.add_parser("gui", help="打开网页界面（同步录音、转录、编辑、摘要、教练）")
-    p.add_argument("--port", type=int, help="端口，默认 8778")
-    p.add_argument("--no-open", action="store_true", help="不自动打开浏览器")
+    p = sub.add_parser("gui", help="打开程序窗口（同步录音、转录、编辑、摘要、教练）")
+    p.add_argument("--port", type=int, help="服务端口（仅 --server 模式；窗口模式由系统临时分配）")
+    p.add_argument("--no-open", action="store_true", help="--server 模式下不自动打开浏览器")
+    p.add_argument("--server", action="store_true", help="只跑本地服务，不创建程序窗口（测试 / 排查用）")
     p.set_defaults(fn=cmd_gui)
 
     def common(p):

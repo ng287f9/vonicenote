@@ -220,7 +220,7 @@ class InstallerStaticTest(unittest.TestCase):
         """实测：`uv pip install -e .[local]` 解析 pyannote.audio 的依赖时，把装好的 2.9.1+cu126 换成了
         PyPI 上的 2.15.0+cpu，显卡用不上，脚本却不报错"""
         text = self.SCRIPT.read_text(encoding="utf-8-sig")
-        self.assertRegex(text, r'Install-Packages -Packages \(@\("\.\[local\]"[^\n]+\) \+ \$torchPins\)')
+        self.assertRegex(text, r'Install-Packages -Packages \(@\("\.\[local,window\]"[^\n]+\) \+ \$torchPins\)')
         self.assertIn("-Index $torchIndex", text)
 
     def test_script_does_not_use_pip_unconditionally(self):

@@ -18,10 +18,14 @@ site_pkgs = Path(sys.prefix) / "Lib" / "site-packages"
 datas = [
     (str(ROOT / "voicenote" / "static"), "voicenote/static"),
     (str(ROOT / "config.example.json"), "."),
+    (str(ROOT / "packaging" / "voicenote.ico"), "packaging"),   # 原生窗口的标题栏图标
 ]
 datas += collect_data_files("pyannote")
 datas += collect_data_files("faster_whisper")   # 含 assets/silero_vad_v6.onnx：VAD 要用，漏了会转写失败
 datas += collect_data_files("ctranslate2")
+datas += collect_data_files("webview")          # 原生窗口：WebView2 的 .NET 程序集与 WinForms 互操作 DLL
+datas += collect_data_files("clr_loader")
+datas += collect_data_files("pythonnet")
 
 binaries = []
 for sub in ("cublas", "cudnn", "cuda_nvrtc"):
@@ -47,14 +51,18 @@ hiddenimports = (
     + collect_submodules("ctranslate2")
     + collect_submodules("pyannote")
     + collect_submodules("onnxruntime")
+    + collect_submodules("webview")          # 各 GUI 后端是延迟导入的，要显式收进来
     + [
         "torchcodec",
         "torchaudio",
         "sklearn.utils._typedefs",
         "sklearn.utils._cython_blas",
+        "clr_loader",
+        "pythonnet",
         "voicenote.job_runner",
         "voicenote.hardware_probe",
         "voicenote.frozen",
+        "voicenote.window",
     ]
 )
 
@@ -89,12 +97,13 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,
+    console=False,                       # 窗口程序：双击不弹黑色控制台
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(ROOT / "packaging" / "voicenote.ico"),
 )
 coll = COLLECT(
     exe,

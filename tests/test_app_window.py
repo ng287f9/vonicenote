@@ -1,0 +1,105 @@
+"""双击 exe 应该是原生程序窗口，不弹系统浏览器、不显示 IP / 端口、弹窗不带地址。
+
+这些是静态断言（读源码 / HTML / CSS），不需要 WebView2 运行时，CI 的标准库环境也能跑。
+真正的窗口行为另外在 Windows + WebView2 上做冒烟验证（见 PR 说明）。
+"""
+import re
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+STATIC = ROOT / "voicenote" / "static"
+
+
+def read(rel):
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+class NativeWindowTest(unittest.TestCase):
+    def test_window_module_uses_a_random_loopback_port(self):
+        text = read("voicenote/window.py")
+        self.assertIn("make_server(0)", text)                 # 端口由系统分配，不写死 8778
+        self.assertIn("127.0.0.1", text)                      # 只绑本机
+        self.assertIn('gui="edgechromium"', text)            # Windows 上走 WebView2
+        self.assertNotIn("webbrowser", text)                  # 窗口模块绝不调系统浏览器
+
+    def test_icon_goes_to_start_not_create_window(self):
+        """pywebview 6 的 create_window 没有 icon 参数，传进去会 TypeError 让窗口进程崩掉；
+        图标要给 webview.start(icon=...)。这是真机踩过的坑。"""
+        text = read("voicenote/window.py")
+        self.assertIn("webview.start(debug=False, private_mode=False, gui=\"edgechromium\", icon=_icon_path())", text)
+        # create_window(...) 调用块里不能出现 icon=
+        start = text.index("webview.create_window(")
+        end = text.index("api.window = window")
+        self.assertNotIn("icon=", text[start:end])
+        self.assertIn("_log_window_error", text)              # windowed 无控制台，异常要落盘
+
+    def test_exe_defaults_to_the_native_window(self):
+        launcher = read("packaging/launcher.py")
+        self.assertIn('argv or ["gui"]', launcher)           # 不带参数 = 窗口模式
+        cli = read("voicenote/cli.py")
+        self.assertIn("from .window import run_window", cli)
+        self.assertIn("--server", cli)                       # 纯服务模式要显式写 --server
+        # 默认（无 --server）不应主动开浏览器
+        self.assertRegex(cli, r"if not getattr\(a, \"server\", False\):")
+
+    def test_pyinstaller_builds_a_windowed_app(self):
+        spec = read("packaging/voicenote.spec")
+        self.assertRegex(spec, r"console=False")
+        self.assertIn('collect_data_files("webview")', spec)
+        self.assertIn('collect_submodules("webview")', spec)
+        self.assertIn('"voicenote.window"', spec)
+        self.assertIn('voicenote.ico', spec)          # 程序图标
+        self.assertTrue((ROOT / "packaging" / "voicenote.ico").is_file())
+
+    def test_windowed_launcher_guards_absent_stdout(self):
+        text = read("packaging/launcher.py")
+        self.assertIn("_ensure_streams", text)
+        self.assertIn('getattr(sys, name) is None', text)
+
+    def test_cli_serve_still_accepts_server_mode(self):
+        """--server 是给测试/排查的纯服务模式；窗口模式不经过它"""
+        cli = read("voicenote/cli.py")
+        self.assertIn("from .gui import serve", cli)
+        self.assertIn("serve(port=a.port", cli)
+
+
+class NoBrowserArtifactsTest(unittest.TestCase):
+    def test_no_native_confirm_alert_or_prompt(self):
+        js = read("voicenote/static/app.js")
+        # 只允许注释里出现 confirm() 这个字眼；不能有真正调用 window.confirm/alert/prompt
+        code = "\n".join(ln for ln in js.splitlines() if not ln.lstrip().startswith("//"))
+        for pat in (r"(?<![\w.])confirm\(", r"(?<![\w.])alert\(", r"(?<![\w.])prompt\("):
+            # confirmBox( 不是原生 confirm(
+            for m in re.finditer(pat, code):
+                self.assertIn("confirmBox(", code[m.start():m.start() + 20],
+                              f"仍有原生对话框调用：{code[m.start()-20:m.start()+30]}")
+        self.assertIn("function confirmBox(", js)
+        self.assertIn("dlg-confirm", read("voicenote/static/index.html"))
+
+    def test_no_ip_or_port_in_ui_copy(self):
+        html = read("voicenote/static/index.html")
+        js = read("voicenote/static/app.js")
+        # 界面里不能出现让用户看见的地址/端口（favicon 的 SVG 命名空间是 data URI，不算）
+        for text in (html, js):
+            for bad in ("127.0.0.1", "localhost", ":8778", "http://127"):
+                self.assertNotIn(bad, text, f"界面文案里出现了地址：{bad}")
+        self.assertNotIn("标签页", html)
+        self.assertNotIn("浏览器不允许", js)
+
+    def test_quit_uses_window_api_when_embedded(self):
+        js = read("voicenote/static/app.js")
+        self.assertIn("window.pywebview.api.quit()", js)
+        self.assertIn("window.__voicenoteClose", js)
+        self.assertIn("confirmBox(\"确定退出 VoiceNote 吗？\"", js)
+
+    def test_confirm_dialog_is_a_real_dialog_with_buttons(self):
+        html = read("voicenote/static/index.html")
+        self.assertIn('<dialog id="dlg-confirm">', html)
+        self.assertIn('id="confirm-text"', html)
+        self.assertIn('id="confirm-ok"', html)
+        self.assertIn('id="confirm-cancel"', html)
+
+
+if __name__ == "__main__":
+    unittest.main()

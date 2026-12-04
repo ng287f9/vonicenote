@@ -3,7 +3,9 @@ __pycache__/
 .venv/
 *.egg-info/
 dist/
+dist-*/
 build/
+build-*/
 .DS_Store
 config.json
 *.wav

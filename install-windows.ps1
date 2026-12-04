@@ -121,10 +121,10 @@ if ($installed) {
   # 必须把 torch 的版本钉死、并且带上同一个源：不然 uv 解析 pyannote.audio 的依赖时会把已经装好的
   # CUDA 版 torch 换成 PyPI 上最新的 CPU 版（实测：2.9.1+cu126 → 2.15.0+cpu），显卡就用不上了，而且不报错
   Invoke-Checked "安装 VoiceNote 及其依赖" {
-    Install-Packages -Packages (@(".[local]", "av==14.2.0", "torchcodec==0.7.0") + $torchPins) -Index $torchIndex -ExtraIndex "https://pypi.org/simple" -More @("-e")
+    Install-Packages -Packages (@(".[local,window]", "av==14.2.0", "torchcodec==0.7.0") + $torchPins) -Index $torchIndex -ExtraIndex "https://pypi.org/simple" -More @("-e")
   } | Out-Null
 } else {
-  Invoke-Checked "安装 VoiceNote 及其依赖" { Install-Packages -Packages @(".[local]", "av==14.2.0") -More @("-e") } | Out-Null
+  Invoke-Checked "安装 VoiceNote 及其依赖" { Install-Packages -Packages @(".[local,window]", "av==14.2.0") -More @("-e") } | Out-Null
 }
 # Windows 上 CTranslate2 不会自己去 site-packages\nvidia 里找 DLL，装上这两个轮子，
 # 程序启动时会自动把它们的 bin 目录加进搜索路径（见 voicenote/hardware.py）

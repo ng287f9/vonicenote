@@ -57,6 +57,38 @@ function toast(msg, kind, action) {
   toastTimer = setTimeout(() => { t.hidden = true; }, action ? 9000 : kind === "warn" ? 6000 : 3500);
 }
 
+// 确认对话框：用页面自己的 <dialog>，不用浏览器原生的 confirm()。
+// 原生 confirm 由 WebView / 浏览器画，标题栏会带上页面来源地址；这里完全由应用控制，不会出现任何地址。
+// 返回 Promise<boolean>，用法：if (!await confirmBox("确定删除？")) return;
+function confirmBox(message, okLabel = "继续", cancelLabel = "取消") {
+  return new Promise(resolve => {
+    const dlg = $("#dlg-confirm");
+    const body = $("#confirm-text");
+    const ok = $("#confirm-ok"), cancel = $("#confirm-cancel");
+    body.textContent = message;
+    ok.textContent = okLabel;
+    cancel.textContent = cancelLabel;
+    let done = false;
+    const finish = value => {
+      if (done) return;
+      done = true;
+      dlg.removeEventListener("close", onClose);
+      ok.removeEventListener("click", onOk);
+      cancel.removeEventListener("click", onCancel);
+      if (dlg.open) dlg.close();
+      resolve(value);
+    };
+    const onOk = () => finish(true);
+    const onCancel = () => finish(false);
+    const onClose = () => finish(false);   // Esc / 右上角 ✕ 都算取消
+    ok.addEventListener("click", onOk);
+    cancel.addEventListener("click", onCancel);
+    dlg.addEventListener("close", onClose);
+    dlg.showModal();
+    ok.focus();
+  });
+}
+
 // ---- 报错：一直显示，直到点 ✕ 关闭；同样的报错只显示一条（后面标 ×次数）
 const nowText = () => new Date().toTimeString().slice(0, 8);
 function errHost() {   // 有弹出窗口打开时，报错要放进那个窗口里，否则会被窗口挡住、点不到
@@ -272,7 +304,7 @@ async function renameTranscript(t, title) {
 // 永久删除转写稿。只删转写稿，录音不动
 async function deleteTranscript(t) {
   const info = [`名称：${t.title}`, `时间：${fmtDate(t.recorded)}`, `时长：${fmtDur(t.duration)}`].join("\n");
-  if (!confirm(`永久删除这份转写稿？\n\n${info}\n\n文字、校对记录、摘要 / 教练、这份转写稿留下的声纹都会删除，无法恢复。「语音备忘录」里的录音不会动。`)) return;
+  if (!await confirmBox(`永久删除这份转写稿？\n\n${info}\n\n文字、校对记录、摘要 / 教练、这份转写稿留下的声纹都会删除，无法恢复。「语音备忘录」里的录音不会动。`)) return;
   S.busyDelete.add(t.id); renderDone();
   try {
     await api("POST", `/api/transcripts/${enc(t.id)}/delete`, { confirm: true });
@@ -456,9 +488,11 @@ async function pollJobs() {
   if (!S.exited) pollTimer = setTimeout(pollJobs, active ? 1500 : 6000);
 }
 
+const inWindow = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.quit);
+
 async function quitVoiceNote() {
   if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return; }
-  if (!confirm("退出 VoiceNote 并关闭后台服务？")) return;
+  if (!await confirmBox("确定退出 VoiceNote 吗？", "退出", "取消")) return;
   const button = $("#btn-quit"), side = $("#side"), main = $("#main");
   button.disabled = true;
   const editor = document.activeElement;
@@ -471,11 +505,16 @@ async function quitVoiceNote() {
       toast("最近一次修改未能保存，请检查后再退出", "warn");
       return;
     }
-    await api("POST", "/api/quit", { confirm: true });
     S.exited = true;
     S.cur = null;
     clearTimeout(pollTimer);
     $("#audio").pause();
+    if (inWindow()) {
+      // 原生窗口：由 pywebview 关掉窗口并停掉服务，不用显示“关闭此标签页”那一屏
+      await window.pywebview.api.quit();
+      return;
+    }
+    await api("POST", "/api/quit", { confirm: true });
     side.hidden = main.hidden = true;
     const screen = $("#quit-screen");
     screen.hidden = false;
@@ -488,6 +527,17 @@ async function quitVoiceNote() {
     button.disabled = S.exited;
   }
 }
+
+// 窗口右上角 ✕：把这个函数挂到 window 上，pywebview 的 closing 事件会调用它做收尾（尽力保存）
+window.__voicenoteClose = function () {
+  if (S.exited) return;
+  try {
+    if (S.pending) S.pending.then(() => {});   // 触发一次已有的保存（fire-and-forget，窗口马上关）
+  } catch (_) { }
+  S.exited = true;
+  clearTimeout(pollTimer);
+  try { $("#audio").pause(); } catch (_) { }
+};
 
 // ------------------------------------------------------------------ 右侧：转写稿
 async function openTranscript(id) {
@@ -668,7 +718,7 @@ async function mergePrev(i, node) {
   const us = S.cur.utterances;
   if (i < 1) return;
   if (us[i - 1].speaker !== us[i].speaker &&
-      !confirm(`这两句不是同一个说话人。合并后算作上一句的说话人“${S.cur.speakers[us[i - 1].speaker].display}”。继续吗？`)) return;
+      !await confirmBox(`这两句不是同一个说话人。合并后算作上一句的说话人“${S.cur.speakers[us[i - 1].speaker].display}”。继续吗？`)) return;
   await saveFocusedEdit();   // 光标在上一句、这一句或别的句子里都一样：先存
   const typed = node.textContent.replace(/\s+/g, " ").trim();
   if (typed && typed !== (node.dataset.orig ?? us[i].text)) await saveText(i, node);   // 这一句没聚焦但改过（少见）
@@ -978,7 +1028,7 @@ async function stepHistory(kind) {
 
 // AI 核对：先按学习记录核对术语和缩写，再整理口语（去语气词、停顿和重复，加标点并断句）。人工校对过的句子也在范围内
 async function llmReview() {
-  if (!confirm("AI 核对会依次做两件事（做完再由你人工校对）：\n\n1. 整理口语：去掉语气词（嗯、呃、那个……）、停顿和思考时的重复，加标点，并按标点把长句断开\n2. 按你以前的修改记录（术语、英文缩写、改过的例子）核对识别错误\n\n· 两步都只做很小的改动，程序会检查：整理只删不改，改字的结果不采用\n· 你人工校对过的句子也会参与\n· 会改变断句；断开后每句的起止时间按字数比例估算\n· 改过的句子标“AI 核对”，不对就改回去，它会记住\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
+  if (!await confirmBox("AI 核对会依次做两件事（做完再由你人工校对）：\n\n1. 整理口语：去掉语气词（嗯、呃、那个……）、停顿和思考时的重复，加标点，并按标点把长句断开\n2. 按你以前的修改记录（术语、英文缩写、改过的例子）核对识别错误\n\n· 两步都只做很小的改动，程序会检查：整理只删不改，改字的结果不采用\n· 你人工校对过的句子也会参与\n· 会改变断句；断开后每句的起止时间按字数比例估算\n· 改过的句子标“AI 核对”，不对就改回去，它会记住\n· 可以点“撤销”整批退回\n\n会调用你配置的大模型，需要几十秒，继续吗？")) return;
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
@@ -1081,7 +1131,7 @@ function showRestResult(res) {
 
 // 用现在校对好的句子重新提取声纹、重新识别说话人：文字和断句不变，已确认的名字不动，可以撤销
 async function reidentify() {
-  if (!confirm("用现在校对好的句子重新识别说话人。\n\n· 文字、时间、断句、谁说了哪一句都不会变\n· 你已经确认的名字不会变，只会用现在的句子刷新它们的声纹\n· 只有“自动识别”的结果可能变化\n· 做完可以点“撤销”回到原样\n\n需要几十秒，继续吗？")) return;
+  if (!await confirmBox("用现在校对好的句子重新识别说话人。\n\n· 文字、时间、断句、谁说了哪一句都不会变\n· 你已经确认的名字不会变，只会用现在的句子刷新它们的声纹\n· 只有“自动识别”的结果可能变化\n· 做完可以点“撤销”回到原样\n\n需要几十秒，继续吗？")) return;
   const active = document.activeElement;
   if (active && active.isContentEditable) active.blur();
   await S.pending;
@@ -1378,7 +1428,7 @@ async function copyTranscript() {
     toast(`已复制转录文字（Markdown，${S.cur.utterances.length} 句）`);
   } catch (e) {
     if (e instanceof Error && e.status) showError(e);
-    else toast("浏览器不允许复制，请用“下载 .md”", "warn");
+    else toast("无法复制到剪贴板，请用“下载 .md”", "warn");
   }
 }
 
@@ -1394,7 +1444,7 @@ async function copyNote(kind) {
   const p = S.panels[kind];
   if (!p) return;
   try { await navigator.clipboard.writeText(p.md); toast("已复制"); }
-  catch (_) { toast("浏览器不允许复制，请用“下载 .md”", "warn"); }
+  catch (_) { toast("无法复制到剪贴板，请用“下载 .md”", "warn"); }
 }
 
 // ------------------------------------------------------------------ 设置
@@ -1725,9 +1775,9 @@ function init() {
     const box = panelEl(kind);
     $(".note-fold", box).addEventListener("click", () => setPanelCollapsed(kind, !S.panels[kind].collapsed));
     $(".note-copy", box).addEventListener("click", () => copyNote(kind));
-    $(".note-regen", box).addEventListener("click", () => {
+    $(".note-regen", box).addEventListener("click", async () => {
       const p = S.panels[kind];
-      if (kind === "summary" && /^\s*- \[x\]/m.test(p.md) && !confirm("重新生成会得到一份新的摘要，已经勾选“完成”的行动项会丢失。继续吗？")) return;
+      if (kind === "summary" && /^\s*- \[x\]/m.test(p.md) && !await confirmBox("重新生成会得到一份新的摘要，已经勾选“完成”的行动项会丢失。继续吗？")) return;
       if (kind === "summary") $("#notes-lang").value = p.lang;
       else if (p.me) $("#me").value = p.me;
       showNote(kind, true, { autoCollapse: false });

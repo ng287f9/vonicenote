@@ -67,7 +67,7 @@
 
 <main id="quit-screen" hidden tabindex="-1">
   <h2>VoiceNote 已退出</h2>
-  <p>可以关闭此标签页。再次打开 VoiceNote 即可继续使用。</p>
+  <p>可以关闭这个页面。再次打开 VoiceNote 即可继续使用。</p>
 </main>
 <main id="main" role="main">
   <div id="welcome">
@@ -100,7 +100,7 @@
         </div>
       </div>
       <audio id="audio" controls preload="metadata"></audio>
-      <div id="v-noaudio" class="muted small" hidden>没有可播放的音频（原文件已不在，或格式浏览器不支持）</div>
+      <div id="v-noaudio" class="muted small" hidden>没有可播放的音频（原文件已不在，或播放器不支持这种格式）</div>
       <div id="lock-banner" class="lock-banner" hidden></div>
     </header>
     <div id="utts"></div>
@@ -208,6 +208,18 @@
     </header>
     <div class="dlg-body"><div id="log-body"></div></div>
     <div class="dlg-actions"><span id="log-path" class="muted small"></span><span class="spacer"></span><button class="ghost" value="close">关闭</button></div>
+  </form>
+</dialog>
+
+<!-- 应用内确认框：替代浏览器原生 confirm，避免标题栏露出页面地址 -->
+<dialog id="dlg-confirm">
+  <form method="dialog" class="dlg">
+    <header class="dlg-head"><h2>请确认</h2><button type="button" class="dlg-x" title="关闭（Esc）" aria-label="取消">✕</button></header>
+    <div class="dlg-body"><p id="confirm-text" class="confirm-text"></p></div>
+    <div class="dlg-actions">
+      <button type="button" id="confirm-cancel" class="ghost">取消</button>
+      <button type="button" id="confirm-ok" class="primary">继续</button>
+    </div>
   </form>
 </dialog>
 

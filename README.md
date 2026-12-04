@@ -1,6 +1,6 @@
 # VoiceNote
 
-独立运行的录音转写应用，带网页界面（只在你自己的电脑上运行，浏览器访问 `127.0.0.1`）。
+独立运行的录音转写应用。**双击 exe 打开的是程序窗口**（网页内嵌在 WebView2 里，不弹浏览器、不显示地址栏）；数据在只绑本机的服务里处理，界面上不会露出任何 IP / 端口。
 
 - **同步 iCloud 录音**：读取 Mac 上「语音备忘录」同步下来的录音，列出新的，由你勾选要转录哪几条
 - **转写 + 区分说话人 + 声纹识别**：本地（Whisper + pyannote）或云端（AssemblyAI / Deepgram）
@@ -207,17 +207,20 @@ powershell -ExecutionPolicy Bypass -File .\install-windows.ps1   # Windows
 
 不想装 Python 的人可以直接用打包好的程序：一个 `VoiceNote.exe` 加它旁边的依赖目录（PyInstaller 的文件夹版，启动比单文件快，也方便看日志）。
 
+**双击 `VoiceNote.exe` 直接打开原生程序窗口**——网页内嵌在 WebView2 里，不弹系统浏览器、不显示地址栏，窗口里看不到任何 IP / 端口。端口由系统临时分配，服务只绑本机。所有确认框都是应用自己画的，不会弹出带来源地址的浏览器对话框。
+
 ```powershell
 .\.venv\Scripts\python.exe -m PyInstaller packaging\voicenote.spec --noconfirm
-.\dist\VoiceNote\VoiceNote.exe                  # 打开界面（等价于 voicenote gui）
-.\dist\VoiceNote\VoiceNote.exe doctor           # 检查环境
+.\dist\VoiceNote\VoiceNote.exe                  # 打开程序窗口
+.\dist\VoiceNote\VoiceNote.exe doctor           # 检查环境（在终端里运行）
 .\dist\VoiceNote\VoiceNote.exe migrate "D:\从Mac拷来的\VoiceNotes" --dry-run
+.\dist\VoiceNote\VoiceNote.exe gui --server    # 只跑服务、不建窗口（测试 / 排查用）
 ```
 
+- `doctor`、`migrate` 这类命令行子命令要在终端里运行才有输出；双击 exe 走窗口模式，是 windowed 程序，不带黑色控制台。
 - 打包版仍然读 `~/.voicenote/config.json`，数据目录、模型、ffmpeg 都和源码版共用，不需要重新导入。
 - 转写和硬件探测是子进程：冻结后 `python -m` 不再成立，改用 `VoiceNote.exe --voicenote-internal=job_runner|hardware_probe` 再启自己（见 `voicenote/frozen.py`）。
-- 打包的是命令行程序（会带一个控制台窗口），`doctor`、`migrate` 这些子命令才有输出可看。
-- 文件比较大（torch + CUDA 运行时 + 模型依赖都在里面）；模型和 ffmpeg 不进包，仍按原来的位置读取。
+- 文件比较大（torch + CUDA 运行时 + WebView2 + 模型依赖都在里面）；模型和 ffmpeg 不进包，仍按原来的位置读取。
 
 ## 命令行（可选）
 

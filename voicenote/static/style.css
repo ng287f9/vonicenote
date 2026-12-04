@@ -518,3 +518,7 @@ label.upload {
 }
 label.upload:hover { background: var(--panel2); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
 label.upload:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* 应用内确认框：换行按原文显示，多行说明不会挤成一行 */
+.confirm-text { white-space: pre-wrap; line-height: 1.65; margin: 0; font-size: 13px; }
+#dlg-confirm { width: min(520px, 92vw); }

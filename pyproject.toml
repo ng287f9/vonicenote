@@ -14,6 +14,8 @@ dependencies = ["numpy", "scipy"]
 local = ["faster-whisper>=1.1.0", "pyannote.audio>=3.3", "torch"]
 # Windows + NVIDIA 显卡：CTranslate2 需要 cuBLAS / cuDNN 的 DLL，这两个轮子里有，不用另装 CUDA Toolkit
 cuda = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12>=9,<10"]
+# 原生程序窗口：Windows 上走 WebView2（系统已带运行时），其它平台 pywebview 用自己的后端
+window = ["pywebview>=5"]
 
 [project.scripts]
 voicenote = "voicenote.cli:main"

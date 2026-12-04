@@ -6,7 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import learning, llm, proofread, tidy
+from . import hardware, learning, llm, proofread, tidy
 from . import transcript as T
 from .audio import SR, load_wav, to_playback, to_wav
 from .backends import transcribe_assemblyai, transcribe_deepgram, transcribe_local
@@ -17,7 +17,7 @@ _EMBEDDER = {}  # (model, device) -> Embedder（配置变化时正确失效）
 
 
 def get_embedder(cfg):
-    key = (cfg["embedding_model"], cfg.get("device", "cpu"))
+    key = (cfg["embedding_model"], hardware.resolve_device(cfg))
     if key not in _EMBEDDER:
         from .voiceprint import Embedder
         _EMBEDDER[key] = Embedder(cfg)
@@ -135,10 +135,12 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
     if not clusters:
         raise ValueError("没有足够长的发言，提取不出声纹")
     model = cfg["embedding_model"]
-    db = VoiceDB(cfg["db_path"])
     key = str(out_dir.resolve())
     probe = {"speakers": copy.deepcopy(data["speakers"]), "embedding_model": model}
-    apply_identification(out_dir, probe, db, cfg, clusters=clusters)
+    with VoiceDB(cfg["db_path"]) as db:     # Windows 上没关的连接会一直占着 db 文件：用完就关
+        apply_identification(out_dir, probe, db, cfg, clusters=clusters)
+        profiles = db.profiles(model, exclude_source=key)
+        threshold = db.threshold(cfg)
     changes = []
     for spk, new in probe["speakers"].items():
         old = data["speakers"].get(spk, {})
@@ -148,8 +150,6 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
             changes.append({"speaker": spk, "from": old.get("name") or old.get("suggestion"),
                             "to": new.get("name"), "suggestion": new.get("suggestion"),
                             "score": new.get("score", new.get("suggestion_score"))})
-    profiles = db.profiles(model, exclude_source=key)
-    threshold = db.threshold(cfg)
     refresh, warnings = {}, []
     for spk, meta in data["speakers"].items():
         if meta.get("confirmed") and meta.get("name") and spk in clusters:
@@ -164,10 +164,10 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
 def apply_reidentification(out_dir: Path, plan: dict, cfg) -> None:
     """落实 reidentify_current 的计划：更新声纹库里已确认说话人的声纹，并保存新的 embeddings.npz"""
     out_dir = Path(out_dir)
-    db = VoiceDB(cfg["db_path"])
     key = str(out_dir.resolve())
-    for spk, name in plan["refresh"].items():
-        db.add(name, plan["clusters"][spk], plan["model"], key, spk)
+    with VoiceDB(cfg["db_path"]) as db:
+        for spk, name in plan["refresh"].items():
+            db.add(name, plan["clusters"][spk], plan["model"], key, spk)
     npz = out_dir / "embeddings.npz"
     if npz.exists() and not (out_dir / "embeddings.npz.bak").exists():
         shutil.copy2(npz, out_dir / "embeddings.npz.bak")   # 转写当时的声纹留一份
@@ -256,6 +256,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         data = {
             "title": title or src.stem, "source": str(src), "rec_id": rec_id_for(src),
             "backend": backend, "language": lang, "languages": T.detect_languages(utts), "recorded": recorded, "rev": 0,
+            "device": hardware.resolve_device(cfg),
             "duration": round(len(wav) / SR, 2), "created": datetime.datetime.now().isoformat(timespec="seconds"),
             "embedding_model": cfg["embedding_model"], "utterances": utts,
             "speakers": {s: {} for s in dict.fromkeys(u["speaker"] for u in utts)},
@@ -275,8 +276,8 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
             progress(f"⚠️ 声纹提取失败（不影响转写）：{e}")
 
     progress("识别说话人…")
-    db = VoiceDB(cfg["db_path"])
-    data = apply_identification(out_dir, data, db, cfg)
+    with VoiceDB(cfg["db_path"]) as db:
+        data = apply_identification(out_dir, data, db, cfg)
 
     shutil.rmtree(out_dir / "history", ignore_errors=True)  # 重新转写之后，旧的撤销记录对不上了（已在 backups/ 里留底）
     try:  # 网页播放用的小体积副本

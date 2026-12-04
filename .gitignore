@@ -9,3 +9,5 @@ config.json
 *.wav
 *.m4a
 *.qta
+# Windows 安装脚本下载的 ffmpeg 等运行时文件（几百 MB，不入库）
+.runtime/

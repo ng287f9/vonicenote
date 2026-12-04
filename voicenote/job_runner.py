@@ -17,6 +17,8 @@ RESULT = "@@result "
 
 
 def main(argv=None):
+    from .console import setup_stdio
+    setup_stdio()          # 子进程的输出由父进程按 UTF-8 读（见 jobs._default_run），这里必须一致
     argv = sys.argv[1:] if argv is None else argv
     if len(argv) != 1:
         print("用法：python -m voicenote.job_runner '<选项 JSON>'", file=sys.stderr)
@@ -33,6 +35,11 @@ def main(argv=None):
     if config:
         C.CONFIG_PATH = Path(config)
     cfg = C.load_config()
+    try:   # 顺便刷新硬件缓存（这个进程本来就要为转写 import torch，不额外花钱）
+        from . import hardware
+        hardware.save_cache(cfg)
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
     try:
         from .pipeline import process
         out = process(path, cfg, progress=lambda msg: print(PROGRESS + json.dumps(str(msg), ensure_ascii=False), flush=True),

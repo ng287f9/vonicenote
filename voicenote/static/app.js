@@ -23,6 +23,7 @@ const S = {
   busyDelete: new Set(), recordings: [], transcripts: [], jobs: [], selected: new Set(), cur: null, notes: {}, people: [],
   filterSpk: null, selfName: "", notesLang: "zh", stopAt: null, panels: { summary: null, coach: null }, doneJobs: null, playingIdx: -1, collapsed: false, seekFromRow: false, pending: null, locked: false,
   ops: {}, uploads: 0, exited: false,   // 慢操作按转写稿 id 记录，上传按整批计数
+  platform: "", canSyncIcloud: true, hardware: null,   // 平台不同，按钮和提示的文案不同（Windows 没有语音备忘录）
 };
 
 // ------------------------------------------------------------------ 工具
@@ -1398,9 +1399,16 @@ async function copyNote(kind) {
 
 // ------------------------------------------------------------------ 设置
 const SETTINGS_UI = [
-  ["watch_dir", "text", "录音文件夹", "留空 = 自动使用 macOS 语音备忘录文件夹"],
+  ["watch_dir", "text", "录音文件夹", () => (S.canSyncIcloud
+    ? "留空 = 自动使用 macOS 语音备忘录文件夹"
+    : "留空 = 只用「上传音频」。填一个放着录音的文件夹也能直接列出来转录")],
   ["backend", "local|assemblyai|deepgram", "默认转写引擎", "local 在本机转写，录音不出电脑"],
   ["language", "text", "默认转写语言", "auto（自动）/ zh / en"],
+  ["device", "auto|cuda|cpu|mps", "计算设备", "auto（默认）：有 NVIDIA 显卡就用 GPU，没有就用 CPU。cuda = 强制用显卡"],
+  ["whisper_model", "text", "本地转写模型", "默认 large-v3-turbo。显存紧可以换 small / medium：快，但准确率下降"],
+  ["whisper_batch_size", "int", "批处理大小", "0 = 不用批处理（默认，更准）。实测批处理在中文夹英文的录音上会整句漏掉一种语言，而且并不更快；确实很长的单语言录音可以填 8–16 试试"],
+  ["whisper_cpu_threads", "int", "CPU 线程数", "0 = 自动（最多 16）。只在用 CPU 转写时生效"],
+  ["diarization", "auto|on|off", "说话人分离", "auto：模型不可用时退化为不区分说话人，文字照常转；on：必须用，失败就报错；off：不区分，只出文字"],
   ["self_name", "text", "我的名字", "“教练”默认分析这个人的发言"],
   ["notes_language", "zh|en", "摘要的默认语言", ""],
   ["llm_provider", "anthropic|openai", "大模型接口", "openai 表示 OpenAI 兼容接口（DeepSeek、Ollama 等也用它）"],
@@ -1418,6 +1426,14 @@ const SETTINGS_UI = [
   ["hf_token", "secret", "Hugging Face token", "本地转写和声纹识别需要"],
 ];
 
+// 数字项的输入范围：[最小, 最大, 步长]
+const INT_RANGE = {
+  llm_concurrency: [1, 16, 1],
+  whisper_batch_size: [0, 64, 1],
+  whisper_cpu_threads: [0, 64, 1],
+  llm_max_output_tokens: [256, 200000, 1024],
+};
+
 async function openSettings() {
   try {
     const cur = await api("GET", "/api/settings");
@@ -1427,16 +1443,52 @@ async function openSettings() {
       let input;
       if (kind === "bool") input = el("input", { type: "checkbox", checked: !!cur[key] });
       else if (kind === "text") input = el("input", { type: "text", value: cur[key] ?? "" });
-      else if (kind === "int") input = el("input", { type: "number", min: key === "llm_concurrency" ? "1" : "256", step: key === "llm_concurrency" ? "1" : "1024", value: cur[key] ?? "" });
+      else if (kind === "int") {
+        const [lo, hi, step] = INT_RANGE[key] || [0, 100000, 1];
+        input = el("input", { type: "number", min: String(lo), max: String(hi), step: String(step), value: cur[key] ?? "" });
+      }
       else if (kind === "secret") input = el("input", { type: "password", autocomplete: "off", placeholder: cur[key].set ? "已设置（留空表示不修改）" : "未设置" });
       else input = el("select", {}, kind.split("|").map(o => el("option", { value: o, text: o, selected: cur[key] === o })));
       input.dataset.key = key;
-      box.append(el("div", { class: "field" }, el("label", { text: label }), input, hint ? el("div", { class: "hint", text: hint }) : null));
+      const hintText = typeof hint === "function" ? hint() : hint;
+      box.append(el("div", { class: "field" }, el("label", { text: label }), input, hintText ? el("div", { class: "hint", text: hintText }) : null));
       if (key === "llm_api_key") box.append(llmTestRow());
     }
+    box.append(hardwareRow());
     $("#dlg-settings").showModal();
   } catch (e) { showError(e); }
 }
+
+// 设置里显示这台机器会怎么算（哪张卡、什么精度、批多大），可以重新探测
+function hardwareRow() {
+  const out = el("div", { class: "hint", role: "status" });
+  const show = hw => {
+    if (!hw) return;
+    const bits = [];
+    bits.push(`设备 ${hw.device || "?"}`);
+    if (hw.gpu) bits.push(`${hw.gpu}${hw.vram_mb ? `（${Math.round(hw.vram_mb / 1024)} GB）` : ""}`);
+    if (hw.compute_type) bits.push(`精度 ${hw.compute_type}`);
+    if (hw.batch_size) bits.push(`批 ${hw.batch_size}`);
+    if (hw.cpu_threads) bits.push(`CPU ${hw.cpu_threads} 线程`);
+    bits.push(hw.diarization ? "说话人分离：开" : "说话人分离：关");
+    out.textContent = "这台机器：" + bits.join("｜") + (hw.probed ? "" : "（还没探测，点「重新探测」）");
+  };
+  show(S.hardware);
+  const btn = el("button", { type: "button", class: "ghost small-btn" }, "重新探测");
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = "探测中…";
+    try {
+      const res = await api("GET", "/api/hardware?refresh=1");
+      if (res.ok) { S.hardware = res.hardware; show(res.hardware); toast("已重新探测"); }
+      else { const e = new Error(res.error || "探测失败"); e.status = 200; showError(e, "探测硬件"); }
+    } catch (e) { showError(e, "探测硬件"); }
+    finally { btn.disabled = false; btn.textContent = old; }
+  });
+  return el("div", { class: "field" }, el("label", { text: "这台机器" }), el("div", {}, btn), out);
+}
+
 
 // 设置里“测试连接”：用表单里现在填的大模型接口、名称、地址、key（还没保存也行；key 留空 = 用已保存的）发一句很短的话
 function llmTestRow() {
@@ -1584,9 +1636,26 @@ function renderLearn(L) {
 }
 
 // ------------------------------------------------------------------ 启动
+// Windows / Linux 上没有「语音备忘录」可以同步：按钮就是重新扫一遍（上传目录、设置里的录音文件夹）
+function applyPlatformUI() {
+  const btn = $("#btn-sync");
+  if (!btn) return;
+  if (S.canSyncIcloud) {
+    btn.textContent = "同步 iCloud 新录音";
+    btn.title = "同步 iCloud 语音备忘录，列出新录音";
+  } else {
+    btn.textContent = "刷新录音列表";
+    btn.title = "重新扫描上传的音频和设置里指定的录音文件夹";
+  }
+}
+
 async function loadState() {
   try {
     const st = await api("GET", "/api/state");
+    S.platform = st.platform || "";
+    S.canSyncIcloud = st.can_sync_icloud !== false;
+    S.hardware = st.hardware || null;
+    applyPlatformUI();
     $("#welcome-hint").textContent = st.llm_configured ? "" : "提示：还没有配置大模型 API key。生成会议摘要和教练前，请先在“设置”里填写。";
     if (!S.warned) {   // 启动时发现的数据问题（数据放在了程序目录里、升级前备份失败……）：一直显示，直到你关掉
       S.warned = true;

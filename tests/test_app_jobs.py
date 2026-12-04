@@ -119,7 +119,8 @@ class ConfigTest(h.AppTestCase):
         [t.join() for t in ts]
         saved = json.loads(C.CONFIG_PATH.read_text(encoding="utf-8"))
         self.assertEqual(len([k for k in saved if k.startswith("k")]), 40)
-        self.assertEqual(C.CONFIG_PATH.stat().st_mode & 0o777, 0o600)
+        from voicenote.permissions import is_private
+        self.assertTrue(is_private(C.CONFIG_PATH))   # 里面有 API key：POSIX 看 600，Windows 看 ACL
 
     def test_env_does_not_leak_into_tests(self):
         self.assertFalse(self.cfg.get("llm_api_key"))

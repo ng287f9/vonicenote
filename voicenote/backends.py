@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import hardware
 from .audio import SR
 from .transcript import join_text
 
@@ -91,32 +92,68 @@ def transcribe_deepgram(src: Path, cfg: dict, language: str, num_speakers=None):
 
 # ---------------------------------------------------------------- 本地
 _PIPE_CACHE = {}  # (diarization_model, hf_token, device) -> pipeline（P2-1：批处理不重复加载）
-_WHISPER_CACHE = {}  # (model, compute_type) -> WhisperModel
+_PIPE_ERRORS = {}  # (同上) -> (失败原因, 时间)；刚失败过的直接说原因，不再去网络撞一遍
+_FAIL_TTL = 300.0
+_WHISPER_CACHE = {}  # (model, device, compute_type, cpu_threads) -> WhisperModel
 
 
 def load_diarization_pipeline(cfg):
     import torch
+
+    hardware.import_pyannote()          # 顺便把“torchcodec 没装好”的无关警告压掉
     from pyannote.audio import Pipeline
 
     name, tok = cfg["diarization_model"], cfg.get("hf_token") or None
-    key = (name, tok, cfg.get("device", "cpu"))
+    if not tok and "community-1" in str(name):
+        # speaker-diarization-community-1 在 Hugging Face 上是 gated 的：没填 token 一定加载不了。
+        # 直接给出结论，别让每次转写都去网络上撞一次（每次白等几十秒）。
+        raise RuntimeError(f"{name} 需要 Hugging Face token（它是要同意条款的 gated 模型）："
+                           f"在设置里填 hf_token，或换一个不需要授权的说话人分离模型")
+    device = hardware.resolve_device(cfg)
+    key = (name, tok, device)
     if key in _PIPE_CACHE:
         return _PIPE_CACHE[key]
+    failed = _PIPE_ERRORS.get(key)
+    if failed and time.monotonic() - failed[1] < _FAIL_TTL:
+        raise RuntimeError(failed[0])      # 刚失败过：直接说原因，不再去网络上重试
     try:
         p = Pipeline.from_pretrained(name, token=tok)
     except TypeError:
         p = Pipeline.from_pretrained(name, use_auth_token=tok)
+    except Exception as e:
+        _PIPE_ERRORS[key] = (f"{type(e).__name__}: {e}", time.monotonic())
+        raise
     if p is None:
-        raise RuntimeError(f"无法加载 {name}：请在 Hugging Face 上接受该模型条款，并在配置中填写 hf_token")
-    p.to(torch.device(cfg.get("device", "cpu")))
+        msg = f"无法加载 {name}：请在 Hugging Face 上接受该模型条款，并在配置中填写 hf_token"
+        _PIPE_ERRORS[key] = (msg, time.monotonic())
+        raise RuntimeError(msg)
+    hardware.tune_torch(cfg)
+    p.to(hardware.torch_device(cfg))
     _PIPE_CACHE[key] = p
     return p
 
 
+def _single_speaker(wav: np.ndarray) -> list:
+    """不区分说话人时的一整段：所有词都归给 SPEAKER_00。模型下不下来也能继续转写"""
+    return [(0.0, len(wav) / SR, "SPEAKER_00")]
+
+
 def diarize(wav: np.ndarray, cfg, num_speakers=None, min_speakers=None, max_speakers=None):
+    """说话人分离。auto（默认）下模型不可用（没 token、条款没接受、断网）就退化为不区分，
+    让转写照常出结果；配置成 on 时失败就报错，配置成 off 时不做分离。"""
+    if not hardware.diarization_enabled(cfg):
+        return _single_speaker(wav)
+    mode = str((cfg or {}).get("diarization") or "auto").strip().lower()
+    try:
+        pipe = load_diarization_pipeline(cfg)
+    except Exception as e:
+        if mode == "on":
+            raise
+        print(f"  ⚠ {e}")
+        print("  ⚠ 说话人分离不可用，这次不区分说话人（文字照常转写；配好 hf_token 后重新转写即可）")
+        return _single_speaker(wav)
     import torch
 
-    pipe = load_diarization_pipeline(cfg)
     kw = {}
     if num_speakers:
         kw["num_speakers"] = int(num_speakers)
@@ -124,6 +161,7 @@ def diarize(wav: np.ndarray, cfg, num_speakers=None, min_speakers=None, max_spea
         kw["min_speakers"] = int(min_speakers)
     if max_speakers:
         kw["max_speakers"] = int(max_speakers)
+    hardware.tune_torch(cfg)
     out = pipe({"waveform": torch.from_numpy(wav)[None], "sample_rate": SR}, **kw)
     # pyannote 4 返回 DiarizeOutput；3.x 直接返回 Annotation
     ann = getattr(out, "exclusive_speaker_diarization", None) or getattr(out, "speaker_diarization", out)
@@ -154,27 +192,76 @@ def assign_words(words: list, turns: list, max_gap: float = 1.0) -> list:
     return utts
 
 
-def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
-                     num_speakers=None, min_speakers=None, max_speakers=None, initial_prompt=None):
+def _load_whisper(cfg, device, compute_type):
+    """按 (模型, 设备, 精度, 线程数) 缓存 WhisperModel；有 GPU 时连批处理管道一起缓存"""
     from faster_whisper import WhisperModel
 
-    print(f"  · 本地转写（{cfg['whisper_model']}）…")
-    wkey = (cfg["whisper_model"], cfg["whisper_compute_type"])
-    global _WHISPER_CACHE
-    model = _WHISPER_CACHE.get(wkey)
-    if model is None:
-        model = WhisperModel(cfg["whisper_model"], device="cpu", compute_type=cfg["whisper_compute_type"])
-        _WHISPER_CACHE[wkey] = model
+    threads = hardware.cpu_threads(cfg) if device == "cpu" else 1
+    wkey = (cfg["whisper_model"], device, compute_type, threads)
+    entry = _WHISPER_CACHE.get(wkey)
+    if entry is not None:
+        return entry
+    model = WhisperModel(cfg["whisper_model"], device=device, compute_type=compute_type,
+                         cpu_threads=threads, num_workers=1)
+    batched = None
+    if device == "cuda":
+        try:
+            from faster_whisper import BatchedInferencePipeline
+            batched = BatchedInferencePipeline(model=model)
+        except Exception:   # 老版本没有批处理：逐段解码也能跑
+            batched = None
+    entry = (model, batched)
+    _WHISPER_CACHE[wkey] = entry
+    return entry
+
+
+def _decode(engine, wav_path, kw, multilingual):
+    """跑一次解码并返回 (词列表, info)。`multilingual` 这些参数只有新版本支持，不支持就退回老调用"""
+    last = None
+    options = [{**kw, "multilingual": multilingual}, dict(kw)] if multilingual is not None else [dict(kw)]
+    for opts in options:
+        try:
+            segments, info = engine.transcribe(str(wav_path), **opts)
+            return list(segments), info          # list() 才会真正开始解码，出错在这里能抓到
+        except TypeError as e:                   # 这版没有 multilingual 之类的参数
+            last = e
+    raise last
+
+
+def transcribe_local(wav_path: Path, wav: np.ndarray, cfg: dict, language: str,
+                     num_speakers=None, min_speakers=None, max_speakers=None, initial_prompt=None):
+    device = hardware.resolve_device(cfg)
+    compute_type = hardware.whisper_compute_type(cfg, device)
+    batch_size = hardware.whisper_batch_size(cfg, device)
+    print(f"  · 本地转写（{cfg['whisper_model']}，{hardware.summary(cfg)}）…")
+
     kw = dict(language=None if language == "auto" else language, word_timestamps=True,
               vad_filter=True, beam_size=5)
     if language.startswith("zh"):  # 中文提示可以让 Whisper 输出简体字，而不是繁体
         initial_prompt = "以下是普通话的句子。" + (initial_prompt or "")
     if initial_prompt:  # 学到的术语和人名，让 Whisper 一开始就倾向写对
         kw["initial_prompt"] = initial_prompt
-    try:  # faster-whisper ≥1.1：逐段识别语言，适合中英混说
-        segments, info = model.transcribe(str(wav_path), multilingual=(language == "auto"), **kw)
-    except TypeError:
-        segments, info = model.transcribe(str(wav_path), **kw)
+    multilingual = language == "auto"   # faster-whisper ≥1.1：逐段识别语言，适合中英混说
+
+    try:
+        model, batched = _load_whisper(cfg, device, compute_type)
+        if batched is not None and batch_size:
+            try:
+                segments, info = _decode(batched, wav_path, {**kw, "batch_size": batch_size}, multilingual)
+            except Exception as e:   # 批处理在个别音频上会失败（OOM 等）：退回逐段解码，不掉结果
+                print(f"  ⚠ 批处理转写失败（{type(e).__name__}: {e}），改用逐段解码")
+                batch_size = 0
+                segments, info = _decode(model, wav_path, kw, multilingual)
+        else:
+            segments, info = _decode(model, wav_path, kw, multilingual)
+    except Exception as e:
+        if device == "cpu":
+            raise
+        # GPU 不可用（缺 cuDNN / cuBLAS、显存被占、驱动不匹配）：退回 CPU 也要把这条录完
+        print(f"  ⚠ GPU 转写不可用（{type(e).__name__}: {e}），改用 CPU")
+        model, _ = _load_whisper(cfg, "cpu", "int8")
+        segments, info = _decode(model, wav_path, kw, multilingual)
+
     words = [(w.start, w.end, w.word) for s in segments for w in (s.words or [])]
     print("  · 本地说话人分离（pyannote）…")
     turns = diarize(wav, cfg, num_speakers, min_speakers, max_speakers)

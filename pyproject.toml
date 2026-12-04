@@ -12,6 +12,8 @@ dependencies = ["numpy", "scipy"]
 [project.optional-dependencies]
 # 本地转写 + 本地说话人分离 + 声纹（用云端转写时也需要声纹模型，建议都装）
 local = ["faster-whisper>=1.1.0", "pyannote.audio>=3.3", "torch"]
+# Windows + NVIDIA 显卡：CTranslate2 需要 cuBLAS / cuDNN 的 DLL，这两个轮子里有，不用另装 CUDA Toolkit
+cuda = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12>=9,<10"]
 
 [project.scripts]
 voicenote = "voicenote.cli:main"

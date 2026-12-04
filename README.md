@@ -9,6 +9,57 @@
 - **会议摘要**：生成 Markdown，含 Summary / Decisions / Action Items / Open Questions，版式参照 Notion 会议纪要；摘要语言可选中文或英文；层次分明（决策、行动项、要点下面可以有缩进的子要点）；**行动项前面是可以勾选的“完成”框**，勾选状态直接保存；每一条（包括子要点）后面带小圆圈数字作为出处，鼠标放上去弹出对应的转写原话，移开就消失
 - **教练**：只分析你自己（默认「周瑜」）的发言：先给总体评价和建议，再逐句从通顺连贯、用词准确、是否得体、语法、简洁结构几方面点评，并说明原因；点评用的语言跟着你说的话走
 
+## 安装（Windows + NVIDIA 显卡）
+
+Windows 上没有「语音备忘录」可以同步：**录音靠网页里「上传音频文件」**（或者在设置里指定一个放着录音的文件夹）。
+转写、声纹识别、AI 校对、摘要、教练都和 macOS 一样，而且可以用显卡算。
+
+```powershell
+git clone <仓库地址> voicenote; cd voicenote
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1   # 建 .venv、装 CUDA 版 PyTorch、下 ffmpeg、下模型
+.\voicenote.cmd doctor     # 检查环境：会写明用的是 GPU 还是 CPU
+.\voicenote.cmd            # 打开网页界面
+```
+
+模型下载单独一条命令，**多连接 + 断点续传**（Hugging Face 单连接在国内常常只有 0.1–0.2 MB/s，
+这条命令实测能到 20 MB/s 以上，1.5 GB 的 large-v3-turbo 约两分钟）：
+
+```powershell
+.\voicenote.cmd download-model large-v3-turbo --set     # --set = 顺便把配置指向这个本地目录
+```
+
+- **GPU 怎么用上的**：`install-windows.ps1` 装的是 CUDA 12.6 版 PyTorch（`torch==2.9.1+cu126`，
+  pyannote.audio 4.x 要求 torch ≥ 2.8），CTranslate2 要的 cuBLAS / cuDNN 也在 `nvidia-*-cu12` 轮子里，
+  不需要另装 CUDA Toolkit。只要显卡驱动够新（NVIDIA 驱动 ≥ 525）就能用。
+  程序启动时会把它们的 DLL 目录加进搜索路径（`voicenote/hardware.py`），所以**直接 `import faster_whisper`
+  会报 `cublas64_12.dll not found`，走程序自己的入口就不会**。
+- **`device` 默认是 `auto`**：有 NVIDIA 卡就用 CUDA（`float16`），没有就退回 CPU（`int8`，最多 16 线程）。
+  设置里可以改成 `cuda` / `cpu` 强制指定。GPU 用不了时（缺 DLL、显存被占）会自动退回 CPU 把这条录完，不会空跑。
+- **实测速度**（RTX 3060 Ti + i7-13700KF，8 分钟录音）：GPU 5.0 秒（约 95 倍实时），CPU 16 线程 143 秒（约 3.3 倍实时）。
+  声纹提取 4.1 秒。GPU 比 CPU 快 **28 倍** 左右。
+- **批处理默认关着**（`whisper_batch_size = 0`）。实测 `BatchedInferencePipeline` 在中文夹英文的录音上会整句漏掉
+  非主流的那门语言（同一段 25 秒音频：逐段 4 句，批处理只剩 2 句英文），而且在这台机器上并不更快
+  （8 分钟：逐段 5.0 秒 vs 批处理 7.9 秒）。确实很长的单语言录音可以填 8–16 试试。
+- **想更省显存**：显存报错就把「批处理大小」留着 0（默认就不批），或者把「本地转写模型」换成 `small` / `medium`
+  （快，准确率下降）。8 GB 卡跑 `large-v3-turbo` 的 fp16 大约占 3 GB。
+- **说话人分离**（`diarization`）需要 Hugging Face token：`auto`（默认）下模型下载不了就退化成「不区分说话人」，
+  文字照常转，配好 token 后重新转写即可；`on` 表示必须用，失败就报错；`off` 表示不区分，只出文字。
+
+## 把 Mac 上的数据搬过来
+
+数据（转写稿、声纹库、学习记录）和程序是分开的，换机器要搬就得让「录音编号」对上——编号是录音文件绝对路径的
+sha1 前 8 位，所以不能只是复制粘贴：
+
+```powershell
+.\voicenote.cmd migrate "D:\从Mac拷来的\VoiceNotes" --dry-run       # 先看会怎么改，不写任何文件
+.\voicenote.cmd migrate "D:\从Mac拷来的\VoiceNotes" ^
+    --audio-map "/Users/你/VoiceNotes/uploads=D:\声音\uploads"      # 录音原文件也搬过来的话
+```
+
+做四件事，全部在**副本**上做（原来的数据一个字节都不改）：重算录音编号并给转写目录改名、改写
+`transcript.json` 里的 `source` / `rec_id`、把声纹库 `source` 列指向新路径、跟着改学习记录和「哪些录音见过」。
+播放副本 `audio.m4a` 会一起搬，所以原始录音暂时不在本机也能回听、也能重新识别声纹。
+
 ## 安装（macOS，推荐 Apple Silicon）
 
 ```bash
@@ -28,7 +79,8 @@ voicenote                                       # 打开网页界面（等同 vo
 | AssemblyAI / Deepgram key | 只在选云端转写时需要 |
 | 我的名字 | 「教练」默认分析这个人的发言，默认是 `周瑜`。如果你的 `~/.voicenote/config.json` 是旧版生成的，请在「设置」里改成 `周瑜` |
 
-环境变量 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`HF_TOKEN` 等也会被读取。配置文件权限自动设为 600。
+环境变量 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`HF_TOKEN` 等也会被读取。配置文件含 API key：macOS 上权限设为 600，
+Windows 上用 `icacls` 去掉继承、只授权当前账户（`voicenote/permissions.py`）。
 
 **权限**：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 打开运行 voicenote 的「终端」，否则读不到语音备忘录文件夹。
 **手表录音**：iPhone 里打开 iCloud 的「语音备忘录」，Mac 上登录同一个 Apple ID，并打开过语音备忘录 App 让它同步。
@@ -36,6 +88,7 @@ voicenote                                       # 打开网页界面（等同 vo
 ## 使用流程
 
 1. 点 **同步 iCloud 新录音**：列出所有录音，上次同步之后出现的标「新」；没下载到本机的 iCloud 录音会请求下载。也可以点「上传音频文件」。
+   （Windows 上没有语音备忘录，这个按钮显示为 **刷新录音列表**，重新扫描「上传的音频」和设置里指定的录音文件夹。）
 2. 勾选要转录的录音（可选：语言、说话人数），点 **转录所选**，侧栏显示进度。一次转一条，其余排队。
 3. 转录完成后点开录音：
    - 点某一句左边的说话人名字 → 输入或选择名字。**默认只改这一句**；要改这个人的全部发言，要在弹窗里手动选「改……的所有发言」，或者点页面上方参与人名单里这个人名字右边的 ✎。选原来的名字等于确认这一句的发言人是对的（句子旁出现 ✓）。新名字和本稿里另一位相同时，会先问你是否合并（合并后无法分开）。
@@ -83,7 +136,8 @@ voicenote                                       # 打开网页界面（等同 vo
 
 | 位置 | 内容 |
 |---|---|
-| `~/.voicenote/config.json` | 配置（含 API key，权限 600）；`state.json` 记录上次是哪个版本的程序读写的数据 |
+| `~/.voicenote/config.json` | 配置（含 API key：macOS 是权限 600，Windows 是只授权当前账户的 ACL）；`state.json` 记录上次是哪个版本的程序读写的数据 |
+| `~/.voicenote/hardware.json` | 这台机器的探测结果（显卡、精度、批大小）。网页界面读它来显示，免得为了显示显卡名去常驻 torch |
 | `~/VoiceNotes/transcripts/<录音>/` | `transcript.json`（含你的修改）、`.md`、`.txt`、`audio.m4a`（播放副本）、`summary.zh.md`、`coach.md`、撤销记录 `history/`、重新转写前的备份 `backups/` |
 | `~/VoiceNotes/learning/corrections.jsonl` | 每次修改一行，只追加：改前、改后、哪段录音、谁说的。超过 5MB 时旧的改名存档为 `corrections.<时间>.jsonl`，不删除 |
 | `~/VoiceNotes/learning/glossary.json` | 从修改里提炼的词条、术语、人名。万一文件损坏，会先另存为 `glossary.damaged-<时间>.json` 再从空词表开始 |
@@ -102,7 +156,8 @@ voicenote                                       # 打开网页界面（等同 vo
 ## 升级程序
 
 ```bash
-cd vonicenote && git pull && ./install.sh
+cd vonicenote && git pull && ./install.sh          # macOS
+powershell -ExecutionPolicy Bypass -File .\install-windows.ps1   # Windows
 ```
 
 `install.sh` 只重建程序自己的 `.venv`；`~/.voicenote/config.json` 已存在时不会覆盖。升级后第一次启动会自动备份数据（见上面）。
@@ -139,11 +194,13 @@ cd vonicenote && git pull && ./install.sh
 
 ```bash
 voicenote                  # 打开网页界面
-voicenote sync             # 同步并列出未转录的录音
+voicenote sync             # 同步并列出未转录的录音（Windows 上是扫描上传目录 / 录音文件夹）
 voicenote sync --transcribe --limit 5
 voicenote transcribe 会议.m4a -n 4
 voicenote label / people / calibrate / reidentify / mine / export-audio / doctor
+voicenote migrate ~/VoiceNotes-from-mac --audio-map "/Users/你/VoiceNotes/uploads=D:\声音"   # 换机器搬数据
 ```
+（Windows 上把这些换成 `.\voicenote.cmd <子命令>`。）
 
 ## 隐私：哪些文字会发给大模型
 

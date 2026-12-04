@@ -10,6 +10,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -177,7 +178,10 @@ def scan(cfg, download=False, mark_seen=False) -> dict:
     if memo:
         sources.append(("icloud", memo))
     elif not cfg.get("watch_dir"):
-        warnings.append("没有找到语音备忘录文件夹（不是 macOS，或还没有录音）。可以在设置里指定文件夹，或直接上传音频文件。")
+        if sys.platform == "darwin":
+            warnings.append("没有找到语音备忘录文件夹（还没有录音）。可以在设置里指定文件夹，或直接上传音频文件。")
+        else:
+            warnings.append("这个系统上没有「语音备忘录」可以同步：用「上传音频文件」，或在设置里填一个放着录音的文件夹。")
     up = upload_dir(cfg)
     if up.exists():
         sources.append(("upload", up))
@@ -208,7 +212,9 @@ def scan(cfg, download=False, mark_seen=False) -> dict:
                 "id": rid, "path": str(p), "name": p.name, "title": m.get("title") or p.stem,
                 "recorded": m.get("recorded") or datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
                 "duration": m.get("duration"), "size": st.st_size, "origin": origin,
-                "state": "syncing" if now - st.st_mtime < SETTLE_SECONDS else "ready",
+                # 上传的文件落盘就是完整的（先写 .part 再改名）；只有 iCloud 同步下来的文件
+                # 才可能出现“写到一半”，最近 60 秒内还在变的不让选
+                "state": "syncing" if (origin == "icloud" and now - st.st_mtime < SETTLE_SECONDS) else "ready",
                 "is_new": rid not in seen, "transcript_id": tdir.name if tdir else None,
             })
         for p in stubs:

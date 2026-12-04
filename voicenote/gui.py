@@ -8,6 +8,7 @@
 import json
 import mimetypes
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -18,8 +19,9 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import config as C
-from . import activity, learning, library, llm, notes, store
+from . import activity, hardware, learning, library, llm, notes, store
 from . import transcript as T
+from .console import setup_stdio
 from .jobs import JobManager
 
 STATIC = Path(__file__).parent / "static"
@@ -37,6 +39,9 @@ STARTUP_WARNINGS = []   # 启动时发现的数据问题（数据放在程序目
 SETTINGS = {
     "watch_dir": ("text", None), "backend": ("choice", BACKENDS), "language": ("text", None),
     "self_name": ("text", None), "notes_language": ("choice", tuple(notes.LANGS)),
+    "device": ("choice", ("auto", "cuda", "cpu", "mps")),
+    "whisper_model": ("text", None), "whisper_batch_size": ("int", (0, 64)), "whisper_cpu_threads": ("int", (0, 64)),
+    "diarization": ("choice", ("auto", "on", "off")),
     "llm_provider": ("choice", ("anthropic", "openai")), "llm_model": ("text", None),
     "llm_base_url": ("text", None), "llm_api_key": ("secret", None), "llm_proofread": ("bool", None), "llm_tidy": ("bool", None),
     "llm_max_output_tokens": ("int", (256, 200000)),
@@ -155,7 +160,8 @@ def known_people(cfg: dict) -> list:
     names.add(cfg.get("self_name", ""))
     try:  # 声纹库里的人（没装 numpy 时跳过）
         from .voiceprint import VoiceDB
-        names.update(n for n, _, _ in VoiceDB(cfg["db_path"]).people())
+        with VoiceDB(cfg["db_path"]) as db:      # 用完就关：Windows 上没关的连接会占着 db 文件
+            names.update(n for n, _, _ in db.people())
     except Exception:
         pass
     return sorted(n for n in names if n)
@@ -335,7 +341,28 @@ class Handler(BaseHTTPRequestHandler):
         cfg = C.load_config()
         self._json({"llm_configured": bool(cfg.get("llm_api_key")), "backend": cfg["backend"],
                     "self_name": cfg["self_name"], "notes_language": cfg["notes_language"],
-                    "language": cfg["language"], "warnings": list(STARTUP_WARNINGS)})
+                    "language": cfg["language"], "warnings": list(STARTUP_WARNINGS),
+                    # 界面按平台改文案：Windows 没有语音备忘录/iCloud，「同步」按钮就是重新扫描
+                    "platform": sys.platform, "can_sync_icloud": sys.platform == "darwin",
+                    "hardware": hardware.cached(cfg)})
+
+    def h_hardware(self, q):
+        """探测本机硬件（要不要用 GPU、批多大）。refresh=1 时跑一次真实的 torch 探测，
+        这样才能确定显卡；探测放在子进程里，网页进程自己不 import torch（省内存、不占显存）。"""
+        cfg = C.load_config()
+        if (q.get("refresh") or ["0"])[0] in ("1", "true", "yes"):
+            code, out, err = _run_hw_probe()
+            if code != 0:
+                activity.error(cfg, "探测硬件", (err or out or "").strip()[-500:] or f"退出码 {code}")
+                self._json({"ok": False, "error": (err or out or "").strip()[-500:], "hardware": hardware.cached(cfg)})
+                return
+            try:
+                info = json.loads(out.strip().splitlines()[-1])
+            except (ValueError, IndexError):
+                info = hardware.cached(cfg)
+            self._json({"ok": True, "hardware": info})
+            return
+        self._json({"ok": True, "hardware": hardware.cached(cfg)})
 
     def h_quit(self, q):
         if self._body_json().get("confirm") is not True:
@@ -689,6 +716,7 @@ class Handler(BaseHTTPRequestHandler):
 
 ROUTES = [
     ("GET", r"/api/state", Handler.h_state),
+    ("GET", r"/api/hardware", Handler.h_hardware),
     ("POST", r"/api/quit", Handler.h_quit),
     ("GET", r"/api/recordings", Handler.h_recordings),
     ("POST", r"/api/sync", Handler.h_sync),
@@ -732,11 +760,25 @@ class VoiceNoteServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
 
+def _run_hw_probe(timeout=120) -> tuple:
+    """在子进程里探测硬件：网页进程不 import torch（省内存，也不提前占住显存）"""
+    from .console import child_env
+    try:
+        r = subprocess.run([sys.executable, "-m", "voicenote.hardware_probe"],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=child_env(),
+                           creationflags=0x08000000 if sys.platform == "win32" else 0)
+        return r.returncode, r.stdout or "", r.stderr or ""
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, "", f"{type(e).__name__}: {e}"
+
+
 def make_server(port: int) -> VoiceNoteServer:
     return VoiceNoteServer(port)
 
 
 def serve(port=None, open_browser=True):
+    setup_stdio()          # Windows 控制台是 GBK：先把标准流换成 UTF-8，否则带符号的提示会崩
     cfg = C.load_config()
     port = port or int(cfg.get("gui_port", 8778))
     srv = make_server(port)

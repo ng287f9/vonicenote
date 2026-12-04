@@ -11,10 +11,13 @@ DEFAULTS = {
     "deepgram_api_key": "",
     "hf_token": "",
     "whisper_model": "large-v3-turbo",
-    "whisper_compute_type": "int8",
+    "whisper_compute_type": "auto",   # auto：GPU 用 float16、CPU 用 int8（也可以写死 int8 / int8_float16 / float16）
+    "whisper_batch_size": 0,          # 0 = 不用批处理（默认，更准）；填 8~16 才启用 BatchedInferencePipeline
+    "whisper_cpu_threads": 0,         # 0 = 自动（最多 16 个线程）
+    "diarization": "auto",            # auto：模型不可用时退化为不区分说话人；on：必须用；off：不区分
     "diarization_model": "pyannote/speaker-diarization-community-1",
     "embedding_model": "pyannote/wespeaker-voxceleb-resnet34-LM",
-    "device": "cpu",               # cpu | mps
+    "device": "auto",                 # auto | cuda | cpu | mps；auto = 有 NVIDIA 卡就用，否则 CPU
     "deepgram_model": "nova-3",
     "deepgram_zh_model": "nova-2",
     "assemblyai_speech_model": "",
@@ -80,8 +83,9 @@ def load_config() -> dict:
 
 
 def save_config(updates: dict) -> None:
-    """把修改合并写进配置文件（只写用户改过的键；文件权限 600，因为里面有 API key）"""
+    """把修改合并写进配置文件（只写用户改过的键；文件权限收紧，因为里面有 API key）"""
     from .transcript import file_lock
+    from .permissions import restrict
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")):   # 读—改—写期间，别的进程不能同时改
         current = {}
@@ -90,5 +94,5 @@ def save_config(updates: dict) -> None:
         current.update(updates)
         tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
         tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.chmod(tmp, 0o600)
+        restrict(tmp)
         os.replace(tmp, CONFIG_PATH)

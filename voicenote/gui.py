@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import config as C
-from . import activity, hardware, learning, library, llm, notes, store
+from . import activity, frozen, hardware, learning, library, llm, notes, store
 from . import transcript as T
 from .console import setup_stdio
 from .jobs import JobManager
@@ -764,7 +764,7 @@ def _run_hw_probe(timeout=120) -> tuple:
     """在子进程里探测硬件：网页进程不 import torch（省内存，也不提前占住显存）"""
     from .console import child_env
     try:
-        r = subprocess.run([sys.executable, "-m", "voicenote.hardware_probe"],
+        r = subprocess.run(frozen.module_argv("hardware_probe"),
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout, env=child_env(),
                            creationflags=0x08000000 if sys.platform == "win32" else 0)

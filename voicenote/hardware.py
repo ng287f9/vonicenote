@@ -31,12 +31,20 @@ def ensure_cuda_dlls() -> list:
     if "dll_dirs" in _CACHE:
         return _CACHE["dll_dirs"]
     handles, dirs = [], []
-    try:
-        import importlib.util
-        spec = importlib.util.find_spec("nvidia")
-        roots = list(spec.submodule_search_locations) if spec and spec.submodule_search_locations else []
-    except (ImportError, ValueError, OSError):
-        roots = []
+    roots = []
+    if getattr(sys, "frozen", False):
+        # 打包成 exe 后没有 site-packages：CUDA 运行时的 DLL 被放在 exe 目录（或 _MEIPASS）下的 nvidia/
+        base = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+        for cand in (base / "nvidia", Path(sys.executable).parent / "nvidia"):
+            if cand.is_dir():
+                roots.append(str(cand))
+    else:
+        try:
+            import importlib.util
+            spec = importlib.util.find_spec("nvidia")
+            roots = list(spec.submodule_search_locations) if spec and spec.submodule_search_locations else []
+        except (ImportError, ValueError, OSError):
+            roots = []
     for root in roots:
         for sub in _CUDA_DLL_SUBDIRS:
             for d in (Path(root) / sub / "bin", Path(root) / sub / "lib"):

@@ -52,6 +52,16 @@ class NativeWindowTest(unittest.TestCase):
         self.assertIn('voicenote.ico', spec)          # 程序图标
         self.assertTrue((ROOT / "packaging" / "voicenote.ico").is_file())
 
+    def test_ffmpeg_bundle_excludes_unnecessary_files(self):
+        """程序只用 ffmpeg / ffprobe；zip 缓存、ffplay、文档不该进包（曾多打 ~220 MB）"""
+        spec = read("packaging/voicenote.spec")
+        self.assertIn('FFMPEG_KEEP = {"ffmpeg.exe", "ffprobe.exe"}', spec)
+        self.assertIn("f.name.lower() in FFMPEG_KEEP", spec)      # 白名单，不是整目录无差别收
+        # 白名单里不能有 ffplay / zip / html；注释里提到它们无妨
+        keep = spec.split("FFMPEG_KEEP =", 1)[1].split("}", 1)[0]
+        for bad in ("ffplay", ".zip", ".html"):
+            self.assertNotIn(bad, keep)
+
     def test_windowed_launcher_guards_absent_stdout(self):
         text = read("packaging/launcher.py")
         self.assertIn("_ensure_streams", text)

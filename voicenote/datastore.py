@@ -97,9 +97,10 @@ def _add_tree(z: zipfile.ZipFile, root: Path, arc: str, skip_audio=True) -> int:
 
 def backup(cfg, reason: str) -> Path:
     """把数据里改了就找不回的部分打包成一个 zip（不含音频）。返回备份文件路径"""
+    from .permissions import restrict
     bdir = Path(cfg["backup_dir"])
     bdir.mkdir(parents=True, exist_ok=True)
-    os.chmod(bdir, 0o700)    # 里面有配置文件（含 API key）
+    restrict(bdir, directory=True)    # 里面有配置文件（含 API key）
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in reason)[:60]
     dest = bdir / f"voicenote-{stamp}-{safe}.zip"
@@ -122,7 +123,7 @@ def backup(cfg, reason: str) -> Path:
                 z.write(copy, f"voiceprints/{db.name}")
         manifest["files"]["transcripts"] = _add_tree(z, Path(cfg["output_dir"]), "transcripts")
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
-    os.chmod(tmp, 0o600)
+    restrict(tmp)
     tmp.replace(dest)
     return dest
 

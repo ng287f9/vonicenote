@@ -26,9 +26,17 @@ def _speed_path() -> Path:
 
 def _probe_duration(path, timeout=15):
     """录音时长（秒）。读不出来返回 None（没有 ffprobe 等）。只用标准库，测试环境里没有 ffprobe 也没关系"""
+    try:                                   # 延迟导入：audio 依赖 numpy，而单元测试只用标准库
+        from .audio import ffprobe
+        probe = ffprobe()
+    except Exception:
+        probe = None
+    if not probe:
+        return None
     try:
-        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
-                           capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                           creationflags=0x08000000 if os.name == "nt" else 0)
         v = float(r.stdout.strip())
         return v if v > 0 else None
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -77,7 +85,18 @@ def record_speed(secs, audio, backend="local", device="cpu") -> None:
 
 def _device_of(cfg, backend):
     """这条任务用什么设备算。只有本地转录受 device 影响（说话人分离、声纹）；云端引擎和设备无关"""
-    return (cfg or {}).get("device", "cpu") if backend == "local" else "-"
+    if backend != "local":
+        return "-"
+    return str((cfg or {}).get("device") or "auto")
+
+
+def _actual_device(out) -> str:
+    """转写稿里记下的实际设备（cuda / cpu / mps）。auto 落到哪张卡，只有子进程知道"""
+    try:
+        from .transcript import load
+        return str(load(out).get("device") or "")
+    except Exception:
+        return ""
 
 
 def estimate(cfg=None, backend="local") -> tuple:
@@ -125,11 +144,17 @@ def _default_run(src, cfg, **kw):
     """在子进程里转写这一条：进程退出时，模型占的内存全部还给系统。
 
     不这么做的话，转完之后模型一直留在服务器进程里（实测一条 8 分钟的录音之后占 6.2 GB，
-    在同一个进程里清掉模型也只收回 70 MB，内存被原生库攥着）"""
+    在同一个进程里清掉模型也只收回 70 MB，内存被原生库攥着）。
+
+    子进程一律用 UTF-8：Windows 控制台默认 GBK，进度里的「✔」「⚠️」会让子进程直接崩，
+    父进程按 GBK 解码也会把中文进度读成乱码（见 console.py）。"""
+    from .console import child_env
+
     progress = kw.pop("progress", None)
     opts = {"path": str(src), "config": str(_config.CONFIG_PATH), **kw}
     argv = [sys.executable, "-m", "voicenote.job_runner", json.dumps(opts, ensure_ascii=False)]
-    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1) as proc:
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                          encoding="utf-8", errors="replace", bufsize=1, env=child_env()) as proc:
         try:
             out = _consume(proc.stdout, progress)
         finally:
@@ -252,7 +277,7 @@ class JobManager:
                 elapsed = finished_at - job["started_at"]
                 self._set(job, transcript_id=Path(out).name)
                 be = job.get("backend") or cfg.get("backend", "local")
-                record_speed(elapsed, job.get("duration"), be, _device_of(cfg, be))
+                record_speed(elapsed, job.get("duration"), be, _actual_device(out) or _device_of(cfg, be))
                 activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=elapsed)
                 self._set(job, status="done", stage="完成", finished_at=finished_at)
             except Exception as e:

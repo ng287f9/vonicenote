@@ -33,7 +33,7 @@ class VoiceDBTest(h.AppTestCase):
         self.db.con.commit()
 
     def tearDown(self):
-        self.db.con.close()
+        self.db.close()
         if self.stubbed:
             sys.modules.pop("numpy", None)
             sys.modules.pop("voicenote.voiceprint", None)

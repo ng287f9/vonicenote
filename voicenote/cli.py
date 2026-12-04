@@ -1,6 +1,5 @@
 import argparse
 import json
-import shutil
 import sys
 from pathlib import Path
 
@@ -71,6 +70,13 @@ def cmd_transcribe(cfg, a):
 
 def _label_interactive(cfg, out_dir: Path):
     db = VoiceDB(cfg["db_path"])
+    try:
+        _label_loop(cfg, out_dir, db)
+    finally:
+        db.close()      # Windows 上没关的连接会一直占着声纹库文件
+
+
+def _label_loop(cfg, out_dir: Path, db):
     data = T.load(out_dir)
     known = [r[0] for r in db.people()]
     print(f"\n=== 标记说话人：{out_dir.name}")
@@ -119,13 +125,13 @@ def _label_interactive(cfg, out_dir: Path):
 def cmd_label(cfg, a):
     out_dir = _dirs(cfg, a.target)[0]
     if a.speaker and a.name:
-        db = VoiceDB(cfg["db_path"])
         data = T.load(out_dir)
         spk = a.speaker.upper() if a.speaker.upper().startswith("S") else f"S{a.speaker}"
         if spk not in data["speakers"]:
             raise SystemExit(f"没有说话人 {spk}，可选：{', '.join(data['speakers'])}")
-        if not _assign(out_dir, data, spk, a.name, db, merge=a.merge):
-            raise SystemExit("已取消，没有改动。确实要合并的话，加上 --merge")
+        with VoiceDB(cfg["db_path"]) as db:
+            if not _assign(out_dir, data, spk, a.name, db, merge=a.merge):
+                raise SystemExit("已取消，没有改动。确实要合并的话，加上 --merge")
         T.save(out_dir, data)
         print(f"✔ {spk} → {a.name}")
     else:
@@ -134,16 +140,20 @@ def cmd_label(cfg, a):
 
 def cmd_reidentify(cfg, a):
     from .pipeline import apply_identification
-    db = VoiceDB(cfg["db_path"])
-    for d in _dirs(cfg, a.target, a.all):
-        data = apply_identification(d, T.load(d), db, cfg)
-        T.save(d, data)
-        named = [f"{s}={m['name']}" for s, m in data["speakers"].items() if m.get("name")]
-        print(f"{d.name}: {', '.join(named) or '无匹配'}")
+    with VoiceDB(cfg["db_path"]) as db:
+        for d in _dirs(cfg, a.target, a.all):
+            data = apply_identification(d, T.load(d), db, cfg)
+            T.save(d, data)
+            named = [f"{s}={m['name']}" for s, m in data["speakers"].items() if m.get("name")]
+            print(f"{d.name}: {', '.join(named) or '无匹配'}")
 
 
 def cmd_people(cfg, a):
-    db = VoiceDB(cfg["db_path"])
+    with VoiceDB(cfg["db_path"]) as db:
+        _people_actions(cfg, a, db)
+
+
+def _people_actions(cfg, a, db):
     if a.action in ("rename", "merge"):
         if len(a.args) != 2:
             raise SystemExit(f"用法：voicenote people {a.action} 旧名 新名")
@@ -171,16 +181,16 @@ def cmd_people(cfg, a):
 
 
 def cmd_calibrate(cfg, a):
-    db = VoiceDB(cfg["db_path"])
-    r = calibrate(db.rows(cfg["embedding_model"]))
-    if r is None:
-        raise SystemExit("数据还不够：至少需要 2 个人，且至少 1 人在 2 段以上录音中被标记过")
-    print(f"同一人得分：{r['same_person'][0]} 次，平均 {r['same_person'][1]:.3f}，最低 {r['same_person'][2]:.3f}")
-    print(f"不同人得分：{r['different_person'][0]} 次，平均 {r['different_person'][1]:.3f}，最高 {r['different_person'][2]:.3f}")
-    print(f"建议阈值：{r['threshold']}（平衡准确率 {r['balanced_accuracy']:.1%}）")
-    if not a.dry_run:
-        db.set_meta("threshold", r["threshold"])
-        print("✔ 已保存。可运行 voicenote reidentify --all 用新阈值重新识别旧录音")
+    with VoiceDB(cfg["db_path"]) as db:
+        r = calibrate(db.rows(cfg["embedding_model"]))
+        if r is None:
+            raise SystemExit("数据还不够：至少需要 2 个人，且至少 1 人在 2 段以上录音中被标记过")
+        print(f"同一人得分：{r['same_person'][0]} 次，平均 {r['same_person'][1]:.3f}，最低 {r['same_person'][2]:.3f}")
+        print(f"不同人得分：{r['different_person'][0]} 次，平均 {r['different_person'][1]:.3f}，最高 {r['different_person'][2]:.3f}")
+        print(f"建议阈值：{r['threshold']}（平衡准确率 {r['balanced_accuracy']:.1%}）")
+        if not a.dry_run:
+            db.set_meta("threshold", r["threshold"])
+            print("✔ 已保存。可运行 voicenote reidentify --all 用新阈值重新识别旧录音")
 
 
 def cmd_sync(cfg, a):
@@ -241,22 +251,41 @@ def cmd_pronounce(cfg, a):
 
 
 def cmd_doctor(cfg, a):
+    from . import hardware
+    from .audio import ffprobe, tool
+    from .permissions import is_private
     from .library import LibraryError, find_memo_dir as find_watch_dir
     ok = lambda b: "✅" if b else "❌"
-    print(f"配置文件：{CONFIG_PATH} {ok(CONFIG_PATH.exists())}")
+    print(f"配置文件：{CONFIG_PATH} {ok(CONFIG_PATH.exists())}"
+          + ("" if not CONFIG_PATH.exists() or is_private(CONFIG_PATH) else "  ⚠ 里面有 API key，但没有限制成只有你能读"))
     from . import datastore
     print(f"程序目录：{datastore.program_dir()}")
     for key in datastore.DATA_KEYS:
         print(f"数据 {key}：{cfg.get(key)}")
     for w in datastore.location_warnings(cfg):
         print(f"⚠ {w}")
-    print(f"ffmpeg：{ok(shutil.which('ffmpeg'))}")
+    print(f"ffmpeg：{ok(tool('ffmpeg'))} {tool('ffmpeg') or '（找不到：转码和播放副本都要它）'}")
+    print(f"ffprobe：{ok(ffprobe())}")
     for mod in ("faster_whisper", "pyannote.audio", "torch"):
         try:
-            __import__(mod)
+            if mod == "pyannote.audio":
+                hardware.import_pyannote()   # 走同一个入口：Windows 上“torchcodec 没装好”的警告和我们无关
+            else:
+                __import__(mod)
             print(f"{mod}：✅")
         except Exception as e:
             print(f"{mod}：❌ {e}")
+    try:
+        info = hardware.save_cache(cfg)   # 顺便把探测结果缓存给网页界面用
+        print(f"硬件：{hardware.summary(cfg)}")
+        print(f"      设备 {info['device']}｜精度 {info['compute_type']}｜批 {info['batch_size']}｜"
+              f"CPU 线程 {info['cpu_threads']}｜说话人分离 {'开' if info['diarization'] else '关'}")
+        if info["device"] == "cuda":
+            print("      提示：GPU 上一小时录音通常只要一分钟左右；显存报错就把「批处理大小」保持 0，或换小一点的模型")
+        elif info["gpu"]:
+            print(f"      ⚠ 检测到 {info['gpu']}，但配置里 device={cfg.get('device')}，没有用上 GPU")
+    except Exception as e:
+        print(f"硬件：❌ {type(e).__name__}: {e}")
     print(f"HF token：{ok(cfg.get('hf_token'))}   AssemblyAI key：{ok(cfg.get('assemblyai_api_key'))}   "
           f"Deepgram key：{ok(cfg.get('deepgram_api_key'))}")
     try:
@@ -272,7 +301,7 @@ def cmd_doctor(cfg, a):
         except PermissionError:
             pass
     print(f"语音备忘录文件夹：{d or '未找到'} {ok(readable)}"
-          + ("" if readable else "（需要给终端“完全磁盘访问权限”）"))
+          + ("" if readable else "（macOS 需要给终端“完全磁盘访问权限”；Windows 请用上传或设置里的录音文件夹）"))
     print(f"默认后端：{cfg['backend']}   语言：{cfg['language']}   我的名字：{cfg['self_name']}")
     print(f"输出目录：{cfg['output_dir']}")
     print(f"声纹库：{cfg['db_path']}")
@@ -281,7 +310,37 @@ def cmd_doctor(cfg, a):
     print(f"学习记录目录：{cfg['learning_dir']}")
 
 
+def cmd_migrate(cfg, a):
+    """把另一台电脑（常见是 macOS）上的 VoiceNotes 数据搬过来"""
+    from .migrate import migrate
+    maps = []
+    for item in a.audio_map or []:
+        if "=" not in item:
+            raise SystemExit(f"--audio-map 要写成「旧目录=新目录」，收到的是：{item}")
+        old, new = item.split("=", 1)
+        maps.append((old, new))
+    rep = migrate(cfg, a.source, dry_run=a.dry_run, audio_maps=maps, progress=print)
+    print()
+    print(f"转写稿 {rep['transcripts']} 份（改编号 {rep['renamed']} 份，找到原录音 {rep['audio_linked']} 份）")
+    print(f"声纹库改了 {rep['voiceprint_rows']} 组来源路径｜学习记录 {rep['learning']} 个文件｜其它文件 {len(rep['copied'])} 个")
+    for w in rep["warnings"]:
+        print(f"⚠ {w}")
+    if a.dry_run:
+        print("\n（这是 --dry-run，什么都没写。去掉 --dry-run 才是真的搬）")
+    else:
+        print(f"\n✔ 搬完了。转写稿在 {cfg['output_dir']}，声纹库 {cfg['db_path']}")
+        print("  接着运行 voicenote doctor 看一眼，再运行 voicenote 打开网页界面。")
+
+
+def cmd_download_model(cfg, a):
+    """下载本地转写模型（多连接 + 断点续传）。参数原样交给 model_download.main"""
+    from .model_download import main as download_main
+    return download_main(a.argv)
+
+
 def main(argv=None):
+    from .console import setup_stdio
+    setup_stdio()        # Windows 控制台是 GBK：✔ / ⚠️ / ✅ 之类的符号会让 print 直接抛 UnicodeEncodeError
     cfg = load_config()
     from . import datastore
     # 数据位置检查；程序升级后第一次启动先备份数据（见 datastore.py）
@@ -357,6 +416,17 @@ def main(argv=None):
 
     p = sub.add_parser("doctor", help="检查安装和配置")
     p.set_defaults(fn=cmd_doctor)
+
+    p = sub.add_parser("migrate", help="把另一台电脑（比如 macOS）上的 VoiceNotes 数据搬过来")
+    p.add_argument("source", help="那台电脑上的 ~/VoiceNotes（已经拷到本机的位置）")
+    p.add_argument("--dry-run", action="store_true", help="只说明会怎么改，不写任何文件")
+    p.add_argument("--audio-map", action="append", metavar="旧目录=新目录",
+                   help="录音原文件的旧路径前缀换成新路径，可以写多次；不写就靠播放副本")
+    p.set_defaults(fn=cmd_migrate)
+
+    p = sub.add_parser("download-model", help="下载本地转写模型（多连接、断点续传）", add_help=False)
+    p.add_argument("argv", nargs=argparse.REMAINDER)
+    p.set_defaults(fn=cmd_download_model)
 
     a = ap.parse_args(argv)
     try:

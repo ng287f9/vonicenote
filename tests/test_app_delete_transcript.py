@@ -78,7 +78,10 @@ class DeleteTranscriptTest(h.AppTestCase):
         outside.mkdir()
         (outside / "transcript.json").write_text("{}")
         (self.tmp / "out").mkdir(exist_ok=True)
-        (self.tmp / "out" / "evil").symlink_to(outside, target_is_directory=True)
+        try:   # Windows 上普通用户没有建符号链接的权限（WinError 1314），这种环境下这项没法验证
+            (self.tmp / "out" / "evil").symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError) as e:
+            self.skipTest(f"这个系统不允许建符号链接：{e}")
         st, _ = self.post("evil", {"confirm": True})
         self.assertEqual(st, 400)
         self.assertTrue((outside / "transcript.json").exists())
@@ -109,13 +112,19 @@ class DeleteTranscriptTest(h.AppTestCase):
         d1 = self.make("tr1", ["你好"])
         d2 = self.make("tr2", ["别的"])
         db = VoiceDB(self.cfg["db_path"])
-        db.add("张三", np.ones((1, 4), dtype=np.float32), "m", str(d1.resolve()), "S1")
-        db.add("李四", np.ones((1, 4), dtype=np.float32), "m", str(d2.resolve()), "S1")
-        db.add("李四", np.ones((1, 4), dtype=np.float32), "m", str(d1.resolve()), "S2")
+        try:
+            db.add("张三", np.ones((1, 4), dtype=np.float32), "m", str(d1.resolve()), "S1")
+            db.add("李四", np.ones((1, 4), dtype=np.float32), "m", str(d2.resolve()), "S1")
+            db.add("李四", np.ones((1, 4), dtype=np.float32), "m", str(d1.resolve()), "S2")
+        finally:
+            db.close()      # Windows 上没关的连接会让临时目录删不掉
         self.post("tr1", {"confirm": True})
         db2 = VoiceDB(self.cfg["db_path"])
-        self.assertEqual({n for n, _, _ in db2.people()}, {"李四"})   # 张三只有这份转写稿的声纹，一起没了
-        self.assertEqual(len(db2.rows("m")), 1)
+        try:
+            self.assertEqual({n for n, _, _ in db2.people()}, {"李四"})   # 张三只有这份转写稿的声纹，一起没了
+            self.assertEqual(len(db2.rows("m")), 1)
+        finally:
+            db2.close()
 
     def test_no_voiceprint_db_is_not_created_by_deleting(self):
         self.make("tr1", ["你好"])

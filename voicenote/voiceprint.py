@@ -19,6 +19,10 @@ def _norm(v: np.ndarray) -> np.ndarray:
 class Embedder:
     def __init__(self, cfg: dict):
         import torch
+
+        from . import hardware
+
+        hardware.import_pyannote()      # 顺便把“torchcodec 没装好”的无关警告压掉
         from pyannote.audio import Inference, Model
 
         name, tok = cfg["embedding_model"], cfg.get("hf_token") or None
@@ -29,13 +33,39 @@ class Embedder:
         if model is None:
             raise RuntimeError(f"无法加载声纹模型 {name}，请检查 hf_token 并在 Hugging Face 上接受模型条款")
         self.torch = torch
-        self.inf = Inference(model, window="whole", device=torch.device(cfg.get("device", "cpu")))
+        hardware.tune_torch(cfg)
+        device = hardware.torch_device(cfg)
+        self.device = str(device)
+        # batch_size 让 pyannote 内部按批算：GPU 上一次几十段，比一段一次快一个数量级
+        batch = 32 if self.device.startswith("cuda") else 1
+        try:
+            self.inf = Inference(model, window="whole", device=device, batch_size=batch)
+        except TypeError:   # 老版本没有 batch_size：结果一样，只是慢一点
+            self.inf = Inference(model, window="whole", device=device)
         self.model_name = name
 
     def embed(self, samples: np.ndarray) -> np.ndarray:
         wav = self.torch.from_numpy(np.ascontiguousarray(samples, dtype=np.float32))[None]
         v = np.asarray(self.inf({"waveform": wav, "sample_rate": SR}), dtype=np.float32).reshape(-1)
         return _norm(v)
+
+    def embed_many(self, chunks: list) -> list:
+        """一次算多段。pyannote 的 Inference 支持成批输入时走批量前向，不支持就退回逐段。"""
+        chunks = [c for c in chunks if len(c)]
+        if not chunks:
+            return []
+        if self.device.startswith("cuda") and len(chunks) > 1:
+            try:
+                lens = [len(c) for c in chunks]
+                if max(lens) == min(lens):      # 批处理要求等长，长度差太多就逐段算
+                    wav = self.torch.from_numpy(np.stack(chunks).astype(np.float32))
+                    out = self.inf({"waveform": wav, "sample_rate": SR})
+                    arr = np.asarray(out, dtype=np.float32).reshape(len(chunks), -1)
+                    return [_norm(v) for v in arr]
+            except Exception:   # 批量失败不影响结果，逐段来
+                pass
+        return [self.embed(c) for c in chunks]
+
 
 
 def cluster_segments(utts: list, min_dur=1.5, chunk=10.0, max_per_speaker=20) -> dict:
@@ -64,8 +94,8 @@ def cluster_segments(utts: list, min_dur=1.5, chunk=10.0, max_per_speaker=20) ->
 def extract_cluster_embeddings(embedder: Embedder, wav: np.ndarray, utts: list) -> dict:
     out = {}
     for spk, segs in cluster_segments(utts).items():
-        vecs = [embedder.embed(wav[int(s * SR):int(e * SR)]) for s, e in segs]
-        vecs = [v for v in vecs if np.all(np.isfinite(v))]
+        chunks = [wav[int(s * SR):int(e * SR)] for s, e in segs]
+        vecs = [v for v in embedder.embed_many(chunks) if v.size and np.all(np.isfinite(v))]
         if vecs:
             out[spk] = np.stack(vecs)
     return out
@@ -176,6 +206,34 @@ class VoiceDB:
         self.con = sqlite3.connect(str(path))
         self.con.execute("PRAGMA foreign_keys=ON")
         self.con.executescript(SCHEMA)
+        self._closed = False
+
+    # -- 连接的生命周期
+    # Windows 上没关掉的连接会一直占着 db 文件（删不掉、换不掉）：所以用完就关，
+    # 也可以 `with VoiceDB(path) as db:`。
+    def close(self) -> None:
+        if self._closing_done():
+            return
+        try:
+            self.con.close()
+        finally:
+            self._closed = True
+
+    def _closing_done(self) -> bool:
+        return bool(getattr(self, "_closed", True))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:      # 解释器退出时 sqlite 模块可能已经拆了：忽略
+            pass
 
     # -- people
     def person_id(self, name: str, create=True):

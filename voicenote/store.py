@@ -149,7 +149,8 @@ def save_voiceprint(cfg, d: Path, data: dict, spk: str, name: str) -> bool:
         if spk not in z.files:
             return False
         vecs = z[spk]
-    VoiceDB(cfg["db_path"]).add(name, vecs, data["embedding_model"], str(Path(d).resolve()), spk)
+    with VoiceDB(cfg["db_path"]) as db:      # 用完就关：Windows 上没关的连接会一直占着 db 文件
+        db.add(name, vecs, data["embedding_model"], str(Path(d).resolve()), spk)
     return True
 
 
@@ -180,7 +181,8 @@ def _db_capture(cfg, pairs):
         from .voiceprint import VoiceDB
     except ImportError:
         return None
-    return {"pairs": [list(p) for p in pairs], "rows": VoiceDB(cfg["db_path"]).export_rows(pairs)}
+    with VoiceDB(cfg["db_path"]) as db:
+        return {"pairs": [list(p) for p in pairs], "rows": db.export_rows(pairs)}
 
 
 def _db_apply(cfg, db) -> None:
@@ -190,7 +192,8 @@ def _db_apply(cfg, db) -> None:
         from .voiceprint import VoiceDB
     except ImportError:
         return
-    VoiceDB(cfg["db_path"]).replace_rows([tuple(p) for p in db["pairs"]], db["rows"])
+    with VoiceDB(cfg["db_path"]) as vdb:
+        vdb.replace_rows([tuple(p) for p in db["pairs"]], db["rows"])
 
 
 def _db_rekey(cfg, source: str, old: str, new: str) -> None:
@@ -198,7 +201,8 @@ def _db_rekey(cfg, source: str, old: str, new: str) -> None:
         from .voiceprint import VoiceDB
     except ImportError:
         return
-    VoiceDB(cfg["db_path"]).rekey(source, old, new)
+    with VoiceDB(cfg["db_path"]) as db:
+        db.rekey(source, old, new)
 
 
 def _clean_name(name) -> str:
@@ -707,7 +711,8 @@ def delete_transcript(cfg, tid: str) -> dict:
         if Path(cfg["db_path"]).exists():   # 没有声纹库就不要凭空创建一个
             try:
                 from .voiceprint import VoiceDB
-                voiceprints = VoiceDB(cfg["db_path"]).remove_source(str(real))
+                with VoiceDB(cfg["db_path"]) as db:
+                    voiceprints = db.remove_source(str(real))
             except ImportError:
                 pass   # 没装 numpy：声纹库本来也用不了
         title = T.load(d).get("title") or tid

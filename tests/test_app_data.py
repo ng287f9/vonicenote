@@ -128,9 +128,11 @@ class UpgradeBackupTest(h.AppTestCase):
         self.assertEqual(self.backups(), [])
 
     def test_backup_files_are_private(self):
+        from voicenote.permissions import is_private
         self.start()
-        self.assertEqual(self.backups()[0].stat().st_mode & 0o777, 0o600)
-        self.assertEqual(Path(self.cfg["backup_dir"]).stat().st_mode & 0o777, 0o700)
+        # POSIX 看权限位，Windows 看 ACL（Windows 的 chmod 只管“只读”那一位，600 没有意义）
+        self.assertTrue(is_private(self.backups()[0]))
+        self.assertTrue(is_private(Path(self.cfg["backup_dir"])))
 
 
 class RetranscribeBackupTest(h.AppTestCase):
@@ -162,7 +164,7 @@ class RetranscribeBackupTest(h.AppTestCase):
         store.edit_utterance(self.cfg, "t", 0, "我改过的")
         (d / "embeddings.npz").write_bytes(b"V1")
         first = self.pipeline.backup_previous(d)
-        self.assertEqual(json.loads((first / "transcript.json").read_text())["utterances"][0]["text"], "我改过的")
+        self.assertEqual(json.loads((first / "transcript.json").read_text(encoding="utf-8"))["utterances"][0]["text"], "我改过的")
         self.assertTrue((first / "history").is_dir())
         self.assertEqual((first / "embeddings.npz").read_bytes(), b"V1")
         (d / "embeddings.npz").write_bytes(b"V2")

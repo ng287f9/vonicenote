@@ -335,12 +335,6 @@ def cmd_migrate(cfg, a):
         print("  接着运行 voicenote doctor 看一眼，再运行 voicenote 打开网页界面。")
 
 
-def cmd_download_model(cfg, a):
-    """下载本地转写模型（多连接 + 断点续传）。参数原样交给 model_download.main"""
-    from .model_download import main as download_main
-    return download_main(a.argv)
-
-
 def main(argv=None):
     from .console import setup_stdio
     setup_stdio()        # Windows 控制台是 GBK：✔ / ⚠️ / ✅ 之类的符号会让 print 直接抛 UnicodeEncodeError
@@ -422,9 +416,10 @@ def main(argv=None):
                    help="录音原文件的旧路径前缀换成新路径，可以写多次；不写就靠播放副本")
     p.set_defaults(fn=cmd_migrate)
 
-    p = sub.add_parser("download-model", help="下载本地转写模型（多连接、断点续传）", add_help=False)
-    p.add_argument("argv", nargs=argparse.REMAINDER)
-    p.set_defaults(fn=cmd_download_model)
+    from . import model_download
+    p = sub.add_parser("download-model", help="下载本地转写模型（多连接、断点续传）")
+    model_download.add_arguments(p)
+    p.set_defaults(fn=model_download.run)
 
     a = ap.parse_args(argv)
     # 数据位置检查；程序升级后第一次启动先备份数据（见 datastore.py）。

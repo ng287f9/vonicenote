@@ -100,7 +100,8 @@ def backup(cfg, reason: str) -> Path:
     from .permissions import restrict
     bdir = Path(cfg["backup_dir"])
     bdir.mkdir(parents=True, exist_ok=True)
-    restrict(bdir, directory=True)    # 里面有配置文件（含 API key）
+    if not restrict(bdir, directory=True):
+        raise OSError(f"无法保护备份目录：{bdir}")
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     safe = "".join(ch if ch.isalnum() or ch in "-._" else "_" for ch in reason)[:60]
     dest = bdir / f"voicenote-{stamp}-{safe}.zip"
@@ -162,7 +163,6 @@ def on_start(cfg, log=print) -> dict:
         st.update(version=__version__, updated=datetime.datetime.now().isoformat(timespec="seconds"),
                   **({"previous": last} if last else {}))
         C.CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        tmp = _state_path().with_suffix(".tmp")
-        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(_state_path())
+        from .transcript import write_atomic
+        write_atomic(_state_path(), json.dumps(st, ensure_ascii=False, indent=2))
     return {"warnings": warnings, "backup": str(made) if made else None}

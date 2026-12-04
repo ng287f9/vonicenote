@@ -163,6 +163,12 @@ class DownloadFileTest(unittest.TestCase):
         self.run_download()
         self.assertEqual(self.srv.requests, [])
 
+    def test_existing_bad_model_of_correct_size_is_replaced(self):
+        self.dest.write_bytes(b"\0" * len(self.payload))
+        self.run_download(sha256=hashlib.sha256(self.payload).hexdigest())
+        self.assertEqual(self.dest.read_bytes(), self.payload)
+        self.assertTrue(self.srv.requests)
+
     def test_size_mismatch_is_reported(self):
         with self.assertRaises(IOError):
             md.download_file(self.srv.url, self.dest, len(self.payload) + 10, workers=4, progress=None)

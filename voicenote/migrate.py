@@ -17,6 +17,7 @@
 可以重复运行：已经导入的不会重复；之后补拷了原录音再运行一次（带 --audio-map），已导入的转写稿会
 **原地升级**（目录改名、source / rec_id 跟着换），不会再生成第二份，你在本机做过的修改也不会丢。
 """
+import filecmp
 import json
 import os
 import re
@@ -38,9 +39,8 @@ def _load_json(path: Path):
 
 
 def _write_json(path: Path, obj, indent=2) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(obj, ensure_ascii=False, indent=indent), encoding="utf-8")
-    tmp.replace(path)
+    from .transcript import write_atomic
+    write_atomic(path, json.dumps(obj, ensure_ascii=False, indent=indent))
 
 
 def _leaf(path: str) -> str:
@@ -49,22 +49,24 @@ def _leaf(path: str) -> str:
 
 
 def _same_path(a, b) -> bool:
+    a, b = Path(a), Path(b)
     try:
-        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+        return a.samefile(b)
     except OSError:
-        return False
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
 
 
 def _translate(path: str, maps) -> str:
     """按「旧路径前缀=新路径前缀」换掉录音原文件的路径"""
     text = str(path or "")
+    normalized = text.replace("\\", "/")
     for old, new in maps:
-        if not old:
-            continue
         norm_old = old.replace("\\", "/").rstrip("/")
-        if text.replace("\\", "/").startswith(norm_old):
-            tail = text.replace("\\", "/")[len(norm_old):].lstrip("/")
-            return str(Path(new) / Path(tail)) if tail else str(Path(new))
+        if normalized == norm_old:
+            return str(Path(new).expanduser().resolve())
+        if normalized.startswith(norm_old + "/"):
+            tail = normalized[len(norm_old) + 1:]
+            return str((Path(new).expanduser() / tail).resolve())
     return text
 
 
@@ -175,6 +177,7 @@ def _migrate_voiceprints(db_src: Path, db_dst: Path, path_map: dict, report: dic
                 _backup_to(src, db_dst)
                 con = sqlite3.connect(str(db_dst))
                 try:
+                    _remember_voiceprints(con, con.execute("SELECT DISTINCT source, speaker FROM embeddings").fetchall())
                     report["voiceprint_sources"] += _remap_db_sources(con, path_map)
                     report["voiceprint_rows"] += con.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
                     con.commit()
@@ -194,6 +197,14 @@ def _migrate_voiceprints(db_src: Path, db_dst: Path, path_map: dict, report: dic
             src.close()
 
 
+def _remember_voiceprints(con: sqlite3.Connection, groups=()) -> set:
+    """重复导入时保留本机对声纹的删除和撤销。"""
+    con.execute("CREATE TABLE IF NOT EXISTS imported_voiceprint_groups(source TEXT, speaker TEXT, PRIMARY KEY(source, speaker))")
+    known = set(con.execute("SELECT source, speaker FROM imported_voiceprint_groups"))
+    con.executemany("INSERT OR IGNORE INTO imported_voiceprint_groups VALUES (?,?)", groups)
+    return known
+
+
 def _merge_voiceprints(src: sqlite3.Connection, db_dst: Path, path_map: dict, report: dict) -> None:
     con = sqlite3.connect(str(db_dst))
     try:
@@ -204,12 +215,10 @@ def _merge_voiceprints(src: sqlite3.Connection, db_dst: Path, path_map: dict, re
         rows = src.execute(
             "SELECT p.name, p.created, e.model, e.source, e.speaker, e.dim, e.vec, e.created "
             "FROM embeddings e JOIN people p ON p.id = e.person_id ORDER BY e.id").fetchall()
-        skip = set()
+        imported = _remember_voiceprints(con, {(row[3], row[4]) for row in rows})
         for name, p_created, model, source, speaker, dim, vec, created in rows:
             new_source = path_map.get(_leaf(source), source)
-            key = (new_source, speaker)
-            if key in have or key in skip:
-                skip.add(key)          # 同一份转写稿同一位说话人本机已经有了（重复运行）：整组不再加
+            if (new_source, speaker) in have or (source, speaker) in imported:
                 continue
             if name not in person_ids:
                 person_ids[name] = con.execute("INSERT INTO people(name, created) VALUES(?,?)",
@@ -242,8 +251,29 @@ def _migrate_seen(src_root: Path, rid_map: dict) -> None:
     _write_json(dst, {"seen": merged})
 
 
-def _migrate_learning(src: Path, dst: Path, name_map: dict, report: dict, say) -> None:
+def _rewrite_learning_rows(source: Path, target: Path, names: dict) -> None:
+    lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+    changed = False
+    for i, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        old_name = row.get("transcript") if isinstance(row, dict) else None
+        if isinstance(old_name, str) and (new_name := names.get(old_name)) and new_name != old_name:
+            row["transcript"] = new_name
+            lines[i] = json.dumps(row, ensure_ascii=False) + "\n"
+            changed = True
+    if changed or source != target:
+        from .transcript import write_atomic
+        write_atomic(target, "".join(lines))
+
+
+def _migrate_learning(src: Path, dst: Path, name_map: dict, local_renames: dict, report: dict, say) -> None:
     """学习记录：词条、纠正记录、词表。corrections.jsonl 里的 transcript 是目录名，跟着改。"""
+    if local_renames:
+        for target in dst.glob("corrections*.jsonl"):
+            _rewrite_learning_rows(target, target, local_renames)
     if not src.is_dir():
         report["warnings"].append("没有学习记录目录，之前学到的词条不会带过来")
         return
@@ -256,19 +286,7 @@ def _migrate_learning(src: Path, dst: Path, name_map: dict, report: dict, say) -
             report["warnings"].append(f"学习记录里已有 {p.name}，保留本机的，跳过")
             continue
         if p.suffix == ".jsonl":
-            out = []
-            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip():
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    out.append(line)
-                    continue
-                if isinstance(row, dict) and row.get("transcript"):
-                    row["transcript"] = name_map.get(row["transcript"], row["transcript"])
-                out.append(json.dumps(row, ensure_ascii=False))
-            target.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+            _rewrite_learning_rows(p, target, name_map)
         else:
             shutil.copy2(p, target)
         report["learning"] += 1
@@ -300,8 +318,16 @@ def _copy_uploads(src_root: Path, dst: Path, report: dict) -> None:
         target = dst / p.name
         if target.exists():
             continue
-        shutil.copy2(p, target)
-        report["copied"].append(f"uploads/{p.name}")
+        # 音频复制完成才以正式文件名出现，失败可重新运行。
+        with tempfile.NamedTemporaryFile(dir=dst, prefix=".", suffix=".part", delete=False) as f:
+            part = Path(f.name)
+        try:
+            shutil.copy2(p, part)
+            if not target.exists():
+                part.replace(target)
+                report["copied"].append(f"uploads/{p.name}")
+        finally:
+            part.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- 主流程
@@ -327,10 +353,12 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
 
     maps = [(str(a), str(b)) for a, b in audio_maps if a and b]
     name_map, path_map, rid_map = {}, {}, {}     # 旧目录名→新目录名；旧目录名→新绝对路径；旧编号→新编号
+    local_renames = {}
 
     # 先把上传的音频拷过来：“原录音在不在新位置”要拷完才知道，它决定录音编号要不要重算
-    upload_names = {p.name for p in (src_root / "uploads").iterdir() if p.is_file()} \
-        if (src_root / "uploads").is_dir() else set()
+    uploads = src_root / "uploads"
+    upload_names = {p.name for p in uploads.iterdir() if p.is_file() and not p.name.startswith(".")} \
+        if uploads.is_dir() else set()
     if not dry_run:
         _copy_uploads(src_root, upload_dst, report)
 
@@ -338,17 +366,26 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
         if not path:
             return False
         p = Path(path)
+        was_uploaded = p.name in upload_names and _same_path(p.parent, upload_dst)
         if p.is_file():
+            if was_uploaded and not filecmp.cmp(uploads / p.name, p, shallow=False):
+                report["warnings"].append(f"上传目录已有不同内容的同名文件：{p}。保留两边数据，跳过关联")
+                return False
             return True
-        # 试运行时还没拷：来源的 uploads 里有同名文件，并且映射到了本机的上传目录，就算“拷完会在”
-        return dry_run and p.name in upload_names and _same_path(p.parent, upload_dst)
+        return dry_run and was_uploaded
 
     dirs = sorted(p for p in src_tr.iterdir() if p.is_dir() and (p / "transcript.json").exists()) if src_tr.is_dir() else []
     if not dirs:
         report["warnings"].append(f"{src_tr} 里没有找到转写稿（transcript.json）")
     say(f"发现 {len(dirs)} 份转写稿，目标目录 {out_root}")
 
-    imported = []        # 这次写进本机、要处理撤销记录的目录
+    local_transcripts = {}
+    if out_root.is_dir():
+        for item in sorted(out_root.iterdir()):
+            local = _load_json(item / "transcript.json")
+            if isinstance(local, dict) and local.get("imported_from"):
+                local_transcripts.setdefault(_leaf(local["imported_from"]), (item, local))
+    history_dirs = []
     for d in dirs:
         data = _load_json(d / "transcript.json")
         if not isinstance(data, dict):
@@ -371,46 +408,49 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
         rid_map[old_rid] = new_rid
         report["transcripts"] += 1
 
-        mine = find_transcript_dir(cfg, new_rid)                       # 本机已经有这条录音（按新编号）
-        earlier = find_transcript_dir(cfg, old_rid) if new_rid != old_rid else None   # 以前导入过、编号还是旧的
         dest = out_root / new_name
-
+        mine = find_transcript_dir(cfg, new_rid)
         if mine is not None:
-            path_map[d.name] = str(mine.resolve())                     # 声纹库指向本机那一份
-            report["warnings"].append(f"{new_name} 已经在本机转写过（{mine.name}），保留本机那份，跳过")
-            say(f"  已存在，跳过：{mine.name}")
-            continue
-        if earlier is not None:
-            # 以前导入时还没有原录音，现在补上了：原地升级这一份（目录改名、source / rec_id 换新），
-            # 你在本机做过的修改一个字不动，也不再生成第二份
-            target = out_root / _with_rid(earlier.name, old_rid, new_rid)
-            path_map[d.name] = str(target.resolve())
-            if dry_run:
-                say(f"  升级（补上了原录音）  {earlier.name}  →  {target.name}")
+            candidate = _load_json(mine / "transcript.json")
+            if not isinstance(candidate, dict) or candidate.get("rec_id") not in (None, "", new_rid):
+                mine = None  # 旧版六位目录后缀只能提示候选，不能覆盖完整编号不符的本机稿件
+        imported = local_transcripts.get(d.name)
+        if imported:
+            earlier, local = imported
+            previous_rid = local.get("rec_id") or old_rid
+            target = earlier
+            if found:
+                target_name = _with_rid(earlier.name, previous_rid, new_rid)
+                if not target_name.endswith("_" + new_rid):
+                    target_name = _with_rid(earlier.name, old_rid, new_rid)
+                if not target_name.endswith("_" + new_rid):
+                    target_name += "_" + new_rid
+                target = out_root / target_name
+            if (mine is not None and mine != earlier) or (target != earlier and target.exists()):
+                report["warnings"].append(f"{d.name}：本机已有独立转写稿，保留两份，跳过音频重新关联")
+                found, target = False, earlier
+            if found and (target != earlier or local.get("source") != old_source or previous_rid != new_rid):
                 report["relinked"] += 1
-                continue
-            if target.exists():
-                report["warnings"].append(f"{target.name} 已存在，没法把 {earlier.name} 改名成它，跳过")
-                path_map[d.name] = str(earlier.resolve())
-                continue
-            try:
-                earlier.rename(target)
-            except OSError as e:
-                report["warnings"].append(f"{earlier.name} 改名失败（{e}）——如果网页界面开着，关掉再试一次")
-                path_map[d.name] = str(earlier.resolve())
-                continue
-            local = _load_json(target / "transcript.json") or {}
-            local["source"], local["rec_id"] = old_source, new_rid
-            _write_json(target / "transcript.json", local)
-            report["relinked"] += 1
-            imported.append(target)
-            say(f"  ✔ 升级 {earlier.name} → {target.name}")
+                say(f"  升级（补上了原录音）  {earlier.name}  →  {target.name}")
+                if not dry_run:
+                    aliases = set(local.get("imported_aliases") or []) | {earlier.name}
+                    local.update(source=old_source, rec_id=new_rid, imported_aliases=sorted(aliases))
+                    # 先原子保存到原目录。若改名失败，下次依然能按来源找到并完成改名。
+                    _write_json(earlier / "transcript.json", local)
+                    if target != earlier:
+                        earlier.rename(target)
+            name_map[d.name] = target.name
+            rid_map[old_rid] = new_rid if found else previous_rid
+            for alias in {d.name, earlier.name, *local.get("imported_aliases", [])}:
+                path_map[alias] = str(target.resolve())
+                if alias != target.name:
+                    local_renames[alias] = target.name
+            history_dirs.append(target)
+            continue
+        if mine is not None or dest.exists():
+            report["warnings"].append(f"{new_name} 已在本机存在，保留本机那份，跳过关联")
             continue
         path_map[d.name] = str(dest.resolve())
-        if dest.exists() and (dest / "transcript.json").exists():
-            report["warnings"].append(f"{new_name} 已存在但编号不同，保留本机那份，跳过 {d.name}")
-            path_map[d.name] = str(dest.resolve())
-            continue
         if new_name != d.name:
             report["renamed"] += 1
         if dry_run:
@@ -419,16 +459,19 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
         data["source"], data["rec_id"] = old_source, new_rid
         data.setdefault("imported_from", str(d))
         out_root.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(d, dest, dirs_exist_ok=True)
-        _write_json(dest / "transcript.json", data)
-        imported.append(dest)
+        with tempfile.TemporaryDirectory(dir=out_root, prefix=".import-") as staging:
+            copied = Path(staging) / "transcript"
+            shutil.copytree(d, copied)
+            _write_json(copied / "transcript.json", data)
+            copied.rename(dest)
+        history_dirs.append(dest)
         say(f"  ✔ {new_name}")
 
     if not dry_run:
-        for tdir in imported:
+        for tdir in history_dirs:
             report["history_files"] += _remap_history(tdir, path_map)
         _migrate_voiceprints(db_src, db_dst, path_map, report)
         _migrate_seen(src_root, rid_map)
-        _migrate_learning(src_root / "learning", Path(cfg["learning_dir"]), name_map, report, say)
+        _migrate_learning(src_root / "learning", Path(cfg["learning_dir"]), name_map, local_renames, report, say)
         _copy_logs(src_root, cfg, report)
     return report

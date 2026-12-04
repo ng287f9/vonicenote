@@ -104,7 +104,8 @@ class HardwareChoiceTest(unittest.TestCase):
         from unittest import mock
         with mock.patch.object(hardware, "resolve_device", return_value="mps"):
             self.assertEqual(hardware.whisper_device({}), "cpu")
-            self.assertEqual(hardware.whisper_compute_type({}), "int8")          # 在 CPU 上算，就按 CPU 的精度
+            self.assertEqual(hardware.whisper_compute_type({}), "int8")
+            self.assertEqual(hardware.whisper_compute_type({"whisper_compute_type": "float16"}), "int8")
             d = hardware.describe({})
             self.assertEqual((d["device"], d["whisper_device"], d["compute_type"]), ("mps", "cpu", "int8"))
             self.assertIn("转写用 CPU", hardware.summary({}))

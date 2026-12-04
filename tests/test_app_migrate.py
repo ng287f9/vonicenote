@@ -152,6 +152,24 @@ class HistoryPathTest(MigrateCase):
         self.assertEqual(rows, [("Alice", new_dir, "S1")])           # 只有新路径上的一行（被还原成撤销记录里的内容）
         self.assertFalse([r for r in rows if r[1].startswith("/Users/")])
 
+    def test_retry_repairs_older_import_and_undo_uses_local_voiceprints(self):
+        mac = self.mac_tree()
+        self.run_migrate(mac)
+        d = Path(self.cfg["output_dir"]) / OLD_NAME
+        history = d / "history" / "000001.json"
+        history.write_text(json.dumps(history_entry("Bob")), encoding="utf-8")
+        self.assertEqual(self.run_migrate(mac)["history_files"], 1)
+        self.assertEqual(self.run_migrate(mac)["history_files"], 0)
+        entry = json.loads(history.read_text(encoding="utf-8"))
+        self.assertEqual(entry["db"]["pairs"], [[str(d.resolve()), "S1"]])
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            return
+        from voicenote import store
+        store.undo(self.cfg, OLD_NAME)
+        self.assertEqual(read_rows(self.cfg["db_path"]), [("Bob", str(d.resolve()), "S1")])
+
     def test_history_of_a_transcript_that_was_skipped_is_not_touched(self):
         """本机已有的那份保留原样，连撤销记录也不改"""
         mac = self.mac_tree()
@@ -318,6 +336,8 @@ class AttachAudioLaterTest(MigrateCase):
         self.assertEqual(read_rows(self.cfg["db_path"]), [("Alice", new_dir, "S1")])     # 没有留在旧路径上的行
         entry = json.loads((Path(self.cfg["output_dir"]) / self.dirs()[0] / "history" / "000001.json").read_text(encoding="utf-8"))
         self.assertEqual(entry["db"]["pairs"], [[new_dir, "S1"]])
+        correction = Path(self.cfg["learning_dir"]) / "corrections.jsonl"
+        self.assertEqual(json.loads(correction.read_text(encoding="utf-8"))["transcript"], self.dirs()[0])
 
     def test_library_now_shows_the_recording_as_already_transcribed(self):
         mac = self.mac_tree()
@@ -327,6 +347,42 @@ class AttachAudioLaterTest(MigrateCase):
         items = [i for i in library.scan(self.cfg)["items"] if i["name"] == "会议.m4a"]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["transcript_id"], self.dirs()[0])        # 不会再被当成“还没转写”
+
+    def test_audio_unavailable_after_relink_preserves_the_import(self):
+        mac = self.mac_tree()
+        self.run_migrate(mac)
+        audio = self.put_audio()
+        self.run_migrate(mac, audio_maps=self.upload_map)
+        dirs = self.dirs()
+        audio.unlink()
+        self.run_migrate(mac, audio_maps=self.upload_map)
+        self.assertEqual(self.dirs(), dirs)
+
+    def test_retry_after_failed_directory_rename_preserves_local_edits(self):
+        from unittest import mock
+        mac = self.mac_tree()
+        self.run_migrate(mac)
+        d = Path(self.cfg["output_dir"]) / OLD_NAME
+        data = T.load(d)
+        data["title"] = "我在 Windows 改的标题"
+        T.save(d, data)
+        self.put_audio()
+        with mock.patch.object(Path, "rename", side_effect=OSError("暂时无法改名")), self.assertRaises(OSError):
+            self.run_migrate(mac, audio_maps=self.upload_map)
+        self.run_migrate(mac, audio_maps=self.upload_map)
+        self.assertEqual(len(self.dirs()), 1)
+        current = Path(self.cfg["output_dir"]) / self.dirs()[0]
+        self.assertEqual(T.load(current)["title"], "我在 Windows 改的标题")
+        self.assertEqual(read_rows(self.cfg["db_path"])[0][1], str(current.resolve()))
+
+    def test_retry_does_not_recreate_a_removed_voiceprint(self):
+        mac = self.mac_tree()
+        self.run_migrate(mac)
+        with contextlib.closing(sqlite3.connect(self.cfg["db_path"])) as con, con:
+            con.execute("DELETE FROM embeddings")
+        self.put_audio()
+        self.run_migrate(mac, audio_maps=self.upload_map)
+        self.assertEqual(read_rows(self.cfg["db_path"]), [])
 
     def test_a_third_run_changes_nothing(self):
         mac = self.mac_tree()
@@ -360,6 +416,16 @@ class UploadsCopiedFirstTest(MigrateCase):
         self.assertEqual(self.dirs(), [f"2026-11-30_1200_会议_{rec_id_for(audio)}"])
         item = next(i for i in library.scan(self.cfg)["items"] if i["name"] == "会议.m4a")
         self.assertEqual(item["transcript_id"], self.dirs()[0])
+
+    def test_existing_different_upload_is_not_attached(self):
+        mac = self.mac_tree(with_uploaded_audio=True)
+        upload = Path(self.cfg["upload_dir"]) / "会议.m4a"
+        upload.parent.mkdir()
+        upload.write_bytes(b"DIFFERENT AUDIO")
+        report = self.run_migrate(mac, audio_maps=self.upload_map)
+        self.assertEqual(report["audio_linked"], 0)
+        self.assertEqual(upload.read_bytes(), b"DIFFERENT AUDIO")
+        self.assertEqual(self.dirs(), [OLD_NAME])
 
     def test_dry_run_knows_the_upload_will_be_there(self):
         mac = self.mac_tree(with_uploaded_audio=True)

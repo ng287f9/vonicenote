@@ -1,5 +1,6 @@
 import json
 import os
+import tempfile
 from pathlib import Path
 
 CONFIG_PATH = Path(os.environ.get("VOICENOTE_CONFIG", Path.home() / ".voicenote" / "config.json"))
@@ -84,7 +85,7 @@ def load_config() -> dict:
 
 def save_config(updates: dict) -> None:
     """把修改合并写进配置文件（只写用户改过的键；文件权限收紧，因为里面有 API key）"""
-    from .transcript import file_lock
+    from .transcript import file_lock, replace_atomic
     from .permissions import restrict
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     with file_lock(CONFIG_PATH.with_name(CONFIG_PATH.name + ".lock")):   # 读—改—写期间，别的进程不能同时改
@@ -92,7 +93,13 @@ def save_config(updates: dict) -> None:
         if CONFIG_PATH.exists():
             current = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
         current.update(updates)
-        tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
-        tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
-        restrict(tmp)
-        os.replace(tmp, CONFIG_PATH)
+        with tempfile.NamedTemporaryFile(dir=CONFIG_PATH.parent, prefix=CONFIG_PATH.name + ".", suffix=".tmp",
+                                         delete=False) as f:
+            tmp = Path(f.name)
+        try:
+            if not restrict(tmp):
+                raise OSError(f"无法保护配置文件：{CONFIG_PATH}")
+            tmp.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+            replace_atomic(tmp, CONFIG_PATH)
+        finally:
+            tmp.unlink(missing_ok=True)

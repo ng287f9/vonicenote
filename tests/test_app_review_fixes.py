@@ -108,7 +108,7 @@ class PipelineReportingTest(unittest.TestCase):
         from voicenote import pipeline
         with mock.patch.object(hardware, "resolve_device", return_value="cuda"):
             self.assertEqual(pipeline.recorded_device({}, "local", {}), "cuda")
-            self.assertEqual(pipeline.recorded_device({}, "local", {"fell_back": "x"}), "cpu")
+            self.assertEqual(pipeline.recorded_device({}, "local", {"device": "cpu", "fell_back": "x"}), "cpu")
             self.assertEqual(pipeline.recorded_device({}, "assemblyai", {}), "-")      # 云端不在本机算
             self.assertEqual(pipeline.recorded_device({}, "deepgram", {"fell_back": "x"}), "-")
 
@@ -141,8 +141,14 @@ class JobDeviceTest(h.AppTestCase):
         self.write_probe(device="cuda", whisper_device="cuda")
         self.assertEqual(jobs._device_of({"device": "auto"}, "local"), "cuda")
         self.assertEqual(jobs._device_of({"device": "cpu"}, "local"), "cpu")            # 写死的就是写死的
-        self.assertEqual(jobs._device_of({"device": "mps"}, "local"), "mps")
+        self.assertEqual(jobs._device_of({"device": "mps"}, "local"), "cpu")
         self.assertEqual(jobs._device_of({"device": "auto"}, "assemblyai"), "-")
+
+    def test_old_probe_does_not_override_new_device_selection(self):
+        self.write_probe(device="cpu", whisper_device="cpu", gpu="RTX 3060 Ti")
+        self.assertEqual(jobs._device_of({"device": "auto"}, "local"), "cuda")
+        self.assertEqual(jobs._device_of({"device": "cuda"}, "local"), "cuda")
+        self.assertEqual(jobs._device_of({"device": "cpu"}, "local"), "cpu")
 
     def test_estimate_uses_history_from_the_same_device(self):
         self.write_probe(device="cuda", whisper_device="cuda")
@@ -152,31 +158,45 @@ class JobDeviceTest(h.AppTestCase):
         self.assertEqual((ratio, known), (0.1, True))        # 用显卡的历史，并且不是“粗估”
 
 
+class WindowsWriteRetryTest(h.AppTestCase):
+    def test_retry_keeps_edit_after_sharing_violation(self):
+        from voicenote import transcript
+        target = self.tmp / "glossary.json"
+        transient = PermissionError("file is busy")
+        transient.winerror = 32
+        replace = transcript.os.replace
+        def delayed_replace(source, destination):
+            if stub.call_count == 1:
+                raise transient
+            replace(source, destination)
+
+        with mock.patch.object(transcript.os, "replace", side_effect=delayed_replace) as stub:
+            transcript.write_atomic(target, "new")
+        self.assertEqual(stub.call_count, 2)
+        self.assertEqual(target.read_text(encoding="utf-8"), "new")
+
+
 # ---------------------------------------------------------------- 配置文件权限
 @unittest.skipUnless(sys.platform == "win32", "icacls 只在 Windows 上")
 class WindowsAclTest(h.AppTestCase):
-    def acl(self, path):
-        return subprocess.run(["icacls", str(path)], capture_output=True, text=True).stdout.lower()
-
     def test_only_me_system_and_administrators_can_read_the_file(self):
-        """原来的缺陷：只授权当前用户，SYSTEM（杀毒、备份）和管理员也被关在门外"""
         f = self.tmp / "secret.json"
         f.write_text("{}", encoding="utf-8")
         self.assertTrue(permissions.restrict(f))
-        out = self.acl(f)
-        self.assertIn("system", out)
-        self.assertIn("administrators", out)
-        self.assertNotIn("everyone", out)
-        self.assertNotIn("builtin\\users", out)
+        self.assertEqual(permissions._windows_allowed_sids(f),
+                         {permissions._windows_user_sid(), "S-1-5-18", "S-1-5-32-544"})
         self.assertTrue(permissions.is_private(f))
+        subprocess.run(["icacls", str(f), "/grant", "*S-1-1-0:R"], capture_output=True, check=True)
+        self.assertFalse(permissions.is_private(f))
 
     def test_directory_grants_are_inherited_by_new_files(self):
         d = self.tmp / "private-dir"
         d.mkdir()
         self.assertTrue(permissions.restrict(d, directory=True))
-        out = self.acl(d)
-        self.assertIn("(oi)(ci)", out)
-        self.assertTrue(permissions.is_private(d))
+        child = d / "secret.json"
+        child.touch()
+        self.assertEqual(permissions._windows_allowed_sids(child), permissions._windows_allowed_sids(d))
+        self.assertTrue(permissions.is_private(child))
 
 
 # ---------------------------------------------------------------- 安装脚本
@@ -200,7 +220,7 @@ class InstallerStaticTest(unittest.TestCase):
         """实测：`uv pip install -e .[local]` 解析 pyannote.audio 的依赖时，把装好的 2.9.1+cu126 换成了
         PyPI 上的 2.15.0+cpu，显卡用不上，脚本却不报错"""
         text = self.SCRIPT.read_text(encoding="utf-8-sig")
-        self.assertRegex(text, r'Install-Packages -Packages \(@\("\.\[local\]"\) \+ \$torchPins\)')
+        self.assertRegex(text, r'Install-Packages -Packages \(@\("\.\[local\]"[^\n]+\) \+ \$torchPins\)')
         self.assertIn("-Index $torchIndex", text)
 
     def test_script_does_not_use_pip_unconditionally(self):

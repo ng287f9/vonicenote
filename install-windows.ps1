@@ -117,40 +117,25 @@ if (-not $installed) {
 # ---------------------------------------------------------------- 3. 转写与声纹依赖
 Write-Host "==> 3/4 装转写与声纹依赖"
 # av 固定 14.2.0：faster-whisper 1.2.x 依赖的 metadata_errors 参数在 av>=19 里被移除了
-Invoke-Checked "安装 av" { Install-Packages -Packages @("av==14.2.0") } | Out-Null
 if ($installed) {
   # 必须把 torch 的版本钉死、并且带上同一个源：不然 uv 解析 pyannote.audio 的依赖时会把已经装好的
   # CUDA 版 torch 换成 PyPI 上最新的 CPU 版（实测：2.9.1+cu126 → 2.15.0+cpu），显卡就用不上了，而且不报错
   Invoke-Checked "安装 VoiceNote 及其依赖" {
-    Install-Packages -Packages (@(".[local]") + $torchPins) -Index $torchIndex -ExtraIndex "https://pypi.org/simple" -More @("-e")
+    Install-Packages -Packages (@(".[local]", "av==14.2.0", "torchcodec==0.7.0") + $torchPins) -Index $torchIndex -ExtraIndex "https://pypi.org/simple" -More @("-e")
   } | Out-Null
 } else {
-  Invoke-Checked "安装 VoiceNote 及其依赖" { Install-Packages -Packages @(".[local]") -More @("-e") } | Out-Null
+  Invoke-Checked "安装 VoiceNote 及其依赖" { Install-Packages -Packages @(".[local]", "av==14.2.0") -More @("-e") } | Out-Null
 }
 # Windows 上 CTranslate2 不会自己去 site-packages\nvidia 里找 DLL，装上这两个轮子，
 # 程序启动时会自动把它们的 bin 目录加进搜索路径（见 voicenote/hardware.py）
 Invoke-Checked "安装 cuBLAS / cuDNN" { Install-Packages -Packages @("nvidia-cublas-cu12", "nvidia-cudnn-cu12==9.*") } | Out-Null
-# torchcodec 的版本要和 torch 对得上，否则 pyannote 一导入就报错；它只是可选加速，装不上不影响转写
-if ($hasUv) {
-  Invoke-Checked "torchcodec" { Install-Packages -Packages @("torchcodec==0.7.0") -More @("--reinstall-package", "torchcodec") } -WarnOnly | Out-Null
-} else {
-  Invoke-Checked "torchcodec" { Install-Packages -Packages @("torchcodec==0.7.0") -More @("--force-reinstall", "--no-deps") } -WarnOnly | Out-Null
-}
 
 Write-Host "==> 检查 GPU"
-function Get-CudaState { (& $py -c "import torch; print(int(torch.cuda.is_available()), torch.__version__)").Trim() }
-$state = Get-CudaState
-if ($LASTEXITCODE -ne 0) { throw "装完以后 import torch 失败了" }
-$hasNvidia = [bool](Get-Command nvidia-smi -ErrorAction SilentlyContinue)
-if ($hasNvidia -and $installed -and -not $state.StartsWith("1")) {
-  # 有显卡、CUDA 版也装过，却被换成了 CPU 版：把钉死的版本装回来再看一次
-  Write-Host "    PyTorch 不是 CUDA 版（$state），重装钉死的版本…" -ForegroundColor Yellow
-  $reinstall = if ($hasUv) { @("--reinstall-package", "torch", "--reinstall-package", "torchaudio") } else { @("--force-reinstall", "--no-deps") }
-  Install-Packages -Packages $torchPins -Index $torchIndex -ExtraIndex "https://pypi.org/simple" -More $reinstall
-  $state = Get-CudaState
-}
+$state = & $py -c "import torch; print(int(torch.cuda.is_available()), torch.__version__)"
+if ($LASTEXITCODE -ne 0 -or "$state" -notmatch '^[01] ') { throw "装完以后 import torch 失败了" }
+if ($installed -and "$state" -notmatch '\+cu126$') { throw "依赖安装后 CUDA 版 PyTorch 被替换：$state" }
 Write-Host "    torch: $state   (第一个数字是 1 表示 CUDA 可用)"
-if ($hasNvidia -and -not $state.StartsWith("1")) {
+if ((Get-Command nvidia-smi -ErrorAction SilentlyContinue) -and "$state" -notmatch '^1 ') {
   Write-Host "⚠ 这台机器有 NVIDIA 显卡，但 PyTorch 没能用上它。先把显卡驱动更新到最新（≥ 525）再重新运行本脚本；转写会先用 CPU。" -ForegroundColor Yellow
 }
 
@@ -176,13 +161,9 @@ if ($SkipFfmpeg) {
 
 # ---------------------------------------------------------------- 配置
 # 已有就不动（里面可能有 key）
-$cfgDir = Join-Path $env:USERPROFILE ".voicenote"
-if (-not (Test-Path "$cfgDir\config.json")) {
-  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-  Copy-Item "$root\config.example.json" "$cfgDir\config.json"
-  & $py -c "from voicenote.permissions import restrict; import sys; restrict(sys.argv[1])" "$cfgDir\config.json"
-  Write-Host "==> 已生成配置：$cfgDir\config.json（HF token、大模型 key 可以在网页界面的「设置」里填）"
-}
+Invoke-Checked "准备本机配置" {
+  & $py -c "from voicenote.config import CONFIG_PATH, save_config; CONFIG_PATH.exists() or save_config({})"
+} | Out-Null
 
 Write-Host ""
 Write-Host "✔ 依赖装好了。"
@@ -190,11 +171,20 @@ Write-Host ""
 
 # ---------------------------------------------------------------- 模型
 # 国内从 Hugging Face 单线程下常常只有 0.1–0.2 MB/s，用仓库自带的多连接下载（约 2 分钟）
-$modelDir = Join-Path $env:USERPROFILE ".voicenote\models\faster-whisper-large-v3-turbo"
+$modelDir = & $py -c "from voicenote.config import CONFIG_PATH; print(CONFIG_PATH.parent / 'models' / 'faster-whisper-large-v3-turbo')"
+if ($LASTEXITCODE -ne 0 -or -not $modelDir) { throw "无法读取本地模型路径" }
+$modelReady = $true
+foreach ($filename in @("model.bin", "config.json", "tokenizer.json", "preprocessor_config.json", "vocabulary.json")) {
+  $modelFile = Get-Item -LiteralPath (Join-Path $modelDir $filename) -ErrorAction SilentlyContinue
+  if (-not $modelFile -or $modelFile.PSIsContainer -or $modelFile.Length -eq 0) { $modelReady = $false; break }
+}
 if ($SkipModel) {
   Write-Host "==> 跳过模型（-SkipModel）。之后运行：.\voicenote.cmd download-model large-v3-turbo --set"
-} elseif (Test-Path (Join-Path $modelDir "model.bin")) {
+} elseif ($modelReady) {
   Write-Host "==> 模型已在本机：$modelDir"
+  Invoke-Checked "关联本地模型" {
+    & $py -c "from voicenote.config import load_config, save_config, CONFIG_PATH; load_config().get('whisper_model') not in ('large-v3-turbo', 'turbo') or save_config({'whisper_model': str(CONFIG_PATH.parent / 'models' / 'faster-whisper-large-v3-turbo')})"
+  } | Out-Null
 } else {
   $go = $true
   if (-not $Yes) {

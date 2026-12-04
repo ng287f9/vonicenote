@@ -91,7 +91,7 @@ voicenote                                       # 打开网页界面（等同 vo
 | 我的名字 | 「教练」默认分析这个人的发言，默认是 `周瑜`。如果你的 `~/.voicenote/config.json` 是旧版生成的，请在「设置」里改成 `周瑜` |
 
 环境变量 `ANTHROPIC_API_KEY`、`OPENAI_API_KEY`、`HF_TOKEN` 等也会被读取。配置文件含 API key：macOS 上权限设为 600，
-Windows 上用 `icacls` 去掉继承、只授权当前账户（`voicenote/permissions.py`）。
+Windows 使用文件 ACL，只授权当前账户、SYSTEM 和本机管理员组。
 
 **权限**：系统设置 → 隐私与安全性 → 完全磁盘访问权限 → 打开运行 voicenote 的「终端」，否则读不到语音备忘录文件夹。
 **手表录音**：iPhone 里打开 iCloud 的「语音备忘录」，Mac 上登录同一个 Apple ID，并打开过语音备忘录 App 让它同步。
@@ -147,7 +147,7 @@ Windows 上用 `icacls` 去掉继承、只授权当前账户（`voicenote/permis
 
 | 位置 | 内容 |
 |---|---|
-| `~/.voicenote/config.json` | 配置（含 API key：macOS 是权限 600，Windows 是只授权当前账户的 ACL）；`state.json` 记录上次是哪个版本的程序读写的数据 |
+| `~/.voicenote/config.json` | 配置（含 API key：macOS 使用权限 600，Windows 使用受限 ACL）；`state.json` 记录上次是哪个版本的程序读写的数据 |
 | `~/.voicenote/hardware.json` | 这台机器的探测结果（显卡、精度、批大小）。网页界面读它来显示，免得为了显示显卡名去常驻 torch |
 | `~/VoiceNotes/transcripts/<录音>/` | `transcript.json`（含你的修改）、`.md`、`.txt`、`audio.m4a`（播放副本）、`summary.zh.md`、`coach.md`、撤销记录 `history/`、重新转写前的备份 `backups/` |
 | `~/VoiceNotes/learning/corrections.jsonl` | 每次修改一行，只追加：改前、改后、哪段录音、谁说的。超过 5MB 时旧的改名存档为 `corrections.<时间>.jsonl`，不删除 |

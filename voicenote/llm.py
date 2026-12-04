@@ -307,9 +307,8 @@ def _save_budget() -> None:
     try:
         p = _budget_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps([{"key": list(k), "max_tokens": v} for k, v in _BUDGET.items()], ensure_ascii=False), encoding="utf-8")
-        tmp.replace(p)
+        from .transcript import write_atomic
+        write_atomic(p, json.dumps([{"key": list(k), "max_tokens": v} for k, v in _BUDGET.items()], ensure_ascii=False))
     except OSError:
         pass
 

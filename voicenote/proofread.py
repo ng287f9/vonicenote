@@ -89,17 +89,16 @@ def _strip_label(text: str, label: str, original: str = "") -> str:
     if not text:
         return text
     out = text.lstrip()
-    while out.startswith("[#"):
-        end = out.find("]")
-        if end < 0:
-            break
-        out = out[end + 1:].lstrip()
-    if label:
-        for sep in (": ", "：", ":"):
-            head = f"{label}{sep}"
-            if out.startswith(head) and not original.lstrip().startswith(head):
-                out = out[len(head):].lstrip()
-                break
+    old = original.lstrip()
+    # 标号可以是正文。只去掉模型额外加上的数字标号。
+    prefix = out.partition("]")[0]
+    if out.startswith("[#") and prefix[2:].isdigit() and out[len(prefix):].startswith("]") and not old.startswith(prefix + "]"):
+        out = out[len(prefix) + 1:].lstrip()
+    if label and not old.startswith((label + ":", label + "：")):
+        for sep in (":", "："):
+            head = label + sep
+            if out.startswith(head):
+                return out[len(head):].lstrip()
     return out
 
 

@@ -125,10 +125,12 @@ def whisper_device(cfg=None) -> str:
 def whisper_compute_type(cfg=None, device=None) -> str:
     """CTranslate2 的计算精度：GPU 用 float16（比 int8_float16 更快且更准），CPU 用 int8。
     device 是 Whisper 实际用的设备（见 whisper_device）；mps 之类 CTranslate2 用不了的，按 CPU 算"""
+    device = device or whisper_device(cfg)
     want = str((cfg or {}).get("whisper_compute_type") or "auto").strip().lower()
+    if device in ("cpu", "mps") and want in ("float16", "int8_float16"):
+        return "int8"
     if want not in ("", "auto"):
         return want
-    device = device or whisper_device(cfg)
     return "float16" if device == "cuda" else "int8"
 
 
@@ -188,6 +190,7 @@ def describe(cfg=None) -> dict:
         "cpu_threads": cpu_threads(cfg),
         "gpu": name if has_cuda else "",
         "vram_mb": vram,
+        "has_mps": mps_available(),
         "device": device,
         "whisper_device": wdev,
         "compute_type": whisper_compute_type(cfg, wdev),
@@ -221,9 +224,8 @@ def save_cache(cfg=None) -> dict:
     try:
         p = cache_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        from .transcript import write_atomic
+        write_atomic(p, json.dumps(info, ensure_ascii=False, indent=2))
     except OSError:
         pass
     return info
@@ -244,6 +246,15 @@ def cached(cfg=None) -> dict:
         info = json.loads(cache_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return cheap
-    cheap.update({k: v for k, v in info.items() if k in cheap})
-    cheap["probed"] = True
+    if not isinstance(info, dict):
+        return cheap
+    want = cheap["device"].strip().lower()
+    cuda = bool(info.get("gpu")) or info.get("device") == "cuda"
+    mps = bool(info.get("has_mps")) or info.get("device") == "mps"
+    device = want if want in ("cpu", "mps") else (
+        "cuda" if cuda else "mps" if want == "auto" and mps else "cpu"
+    )
+    wdev = "cuda" if device == "cuda" else "cpu"
+    cheap.update(gpu=info.get("gpu", ""), vram_mb=info.get("vram_mb", 0), device=device, whisper_device=wdev,
+                 compute_type=whisper_compute_type(cfg, wdev), batch_size=whisper_batch_size(cfg, wdev), probed=True)
     return cheap

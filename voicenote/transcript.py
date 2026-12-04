@@ -2,7 +2,9 @@
 import json
 import os
 import re
+import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 
@@ -61,12 +63,33 @@ def file_lock(path) -> FileLock:
         return _FILE_LOCKS.setdefault(key, FileLock(path))
 
 
+def replace_atomic(source, target) -> None:
+    """Windows 的短暂共享冲突可以重试，其他错误原样抛出。"""
+    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
+        try:
+            os.replace(source, target)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+
+
 def write_atomic(path, text: str) -> None:
-    """先写临时文件再替换，避免写到一半崩溃留下损坏的文件"""
+    """先写到同目录下**唯一**的临时文件，再替换目标。
+
+    用唯一的临时文件名（而不是固定的 xxx.tmp）：两个写入者同时保存时，固定名字会让它们互相覆盖、
+    甚至把对方刚要替换的临时文件换走（并发保存丢数据）。先写临时文件则保证不出现写到一半的坏文件。"""
     path = Path(path)
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        replace_atomic(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def fmt_ts(sec: float) -> str:

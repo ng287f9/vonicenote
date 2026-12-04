@@ -18,6 +18,7 @@ import hashlib
 import json
 import os
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -86,23 +87,21 @@ def _progress_path(part: Path) -> Path:
     return part.with_name(part.name + ".json")
 
 
-def _load_progress(part: Path, size: int) -> set:
-    """上次已经完整写完的段的序号。进度文件缺失、损坏或和这次的参数对不上，就当作什么都没下"""
+def _load_progress(part: Path, identity: dict) -> set:
+    """进度属于同一个来源和版本才可复用。"""
     try:
         data = json.loads(_progress_path(part).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return set()
-    if not isinstance(data, dict) or data.get("size") != size or data.get("chunk") != CHUNK:
+    if not isinstance(data, dict) or data.get("identity") != identity or not isinstance(data.get("done"), list):
         return set()
-    total = (size + CHUNK - 1) // CHUNK
-    return {int(i) for i in data.get("done") or [] if isinstance(i, int) and 0 <= i < total}
+    total = (identity["size"] + CHUNK - 1) // CHUNK
+    return {i for i in data["done"] if type(i) is int and 0 <= i < total}
 
 
-def _save_progress(part: Path, size: int, done: set) -> None:
-    p = _progress_path(part)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"size": size, "chunk": CHUNK, "done": sorted(done)}), encoding="utf-8")
-    os.replace(tmp, p)
+def _save_progress(part: Path, identity: dict, done: set) -> None:
+    from .transcript import write_atomic
+    write_atomic(_progress_path(part), json.dumps({"identity": identity, "done": sorted(done)}))
 
 
 def _sha256(path: Path) -> str:
@@ -114,16 +113,20 @@ def _sha256(path: Path) -> str:
 
 
 # ---------------------------------------------------------------- 下载
-def _download_range(url: str, path: Path, start: int, end: int, errors: list):
+def _download_range(url: str, path: Path, start: int, end: int, size: int, errors: list):
     """下载 [start, end] 这一段，写进 path 的对应位置。失败（重试 RANGE_TRIES 次后）记进 errors，不炸掉别的段"""
     last = None
     for _ in range(RANGE_TRIES):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={start}-{end}"})
             with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                if start > 0 and getattr(r, "status", 206) != 206:
-                    # 服务器不认 Range、回了整个文件：照写会把头部内容写到 start 的位置，整份模型就坏了
+                if r.status == 206:
+                    if r.headers.get("Content-Range") != f"bytes {start}-{end}/{size}":
+                        raise IOError("服务器返回的 Content-Range 与请求不符")
+                elif r.status != 200 or start != 0 or end != size - 1:
                     raise IOError(f"服务器不支持分段下载（HTTP {r.status}）")
+                if r.headers.get("Content-Length") not in (None, str(end - start + 1)):
+                    raise IOError("服务器返回的文件长度与请求不符")
                 with open(path, "r+b") as f:
                     f.seek(start)
                     left = end - start + 1
@@ -135,7 +138,9 @@ def _download_range(url: str, path: Path, start: int, end: int, errors: list):
                         left -= len(block)
                     f.flush()
             return
-        except Exception as e:      # noqa: BLE001  记录后重试
+        except (OSError, ValueError) as e:
+            if isinstance(e, urllib.error.HTTPError):
+                e.close()
             last = e
     errors.append(f"{start}-{end}: {type(last).__name__}: {last}")
 
@@ -146,9 +151,11 @@ def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progr
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
-    if dest.exists() and size and dest.stat().st_size == size:
-        say(f"  已有：{dest.name}")
-        return dest
+    if dest.is_file() and size and dest.stat().st_size == size:
+        if not sha256 or _sha256(dest) == sha256:
+            say(f"  已有：{dest.name}")
+            return dest
+        say(f"  已有的 {dest.name} 校验失败，重新下载")
     if not size:                    # 不知道大小（小文件）：整个读下来，不分段
         with _get(url) as r, open(part, "wb") as f:
             while True:
@@ -160,13 +167,14 @@ def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progr
         say(f"  ✔ {dest.name}")
         return dest
 
-    done = _load_progress(part, size)
+    identity = {"size": size, "chunk": CHUNK, "source": sha256 or hashlib.sha256(url.encode()).hexdigest()}
+    done = _load_progress(part, identity)
     if not part.exists() or part.stat().st_size != size:
         done = set()                # 进度文件在、但 .part 不对：进度作废
         with open(part, "wb") as f:  # 先撑到完整大小，后面按段随机写
             f.truncate(size)
     if not done:
-        _save_progress(part, size, done)
+        _save_progress(part, identity, done)
 
     spans = [(i, i * CHUNK, min((i + 1) * CHUNK - 1, size - 1)) for i in range((size + CHUNK - 1) // CHUNK)]
     todo = [s for s in spans if s[0] not in done]
@@ -181,11 +189,15 @@ def download_file(url: str, dest: Path, size: int, workers: int = WORKERS, progr
                 if not todo or errors:
                     return
                 idx, s, e = todo.pop(0)
-            _download_range(url, part, s, e, errors)
+            _download_range(url, part, s, e, size, errors)
             with lock:
                 if not errors:
-                    done.add(idx)       # 这一段完整写完才登记
-                    _save_progress(part, size, done)
+                    try:
+                        _save_progress(part, identity, done | {idx})
+                    except OSError as exc:
+                        errors.append(f"无法保存下载进度：{exc}")
+                    else:
+                        done.add(idx)
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(workers, len(todo) or 1)))]
     for t in threads:
@@ -232,19 +244,16 @@ def download_repo(model: str, dest_dir=None, workers: int = WORKERS, endpoint: s
     return target
 
 
-def main(args=None):
-    import argparse
-    from .console import setup_stdio
-    setup_stdio()
-    ap = argparse.ArgumentParser(prog="voicenote download-model", description="下载本地转写模型（多连接、断点续传）")
+def add_arguments(ap):
     ap.add_argument("model", nargs="?", default=None, help="large-v3-turbo（默认）/ medium / small / owner/repo")
     ap.add_argument("--dir", help="存到哪个目录（默认 ~/.voicenote/models/<仓库名>）")
     ap.add_argument("--workers", type=int, default=WORKERS, help=f"同时几个连接（默认 {WORKERS}）")
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT, help="镜像地址，例如 https://hf-mirror.com")
     ap.add_argument("--set", action="store_true", help="下完把配置里的 whisper_model 改成这个本地目录")
-    a = ap.parse_args(args)
-    from .config import load_config, save_config
-    cfg = load_config()
+
+
+def run(cfg, a):
+    from .config import save_config
     model = a.model or cfg.get("whisper_model") or "large-v3-turbo"
     if Path(str(model)).expanduser().is_dir():
         print(f"{model} 已经是本地目录，不用下载")
@@ -257,6 +266,17 @@ def main(args=None):
     else:
         print(f"要让程序用它：voicenote download-model {model} --set")
     return 0
+
+
+def main(args=None):
+    import argparse
+    from .config import load_config
+    from .console import setup_stdio
+
+    setup_stdio()
+    ap = argparse.ArgumentParser(prog="voicenote download-model", description="下载本地转写模型（多连接、断点续传）")
+    add_arguments(ap)
+    return run(load_config(), ap.parse_args(args))
 
 
 if __name__ == "__main__":

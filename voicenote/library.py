@@ -157,9 +157,8 @@ def _load_seen() -> dict:
 def _save_seen(seen: dict) -> None:
     p = _seen_path()
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"seen": seen}, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, p)
+    from .transcript import write_atomic
+    write_atomic(p, json.dumps({"seen": seen}, ensure_ascii=False))
 
 
 def scan(cfg, download=False, mark_seen=False) -> dict:

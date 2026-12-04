@@ -31,7 +31,7 @@ def recorded_device(cfg, backend: str, run_info: dict) -> str:
     记成请求的设备，一次降级就会把“显卡很快”的历史搅乱。"""
     if backend != "local":
         return "-"
-    return "cpu" if (run_info or {}).get("fell_back") else hardware.resolve_device(cfg)
+    return run_info.get("device") or hardware.whisper_device(cfg)
 
 
 def report_run_info(run_info: dict, progress) -> None:

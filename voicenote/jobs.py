@@ -76,9 +76,8 @@ def record_speed(secs, audio, backend="local", device="cpu") -> None:
                     "backend": backend, "device": device, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
         p = _speed_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(p.name + ".tmp")
-        tmp.write_text(json.dumps({"speeds": cur}, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, p)
+        from .transcript import write_atomic
+        write_atomic(p, json.dumps({"speeds": cur}, ensure_ascii=False))
     except OSError:
         pass
 
@@ -92,12 +91,12 @@ def _device_of(cfg, backend):
         return "-"
     want = str((cfg or {}).get("device") or "auto").strip().lower()
     if want in ("cpu", "mps"):
-        return want
+        return "cpu"
     try:
         from . import hardware
         cached = hardware.cached(cfg)
-        if cached.get("probed") and cached.get("device") in ("cuda", "mps", "cpu"):
-            return cached["device"]
+        if cached.get("probed"):
+            return cached["whisper_device"]
     except Exception:
         pass
     return want
@@ -288,9 +287,10 @@ class JobManager:
                                 progress=lambda s, j=job, c=cfg: self._progress(j, c, s))
                 finished_at = time.time()
                 elapsed = finished_at - job["started_at"]
-                self._set(job, transcript_id=Path(out).name)
                 be = job.get("backend") or cfg.get("backend", "local")
-                record_speed(elapsed, job.get("duration"), be, _actual_device(out) or _device_of(cfg, be))
+                actual = _actual_device(out) or _device_of(cfg, be)
+                self._set(job, transcript_id=Path(out).name, device=actual)
+                record_speed(elapsed, job.get("duration"), be, actual)
                 activity.log(cfg, "转录完成", _summary(out, job), target=job["title"], secs=elapsed)
                 self._set(job, status="done", stage="完成", finished_at=finished_at)
             except Exception as e:

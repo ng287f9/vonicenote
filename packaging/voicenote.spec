@@ -34,17 +34,16 @@ for sub in ("cublas", "cudnn", "cuda_nvrtc"):
         for f in sorted(d.glob("*.dll")):
             binaries.append((str(f), f"nvidia/{sub}/bin"))
 
-# 随包的 ffmpeg：audio.py 冻结后会在 _MEIPASS/.runtime/ffmpeg 下找它
+# 随包的 ffmpeg：程序只用 ffmpeg（转码 / 播放副本）和 ffprobe（读时长）。
+# audio.py 冻结后在 _MEIPASS/.runtime/ffmpeg/ffmpeg-*/bin/ 下找它们，目录结构要照搬。
+# 只收这两个 exe：ffmpeg.zip（下载缓存）、ffplay.exe、doc/、presets/ 都是冗余，别打进包。
+FFMPEG_KEEP = {"ffmpeg.exe", "ffprobe.exe"}
 runtime_ffmpeg = ROOT / ".runtime" / "ffmpeg"
 if runtime_ffmpeg.is_dir():
     for f in sorted(runtime_ffmpeg.rglob("*")):
-        if not f.is_file():
-            continue
-        rel = f.relative_to(ROOT).parent.as_posix()
-        if f.suffix.lower() in (".exe", ".dll"):
+        if f.is_file() and f.name.lower() in FFMPEG_KEEP:
+            rel = f.relative_to(ROOT).parent.as_posix()
             binaries.append((str(f), rel))
-        else:
-            datas.append((str(f), rel))
 
 hiddenimports = (
     collect_submodules("faster_whisper")

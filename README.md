@@ -220,7 +220,7 @@ powershell -ExecutionPolicy Bypass -File .\install-windows.ps1   # Windows
 - `doctor`、`migrate` 这类命令行子命令要在终端里运行才有输出；双击 exe 走窗口模式，是 windowed 程序，不带黑色控制台。
 - 打包版仍然读 `~/.voicenote/config.json`，数据目录、模型、ffmpeg 都和源码版共用，不需要重新导入。
 - 转写和硬件探测是子进程：冻结后 `python -m` 不再成立，改用 `VoiceNote.exe --voicenote-internal=job_runner|hardware_probe` 再启自己（见 `voicenote/frozen.py`）。
-- 文件比较大（torch + CUDA 运行时 + WebView2 + 模型依赖都在里面）；模型和 ffmpeg 不进包，仍按原来的位置读取。
+- 文件比较大（torch + CUDA 运行时 + WebView2 + 转写依赖都在里面，约 6.3 GB）；ffmpeg 只收程序要用的 `ffmpeg.exe` / `ffprobe.exe`。转写模型不进包，仍按 `~/.voicenote/models` 的位置读取。
 
 ## 命令行（可选）
 

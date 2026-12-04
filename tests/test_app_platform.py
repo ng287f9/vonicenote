@@ -42,6 +42,18 @@ class ConsoleEncodingTest(unittest.TestCase):
         self.assertIn("PATH", env)          # 别的变量要原样传下去
 
 
+class ProofreadLabelTest(unittest.TestCase):
+    """模型把行首的说话人标签抄回来时，不能把它写进句子"""
+
+    def test_strips_speaker_and_line_number(self):
+        from voicenote import proofread
+        self.assertEqual(proofread._strip_label("S1: 就是TC这边", "S1"), "就是TC这边")
+        self.assertEqual(proofread._strip_label("周瑜：就是TC这边", "周瑜"), "就是TC这边")
+        self.assertEqual(proofread._strip_label("[#12] S1: 就是TC这边", "S1"), "就是TC这边")
+        self.assertEqual(proofread._strip_label("就是TC这边", "S1"), "就是TC这边")     # 没有标签就不动
+        self.assertEqual(proofread._strip_label("S10: 不是标签", "S1"), "S10: 不是标签")  # 不能误伤 S10
+
+
 class HardwareChoiceTest(unittest.TestCase):
     def test_explicit_devices(self):
         self.assertEqual(hardware.resolve_device({"device": "cpu"}), "cpu")

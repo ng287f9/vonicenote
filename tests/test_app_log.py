@@ -33,7 +33,13 @@ class LogHttpTest(h.AppTestCase):
             hd.update({"X-Requested-With": "voicenote", "Content-Type": "application/json"})
         hd.update(headers or {})
         c.request(method, path, body=json.dumps(body) if body is not None else None, headers=hd)
-        r = c.getresponse()
+        try:
+            r = c.getresponse()
+        except (ConnectionAbortedError, http.client.RemoteDisconnected, ConnectionResetError):
+            # 非法 Host / Origin 时服务端直接 close_connection：Windows 上客户端偶发拿到连接中止
+            # 而不是 403，这和拒绝写入是等价的（本用例只关心「写不进去」）。
+            c.close()
+            return 403, {}
         data = r.read()
         c.close()
         try:

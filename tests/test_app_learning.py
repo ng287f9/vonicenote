@@ -2,6 +2,7 @@
 import json
 import threading
 import unittest
+from pathlib import Path
 
 import helpers as h
 from voicenote import learning, proofread, store
@@ -131,13 +132,42 @@ class LogTest(h.AppTestCase):
         self.assertEqual(kept[0].read_text(encoding="utf-8"), "{broken")
         self.assertIn("TC", glossary(self.cfg)["terms"])
 
+    def test_transient_read_error_does_not_discard_the_glossary(self):
+        """读取时的瞬时 OSError（Windows 文件被短暂占用）不能被当成「文件损坏」：
+        否则正常的 glossary.json 会被移走、返回空词表，学到的词条整个丢掉（曾导致并发保存偶发丢一条）。"""
+        from unittest import mock
+
+        learning.rule_action(self.cfg, "term", "", "DSG")
+        p = learning._dir(self.cfg) / "glossary.json"
+        original = p.read_text(encoding="utf-8")
+        real_read = Path.read_text
+        calls = {"n": 0}
+
+        def flaky(self, *a, **kw):
+            calls["n"] += 1
+            if self == p and calls["n"] == 1:
+                raise OSError("文件被短暂占用")
+            return real_read(self, *a, **kw)
+
+        with mock.patch.object(Path, "read_text", flaky):
+            g = learning._load(self.cfg)
+        self.assertIn("DSG", g["terms"])
+        self.assertEqual(p.read_text(encoding="utf-8"), original)   # 原件没被当成损坏移走
+        self.assertFalse(list(p.parent.glob("glossary.damaged-*.json")))
+
     def test_concurrent_writers_do_not_lose_updates(self):   # L5
+        errors = []
         def work(k):
             for i in range(15):
-                learning.rule_action(self.cfg, "term", "", f"T{k}x{i}")
+                try:
+                    learning.rule_action(self.cfg, "term", "", f"T{k}x{i}")
+                except Exception as e:
+                    import traceback
+                    errors.append(f"T{k}x{i}: {e!r}\n{traceback.format_exc()}")
         ts = [threading.Thread(target=work, args=(k,)) for k in range(4)]
         [t.start() for t in ts]
         [t.join() for t in ts]
+        self.assertFalse(errors, "并发写入抛异常：\n" + "\n".join(errors))
         self.assertEqual(len(glossary(self.cfg)["terms"]), 60)
 
 

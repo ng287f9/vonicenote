@@ -16,6 +16,7 @@ import difflib
 import json
 import re
 import threading
+import time
 from pathlib import Path
 
 from .transcript import CJK, file_lock, join_text, write_atomic
@@ -84,19 +85,33 @@ def _empty_glossary() -> dict:
 def _load(cfg) -> dict:
     p = Path(cfg["learning_dir"]) / "glossary.json"
     g = _empty_glossary()
-    if p.exists():
+    text = None
+    # Windows 上文件可能被杀毒 / 索引 / 另一个进程的原子替换短暂占用：
+    # 这种 OSError 只是「暂时读不到」，绝不能当成文件损坏，否则会把正常的词表移走、丢掉学到的内容。
+    for delay in (0, 0.01, 0.02, 0.04, 0.08, 0.16, 0.25, None):
         try:
-            g.update(json.loads(p.read_text(encoding="utf-8")))
-        except (OSError, ValueError):
-            # 文件损坏时从空词表开始，但先把坏文件另存一份：否则下一次保存就把它覆盖了，学到的内容再也找不回
-            bad = p.with_name(f"glossary.damaged-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
-            try:
-                if not bad.exists():
-                    p.replace(bad)
-            except OSError:
-                pass
-            from . import activity
-            activity.error(cfg, "读取学习记录", f"glossary.json 已损坏，已另存为 {bad.name}，先从空词表开始（原始记录 corrections.jsonl 还在）")
+            text = p.read_text(encoding="utf-8")
+            break
+        except FileNotFoundError:
+            return g                         # 还没建过词表
+        except OSError:
+            if delay is None:
+                raise                        # 反复读不到：如实抛错，不静默清空
+            time.sleep(delay)
+    if text is None:
+        return g
+    try:
+        g.update(json.loads(text))
+    except ValueError:
+        # 只有 JSON 真的坏了才另存一份；原始记录 corrections.jsonl 还在，可以从头重建
+        bad = p.with_name(f"glossary.damaged-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
+        try:
+            if not bad.exists():
+                p.replace(bad)
+        except OSError:
+            pass
+        from . import activity
+        activity.error(cfg, "读取学习记录", f"glossary.json 已损坏，已另存为 {bad.name}，先从空词表开始（原始记录 corrections.jsonl 还在）")
     return g
 
 

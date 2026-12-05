@@ -60,8 +60,15 @@ function toast(msg, kind, action) {
 // 确认对话框：用页面自己的 <dialog>，不用浏览器原生的 confirm()。
 // 原生 confirm 由 WebView / 浏览器画，标题栏会带上页面来源地址；这里完全由应用控制，不会出现任何地址。
 // 返回 Promise<boolean>，用法：if (!await confirmBox("确定删除？")) return;
+//
+// 同一时间只允许一个确认框：界面上只有一个 #dlg-confirm，如果新的确认直接复用并覆盖文案，
+// 旧操作注册的按钮监听器还在，点一下「确定」会把两件事一起确认掉（实测：正在确认删除转写稿时
+// 点窗口 ✕，删除也被确认了）。所以来新的就先把旧的按「取消」结束，绝不会误确认。
+let activeConfirmFinish = null;
+
 function confirmBox(message, okLabel = "继续", cancelLabel = "取消") {
   return new Promise(resolve => {
+    if (activeConfirmFinish) activeConfirmFinish(false);   // 旧的算取消，不能被新的点「确定」捎带确认
     const dlg = $("#dlg-confirm");
     const body = $("#confirm-text");
     const ok = $("#confirm-ok"), cancel = $("#confirm-cancel");
@@ -72,6 +79,7 @@ function confirmBox(message, okLabel = "继续", cancelLabel = "取消") {
     const finish = value => {
       if (done) return;
       done = true;
+      if (activeConfirmFinish === finish) activeConfirmFinish = null;
       dlg.removeEventListener("close", onClose);
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
@@ -84,6 +92,7 @@ function confirmBox(message, okLabel = "继续", cancelLabel = "取消") {
     ok.addEventListener("click", onOk);
     cancel.addEventListener("click", onCancel);
     dlg.addEventListener("close", onClose);
+    activeConfirmFinish = finish;
     dlg.showModal();
     ok.focus();
   });
@@ -491,6 +500,8 @@ async function pollJobs() {
 const inWindow = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.quit);
 
 // 真正执行退出。从「退出按钮」或「窗口右上角 ✕ 的确认框」两条路进来，逻辑只写一遍。
+// 退出前一律先请服务端确认（POST /api/quit）：那里会拒绝「有上传 / 保存在进行」和
+// 「还有转写任务在跑或排队」，桌面窗口也不能绕过这些检查直接关掉。
 async function doQuit() {
   if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return false; }
   const button = $("#btn-quit"), side = $("#side"), main = $("#main");
@@ -503,22 +514,23 @@ async function doQuit() {
     if (await pending === false) {
       if (S.pending === pending) S.pending = null;
       toast("最近一次修改未能保存，请检查后再退出", "warn");
-      return false;
+      return false;                      // 没保存成功就不退，窗口继续可用
     }
-    S.exited = true;
-    S.cur = null;
-    clearTimeout(pollTimer);
-    $("#audio").pause();
+    await api("POST", "/api/quit", { confirm: true });   // 被拒（409）会抛错，往下走 catch
     if (inWindow()) {
-      // 原生窗口：pywebview 关窗口并停服务，不显示“关闭此页面”那一屏
+      // 服务端已经答应退出，这时才放行原生关闭；提前放行会让「保存失败后关窗」丢掉未保存的修改
+      await window.pywebview.api.confirm_quit();
       await window.pywebview.api.quit();
     } else {
-      await api("POST", "/api/quit", { confirm: true });
       side.hidden = main.hidden = true;
       const screen = $("#quit-screen");
       screen.hidden = false;
       screen.focus();
     }
+    S.exited = true;
+    S.cur = null;
+    clearTimeout(pollTimer);
+    $("#audio").pause();
     return true;
   } catch (e) {
     if (e.status === 409) toast(e.message, "warn");
@@ -538,7 +550,7 @@ async function quitVoiceNote() {
 
 // 窗口右上角 ✕：Python 的 closing 事件只负责取消关闭并置标志，页面这里轮询到后弹应用内确认框。
 // （closing 回调里调 evaluate_js 有 WebView2 的 COM 线程限制，不可靠，所以改成页面主动轮询。）
-// 点「退出」→ 先 api.confirm_quit() 放行，再 doQuit() 真销毁窗口；点「取消」→ 什么都不做。
+// 点「退出」→ 交给 doQuit()：等保存完成、服务端同意后才放行原生关闭；点「取消」→ 什么都不做。
 let closeAskBusy = false;
 async function pollCloseRequest() {
   if (!inWindow() || S.exited) return;
@@ -554,9 +566,7 @@ async function pollCloseRequest() {
     try { await window.pywebview.api.report_ui_state("confirm_cancel"); } catch (_) {}
     return;
   }
-  try { await window.pywebview.api.report_ui_state("confirm_quit"); } catch (_) {}
-  await window.pywebview.api.confirm_quit();   // 告诉 Python「这次真的要关」，closing 不再拦截
-  await doQuit();                             // 里面会调 api.quit() 真正销毁窗口
+  await doQuit();                             // 检查都过了它才会调 confirm_quit() + quit() 关窗口
 }
 
 // ------------------------------------------------------------------ 右侧：转写稿

@@ -97,11 +97,30 @@ class NoBrowserArtifactsTest(unittest.TestCase):
         self.assertNotIn("标签页", html)
         self.assertNotIn("浏览器不允许", js)
 
-    def test_quit_uses_window_api_when_embedded(self):
+    def test_window_close_asks_in_app_then_quits(self):
+        py = read("voicenote/window.py")
         js = read("voicenote/static/app.js")
-        self.assertIn("window.pywebview.api.quit()", js)
-        self.assertIn("window.__voicenoteClose", js)
+        # ✕ 触发 closing：未确认时取消关闭 + 置标志；页面轮询到标志后弹应用内确认框；确认后放行
+        self.assertIn("def on_closing", py)
+        self.assertIn("api.request_close()", py)           # closing 只置标志，不在回调里 evaluate_js
+        self.assertIn("return False", py)                  # 未确认 → 取消关闭
+        self.assertIn("if api.confirmed", py)              # 已确认 → 放行
+        self.assertIn("def consume_close_request", py)
+        self.assertIn("def confirm_quit", py)
+        self.assertIn("consume_close_request()", js)      # 页面轮询
+        self.assertIn("function pollCloseRequest", js)
+        self.assertIn("pywebview.api.confirm_quit()", js)
         self.assertIn("confirmBox(\"确定退出 VoiceNote 吗？\"", js)
+        self.assertIn("if (!yes)", js)                     # 点「取消」不退出
+        self.assertIn("confirm_cancel", js)               # 取消会回传状态
+        self.assertNotIn("__voicenoteAskClose", js)        # 不再从 closing 直接 evaluate_js
+        self.assertNotIn("__voicenoteClose", js)
+
+    def test_quit_button_hidden_in_native_window(self):
+        js = read("voicenote/static/app.js")
+        self.assertIn("function applyWindowUI", js)
+        self.assertIn("btn.hidden = embedded", js)
+        self.assertIn("pywebviewready", js)                # api 注入时机不定，ready 后再确认一次
 
     def test_confirm_dialog_is_a_real_dialog_with_buttons(self):
         html = read("voicenote/static/index.html")

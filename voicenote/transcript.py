@@ -64,13 +64,17 @@ def file_lock(path) -> FileLock:
 
 
 def replace_atomic(source, target) -> None:
-    """Windows 的短暂共享冲突可以重试，其他错误原样抛出。"""
-    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, None):
+    """Windows 的短暂共享冲突可以重试，其他错误原样抛出。
+
+    高频并发写时（比如学习记录被多个操作同时保存），杀毒/索引软件偶尔会把文件锁住
+    超过几百毫秒；退避到累计约 2 秒，避免把一个正常的替换误判成永久失败、丢掉这次写入。"""
+    delays = (0.01, 0.02, 0.04, 0.08, 0.16, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25, 0.25)
+    for i, delay in enumerate(delays):
         try:
             os.replace(source, target)
             return
         except OSError as exc:
-            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+            if i == len(delays) - 1 or getattr(exc, "winerror", None) not in (5, 32, 33):
                 raise
             time.sleep(delay)
 

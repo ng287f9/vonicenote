@@ -114,12 +114,16 @@ def run_window(cfg) -> int:
     api.window = window
 
     def on_closing():
-        # 用户点窗口右上角 ✕：先让页面保存 / 走 /api/quit，再关服务和 WebView
-        try:
-            window.evaluate_js("window.__voicenoteClose && window.__voicenoteClose()")
-        except Exception:
-            pass
-        return True
+        """用户点窗口右上角 ✕。
+
+        closing 事件是同步的：handler 返回 False → pywebview 把 args.Cancel 置 True，窗口留着。
+        这里**只取消关闭并置一个标志**，不在这里调 evaluate_js（WinForms 的 closing 回调里
+        调 WebView2 有 COM 线程限制，实测会抛异常、导致确认框弹不出来）。
+        页面通过 js_api 轮询 consume_close_request() 拿到标志后，自己弹应用内确认框。"""
+        if api.confirmed:
+            return True
+        api.request_close()
+        return False       # 取消这次关闭，等确认框的结果
 
     window.events.closing += on_closing
     try:
@@ -138,13 +142,36 @@ class WindowApi:
     def __init__(self, server: WindowServer):
         self.server = server
         self.window = None
+        self.confirmed = False       # 用户已在应用内确认「退出」
+        self._close_requested = False   # 用户点了窗口 ✕，等页面弹确认框
+        self.ui_events = []             # 页面回传的 UI 状态（排查窗口关闭流程用）
+
+    def report_ui_state(self, state):
+        """页面把退出确认流程的关键节点回传（js_api 调用，线程安全）。"""
+        self.ui_events.append(str(state))
+        return True
+
+    def request_close(self):
+        self._close_requested = True
+        return True
+
+    def consume_close_request(self):
+        """页面轮询：拿到 True 就弹一次退出确认框（取走即清零）。"""
+        if self.confirmed or self._close_requested:
+            self._close_requested = False
+            return True
+        return False
+
+    def confirm_quit(self):
+        """确认框点了「退出」：标记放行，随后 quit() 触发的 closing 不再拦截。"""
+        self.confirmed = True
+        return True
 
     def quit(self):
-        """界面里的「退出 VoiceNote」调用：服务收尾后关掉原生窗口"""
-        try:
-            self.server.server.shutdown()
-        except Exception:
-            pass
+        """确认退出后调用：服务收尾，再销毁窗口。destroy() 会再次触发 closing，
+        此时 confirmed 已是 True，on_closing 直接放行。"""
+        self.confirmed = True
+        self.server.stop()
         try:
             if self.window:
                 self.window.destroy()

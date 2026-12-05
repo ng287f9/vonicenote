@@ -490,9 +490,9 @@ async function pollJobs() {
 
 const inWindow = () => !!(window.pywebview && window.pywebview.api && window.pywebview.api.quit);
 
-async function quitVoiceNote() {
-  if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return; }
-  if (!await confirmBox("确定退出 VoiceNote 吗？", "退出", "取消")) return;
+// 真正执行退出。从「退出按钮」或「窗口右上角 ✕ 的确认框」两条路进来，逻辑只写一遍。
+async function doQuit() {
+  if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return false; }
   const button = $("#btn-quit"), side = $("#side"), main = $("#main");
   button.disabled = true;
   const editor = document.activeElement;
@@ -503,41 +503,61 @@ async function quitVoiceNote() {
     if (await pending === false) {
       if (S.pending === pending) S.pending = null;
       toast("最近一次修改未能保存，请检查后再退出", "warn");
-      return;
+      return false;
     }
     S.exited = true;
     S.cur = null;
     clearTimeout(pollTimer);
     $("#audio").pause();
     if (inWindow()) {
-      // 原生窗口：由 pywebview 关掉窗口并停掉服务，不用显示“关闭此标签页”那一屏
+      // 原生窗口：pywebview 关窗口并停服务，不显示“关闭此页面”那一屏
       await window.pywebview.api.quit();
-      return;
+    } else {
+      await api("POST", "/api/quit", { confirm: true });
+      side.hidden = main.hidden = true;
+      const screen = $("#quit-screen");
+      screen.hidden = false;
+      screen.focus();
     }
-    await api("POST", "/api/quit", { confirm: true });
-    side.hidden = main.hidden = true;
-    const screen = $("#quit-screen");
-    screen.hidden = false;
-    screen.focus();
+    return true;
   } catch (e) {
     if (e.status === 409) toast(e.message, "warn");
     else showError(e, "退出 VoiceNote");
+    return false;
   } finally {
     side.inert = main.inert = false;
     button.disabled = S.exited;
   }
 }
 
-// 窗口右上角 ✕：把这个函数挂到 window 上，pywebview 的 closing 事件会调用它做收尾（尽力保存）
-window.__voicenoteClose = function () {
-  if (S.exited) return;
-  try {
-    if (S.pending) S.pending.then(() => {});   // 触发一次已有的保存（fire-and-forget，窗口马上关）
-  } catch (_) { }
-  S.exited = true;
-  clearTimeout(pollTimer);
-  try { $("#audio").pause(); } catch (_) { }
-};
+// 左下角「退出 VoiceNote」按钮（窗口模式下这个按钮会被隐藏，见 init）
+async function quitVoiceNote() {
+  if (!await confirmBox("确定退出 VoiceNote 吗？", "退出", "取消")) return;
+  await doQuit();
+}
+
+// 窗口右上角 ✕：Python 的 closing 事件只负责取消关闭并置标志，页面这里轮询到后弹应用内确认框。
+// （closing 回调里调 evaluate_js 有 WebView2 的 COM 线程限制，不可靠，所以改成页面主动轮询。）
+// 点「退出」→ 先 api.confirm_quit() 放行，再 doQuit() 真销毁窗口；点「取消」→ 什么都不做。
+let closeAskBusy = false;
+async function pollCloseRequest() {
+  if (!inWindow() || S.exited) return;
+  let requested = false;
+  try { requested = await window.pywebview.api.consume_close_request(); } catch (_) { return; }
+  if (!requested || closeAskBusy) return;
+  if (S.uploads) { toast("音频正在上传，请完成后再退出", "warn"); return; }
+  closeAskBusy = true;
+  try { await window.pywebview.api.report_ui_state("confirm_open"); } catch (_) {}
+  const yes = await confirmBox("确定退出 VoiceNote 吗？", "退出", "取消");
+  closeAskBusy = false;
+  if (!yes) {                                // 取消：窗口保持打开
+    try { await window.pywebview.api.report_ui_state("confirm_cancel"); } catch (_) {}
+    return;
+  }
+  try { await window.pywebview.api.report_ui_state("confirm_quit"); } catch (_) {}
+  await window.pywebview.api.confirm_quit();   // 告诉 Python「这次真的要关」，closing 不再拦截
+  await doQuit();                             // 里面会调 api.quit() 真正销毁窗口
+}
 
 // ------------------------------------------------------------------ 右侧：转写稿
 async function openTranscript(id) {
@@ -1697,6 +1717,18 @@ function applyPlatformUI() {
     btn.textContent = "刷新录音列表";
     btn.title = "重新扫描上传的音频和设置里指定的录音文件夹";
   }
+  // exe 原生窗口：没有「标签页要关」这回事，左下角的退出按钮不显示；
+  // 退出走窗口右上角 ✕（或标题栏），由 closing 事件弹应用内确认框。
+  applyWindowUI();
+}
+
+function applyWindowUI() {
+  const embedded = !!(window.pywebview && window.pywebview.api && window.pywebview.api.quit);
+  const btn = $("#btn-quit");
+  if (!btn) return;
+  btn.hidden = embedded;
+  const footer = btn.closest("footer");
+  if (footer) footer.hidden = embedded;
 }
 
 async function loadState() {
@@ -1794,6 +1826,11 @@ function init() {
   title.addEventListener("blur", () => { S.pending = saveTitle(title); });
   initRefs();
   initPlayer();
+  // 原生窗口模式：隐藏左下角退出按钮；pywebview 的 api 注入时机不定，ready 事件后再确认一次
+  applyWindowUI();
+  window.addEventListener("pywebviewready", applyWindowUI);
+  // 窗口右上角 ✕ → Python 的 closing 事件置标志 → 这里轮询到就弹应用内退出确认框
+  setInterval(pollCloseRequest, 250);
   loadState();
   setupFolds();
   refreshLists().catch(e => showError(e));

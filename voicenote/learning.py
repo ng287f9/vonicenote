@@ -85,12 +85,12 @@ def _empty_glossary() -> dict:
 def _load(cfg) -> dict:
     p = Path(cfg["learning_dir"]) / "glossary.json"
     g = _empty_glossary()
-    text = None
+    raw = None
     # Windows 上文件可能被杀毒 / 索引 / 另一个进程的原子替换短暂占用：
     # 这种 OSError 只是「暂时读不到」，绝不能当成文件损坏，否则会把正常的词表移走、丢掉学到的内容。
     for delay in (0, 0.01, 0.02, 0.04, 0.08, 0.16, 0.25, None):
         try:
-            text = p.read_text(encoding="utf-8")
+            raw = p.read_bytes()
             break
         except FileNotFoundError:
             return g                         # 还没建过词表
@@ -98,12 +98,13 @@ def _load(cfg) -> dict:
             if delay is None:
                 raise                        # 反复读不到：如实抛错，不静默清空
             time.sleep(delay)
-    if text is None:
+    if raw is None:
         return g
     try:
-        g.update(json.loads(text))
-    except ValueError:
-        # 只有 JSON 真的坏了才另存一份；原始记录 corrections.jsonl 还在，可以从头重建
+        # 解码和解析都放在这里：字节读到了但内容坏了（含非法 UTF-8），才算文件损坏
+        g.update(json.loads(raw.decode("utf-8")))
+    except (UnicodeDecodeError, ValueError):
+        # 只有内容真的坏了才另存一份；原始记录 corrections.jsonl 还在，可以从头重建
         bad = p.with_name(f"glossary.damaged-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.json")
         try:
             if not bad.exists():

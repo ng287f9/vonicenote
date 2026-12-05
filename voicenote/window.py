@@ -8,9 +8,15 @@
 import socket
 import sys
 import threading
+import time
 from pathlib import Path
 
 from . import config as C
+
+# 点了 ✕ 之后，等页面弹确认框的时间。超过这个时间还没人消费这个请求，就认为页面/桥接没起来，
+# 放行关闭：否则页面脚本出错时窗口会永远关不掉。取得比页面轮询间隔（250ms）宽松得多，
+# 用户连点两下 ✕（间隔远小于 2 秒）不会被误判成「页面没响应」而绕过确认框。
+CLOSE_ASK_TIMEOUT = 2.0
 
 
 class WindowServer:
@@ -122,8 +128,7 @@ def run_window(cfg) -> int:
         页面通过 js_api 轮询 consume_close_request() 拿到标志后，自己弹应用内确认框。"""
         if api.confirmed:
             return True
-        api.request_close()
-        return False       # 取消这次关闭，等确认框的结果
+        return api.request_close()   # True = 页面没响应，放行；False = 取消这次关闭，等确认框
 
     window.events.closing += on_closing
     try:
@@ -144,6 +149,7 @@ class WindowApi:
         self.window = None
         self.confirmed = False       # 用户已在应用内确认「退出」
         self._close_requested = False   # 用户点了窗口 ✕，等页面弹确认框
+        self._close_asked_at = 0.0      # 上次请求弹框的时间（用于页面没响应时的兜底）
         self.ui_events = []             # 页面回传的 UI 状态（排查窗口关闭流程用）
 
     def report_ui_state(self, state):
@@ -151,13 +157,24 @@ class WindowApi:
         self.ui_events.append(str(state))
         return True
 
-    def request_close(self):
+    def request_close(self) -> bool:
+        """用户点了 ✕。返回 True 表示这次直接放行关闭（页面没响应时的兜底）。
+
+        页面正常时：置标志 + 返回 False，让 closing 取消这次关闭，页面轮询到后弹确认框。
+        页面/桥接挂了时：请求一直没人消费，用户再点一次 ✕（或 2 秒后再点）就放行，
+        避免「确认框弹不出来、窗口永远关不掉」。"""
+        now = time.monotonic()
+        if self._close_requested and self._close_asked_at and now - self._close_asked_at > CLOSE_ASK_TIMEOUT:
+            return True                      # 上次请求没人接：页面多半没起来，直接关
         self._close_requested = True
-        return True
+        self._close_asked_at = now
+        return False
 
     def consume_close_request(self):
-        """页面轮询：拿到 True 就弹一次退出确认框（取走即清零）。"""
-        if self.confirmed or self._close_requested:
+        """页面轮询：拿到 True 就弹一次退出确认框（取走即清零）。已经确认退出时不再弹第二次。"""
+        if self.confirmed:
+            return False
+        if self._close_requested:
             self._close_requested = False
             return True
         return False

@@ -103,7 +103,6 @@ class NoBrowserArtifactsTest(unittest.TestCase):
         # ✕ 触发 closing：未确认时取消关闭 + 置标志；页面轮询到标志后弹应用内确认框；确认后放行
         self.assertIn("def on_closing", py)
         self.assertIn("api.request_close()", py)           # closing 只置标志，不在回调里 evaluate_js
-        self.assertIn("return False", py)                  # 未确认 → 取消关闭
         self.assertIn("if api.confirmed", py)              # 已确认 → 放行
         self.assertIn("def consume_close_request", py)
         self.assertIn("def confirm_quit", py)
@@ -122,6 +121,73 @@ class NoBrowserArtifactsTest(unittest.TestCase):
         self.assertIn("btn.hidden = embedded", js)
         self.assertIn("pywebviewready", js)                # api 注入时机不定，ready 后再确认一次
 
+    def test_only_one_confirm_box_at_a_time(self):
+        """两个确认请求不能共用一个对话框：否则正在确认「删除转写稿」时点窗口 ✕，
+        点一次「确定」会把删除也一并确认掉（真机复现过）。"""
+        js = read("voicenote/static/app.js")
+        self.assertIn("let activeConfirmFinish = null", js)
+        self.assertIn("if (activeConfirmFinish) activeConfirmFinish(false)", js)
+
+    def test_native_close_only_allowed_after_all_checks(self):
+        """保存失败 / 服务端拒绝（还有转写任务）时不能预先放行原生关闭，否则窗口一关就丢数据。"""
+        js = read("voicenote/static/app.js")
+        start = js.index("async function doQuit()")
+        end = js.index("// 左下角「退出 VoiceNote」按钮")
+        body = js[start:end]
+        quit_at = body.index('await api("POST", "/api/quit"')
+        confirm_at = body.index("pywebview.api.confirm_quit()")
+        self.assertLess(quit_at, confirm_at, "必须先等服务端同意，再放行原生关闭")
+        self.assertGreater(body.index("await pending === false"), 0)
+
+    def test_close_request_has_a_timeout_fallback(self):
+        """页面脚本/桥接挂了时，✕ 不能永远关不掉；同时连点两下不能绕过确认框。"""
+        py = read("voicenote/window.py")
+        self.assertIn("CLOSE_ASK_TIMEOUT", py)
+        self.assertIn("return api.request_close()", py)
+
+
+class WindowApiCloseTest(unittest.TestCase):
+    """WindowApi 的关闭请求逻辑（不依赖 WebView2，纯 Python 可测）"""
+
+    def api(self):
+        from types import SimpleNamespace
+
+        from voicenote import window
+
+        return window.WindowApi(SimpleNamespace(stop=lambda: None))
+
+    def test_first_close_asks_the_page_and_cancels(self):
+        api = self.api()
+        self.assertFalse(api.request_close())          # False = 取消这次关闭，等确认框
+        self.assertTrue(api.consume_close_request())   # 页面拿到「要弹框」
+        self.assertFalse(api.consume_close_request())  # 取走即清零，不会重复弹
+
+    def test_cancel_then_close_again_asks_again(self):
+        api = self.api()
+        self.assertFalse(api.request_close())
+        self.assertTrue(api.consume_close_request())   # 用户点了「取消」
+        self.assertFalse(api.request_close())          # 再点 ✕ 仍然先弹框
+        self.assertTrue(api.consume_close_request())
+
+    def test_unresponsive_page_lets_a_later_click_close(self):
+        from unittest import mock
+
+        from voicenote import window
+
+        api = self.api()
+        self.assertFalse(api.request_close())
+        with mock.patch.object(window, "CLOSE_ASK_TIMEOUT", -1):   # 模拟「已经过了很久」
+            self.assertTrue(api.request_close())       # 页面没响应：这次直接放行
+        self.assertTrue(api.confirmed is False)         # 没走确认，但不至于关不掉
+
+    def test_confirmed_quit_is_not_asked_again(self):
+        api = self.api()
+        api.confirm_quit()
+        self.assertTrue(api.confirmed)
+        self.assertFalse(api.consume_close_request())  # 已确认退出后不再弹框
+
+
+class ConfirmDialogTest(unittest.TestCase):
     def test_confirm_dialog_is_a_real_dialog_with_buttons(self):
         html = read("voicenote/static/index.html")
         self.assertIn('<dialog id="dlg-confirm">', html)

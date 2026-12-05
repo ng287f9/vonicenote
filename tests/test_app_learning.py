@@ -132,6 +132,17 @@ class LogTest(h.AppTestCase):
         self.assertEqual(kept[0].read_text(encoding="utf-8"), "{broken")
         self.assertIn("TC", glossary(self.cfg)["terms"])
 
+    def test_invalid_utf8_glossary_is_archived_and_rebuilt(self):
+        """内容坏成非法 UTF-8（解码就失败）也要走「另存 + 从空词表重建」，
+        不能因为解码报错就整条保存链直接抛出去。"""
+        p = learning._dir(self.cfg) / "glossary.json"
+        p.write_bytes(b'{"terms": {"bad": "\xff\xfe"}}')
+        learning.rule_action(self.cfg, "term", "", "TC")     # 不该抛异常
+        kept = list(p.parent.glob("glossary.damaged-*.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_bytes(), b'{"terms": {"bad": "\xff\xfe"}}')
+        self.assertIn("TC", glossary(self.cfg)["terms"])
+
     def test_transient_read_error_does_not_discard_the_glossary(self):
         """读取时的瞬时 OSError（Windows 文件被短暂占用）不能被当成「文件损坏」：
         否则正常的 glossary.json 会被移走、返回空词表，学到的词条整个丢掉（曾导致并发保存偶发丢一条）。"""
@@ -140,7 +151,7 @@ class LogTest(h.AppTestCase):
         learning.rule_action(self.cfg, "term", "", "DSG")
         p = learning._dir(self.cfg) / "glossary.json"
         original = p.read_text(encoding="utf-8")
-        real_read = Path.read_text
+        real_read = Path.read_bytes
         calls = {"n": 0}
 
         def flaky(self, *a, **kw):
@@ -149,7 +160,7 @@ class LogTest(h.AppTestCase):
                 raise OSError("文件被短暂占用")
             return real_read(self, *a, **kw)
 
-        with mock.patch.object(Path, "read_text", flaky):
+        with mock.patch.object(Path, "read_bytes", flaky):
             g = learning._load(self.cfg)
         self.assertIn("DSG", g["terms"])
         self.assertEqual(p.read_text(encoding="utf-8"), original)   # 原件没被当成损坏移走

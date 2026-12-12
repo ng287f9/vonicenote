@@ -27,7 +27,9 @@ class NativeWindowTest(unittest.TestCase):
         """pywebview 6 的 create_window 没有 icon 参数，传进去会 TypeError 让窗口进程崩掉；
         图标要给 webview.start(icon=...)。这是真机踩过的坑。"""
         text = read("voicenote/window.py")
-        self.assertIn("webview.start(debug=False, private_mode=False, gui=\"edgechromium\", icon=_icon_path())", text)
+        self.assertIn('gui="edgechromium",', text)
+        self.assertIn('icon=_icon_path(),', text)
+        self.assertIn('storage_path=str(C.CONFIG_PATH.parent / "webview2")', text)
         # create_window(...) 调用块里不能出现 icon=
         start = text.index("webview.create_window(")
         end = text.index("api.window = window")
@@ -144,6 +146,89 @@ class NoBrowserArtifactsTest(unittest.TestCase):
         py = read("voicenote/window.py")
         self.assertIn("CLOSE_ASK_TIMEOUT", py)
         self.assertIn("return api.request_close()", py)
+
+
+class LoadWatchdogTest(unittest.TestCase):
+    """窗口加载超时的兜底：WebView2 偶尔卡住 ExecuteScriptAsync，窗口会只剩空白且不响应。
+    看门狗只在 loaded 事件超时未触发时动作，正常启动不受影响。"""
+
+    @staticmethod
+    def _fake_window(loaded):
+        class _Loaded:
+            def wait(self, timeout=None):
+                return loaded
+
+        class _Events:
+            loaded = _Loaded()
+
+        class _Window:
+            events = _Events()
+
+        return _Window()
+
+    def test_watchdog_does_nothing_when_page_loads(self):
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch.object(window, "_relaunch_window") as relaunch, \
+                mock.patch("os._exit") as hard_exit:
+            t = window._start_load_watchdog(self._fake_window(True), "http://127.0.0.1:1/", timeout=0.1)
+            t.join(5)
+        relaunch.assert_not_called()
+        hard_exit.assert_not_called()
+
+    def test_watchdog_relaunches_once_when_load_never_happens(self):
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch.object(window, "_log_window_hang") as log_hang, \
+                mock.patch.object(window, "_relaunch_window", return_value=True) as relaunch, \
+                mock.patch("os._exit") as hard_exit:
+            t = window._start_load_watchdog(self._fake_window(False), "http://127.0.0.1:1/", timeout=0.1)
+            t.join(5)
+        log_hang.assert_called_once()
+        relaunch.assert_called_once()
+        hard_exit.assert_called_once_with(0)
+
+    def test_watchdog_does_not_restart_twice(self):
+        """已经自动重启过一次还卡住，就只记日志：避免无限重启刷满屏幕。"""
+        import os
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch.dict(os.environ, {window.WINDOW_RETRY_ENV: "1"}), \
+                mock.patch.object(window, "_log_window_hang"), \
+                mock.patch.object(window, "_relaunch_window") as relaunch, \
+                mock.patch("os._exit") as hard_exit:
+            t = window._start_load_watchdog(self._fake_window(False), "http://127.0.0.1:1/", timeout=0.1)
+            t.join(5)
+        relaunch.assert_not_called()
+        hard_exit.assert_not_called()
+
+    def test_relaunch_uses_the_right_entrypoint(self):
+        """源码跑用 -m voicenote，打包后用 exe 自己，参数默认 gui。"""
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch("sys.argv", ["voicenote.exe"]), \
+                mock.patch("subprocess.Popen") as popen, \
+                mock.patch("voicenote.frozen.is_frozen", return_value=False), \
+                mock.patch("sys.executable", r"E:\venv\python.exe"):
+            self.assertTrue(window._relaunch_window())
+            cmd = popen.call_args[0][0]
+            self.assertEqual(cmd, [r"E:\venv\python.exe", "-m", "voicenote", "gui"])
+            self.assertEqual(popen.call_args[1]["env"][window.WINDOW_RETRY_ENV], "1")
+
+        with mock.patch("sys.argv", ["VoiceNote.exe"]), \
+                mock.patch("subprocess.Popen") as popen, \
+                mock.patch("voicenote.frozen.is_frozen", return_value=True), \
+                mock.patch("sys.executable", r"C:\app\VoiceNote.exe"):
+            self.assertTrue(window._relaunch_window())
+            self.assertEqual(popen.call_args[0][0], [r"C:\app\VoiceNote.exe", "gui"])
 
 
 class WindowApiCloseTest(unittest.TestCase):

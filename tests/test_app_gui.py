@@ -79,6 +79,15 @@ class GuiTest(h.AppTestCase):
         self.assertEqual(pcm.read_bytes(), b"\x01\x00")
         self.assertEqual(self.call("GET", "/api/transcripts/t")[0], 200)
 
+    def test_clear_finished_jobs_uses_a_protected_delete_endpoint(self):
+        path = "/api/jobs/completed"
+        self.assertEqual(self.call("DELETE", path, headers={"X-Requested-With": ""})[0], 403)
+        self.assertEqual(self.call("DELETE", path, headers={"Origin": "http://evil.example"})[0], 403)
+        with patch.object(gui, "JOBS") as jobs:
+            jobs.clear_finished.return_value = 3
+            self.assertEqual(self.call("DELETE", path), (200, {"cleared": 3}))
+            jobs.clear_finished.assert_called_once_with()
+
     def test_quit_requires_a_confirmed_local_post(self):
         path = "/api/quit"
         self.assertEqual(self.call("GET", path)[0], 404)

@@ -5,6 +5,7 @@ import json
 import threading
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import helpers as h
@@ -17,6 +18,30 @@ def item(i):
 
 
 class JobsTest(h.AppTestCase):
+    def test_clear_finished_keeps_queued_and_running_jobs(self):
+        gate = threading.Event()
+
+        def run(path, cfg, **kw):
+            gate.wait(5)
+            return str(self.tmp / "out" / "x")
+
+        jm = self.job_manager(run=run)
+        jm.submit([item(0), item(1), item(2)])
+        try:
+            for _ in range(100):
+                snap = jm.snapshot()
+                if snap and snap[0]["status"] == "running":
+                    break
+                time.sleep(0.02)
+            with jm._lock:
+                jm._jobs.insert(0, {"id": 0, "status": "done"})
+                jm._jobs.insert(1, {"id": -1, "status": "failed"})
+            self.assertEqual(jm.clear_finished(), 2)
+            self.assertEqual([j["status"] for j in jm.snapshot()], ["running", "queued", "queued"])
+            self.assertEqual(jm.clear_finished(), 0)
+        finally:
+            gate.set()
+
     def test_trim_never_drops_active_jobs(self):
         gate = threading.Event()
 
@@ -63,6 +88,21 @@ class JobsTest(h.AppTestCase):
         j = jm.snapshot()[0]
         self.assertEqual(j["status"], "failed")
         self.assertIn("boom", j["error"])
+
+
+class ProgressControlsMarkupTest(unittest.TestCase):
+    def test_progress_panel_exposes_fold_and_safe_clear_controls(self):
+        root = Path(__file__).resolve().parents[1]
+        html = (root / "voicenote" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (root / "voicenote" / "static" / "app.js").read_text(encoding="utf-8")
+        css = (root / "voicenote" / "static" / "style.css").read_text(encoding="utf-8")
+        self.assertIn('id="jobs-block"', html)
+        self.assertIn('aria-controls="jobs-list"', html)
+        self.assertIn('id="btn-clear-jobs"', html)
+        self.assertIn('["jobs-block", "jobs"]', js)
+        self.assertIn('api("DELETE", "/api/jobs/completed")', js)
+        self.assertIn('j.status === "queued" || j.status === "running"', js)
+        self.assertIn(".block.folded > :not(.block-title)", css)
 
 
 class CloseTest(h.AppTestCase):

@@ -331,6 +331,11 @@ table.rules td, table.rules th { text-align: left; padding: 4px 6px; border-bott
 .item.working { opacity: .55; pointer-events: none; }
 
 /* 转录进度条：已用时间 / 预计时间 */
+#jobs-block { flex: none; }
+#jobs-block .block-title { align-items: center; flex-wrap: wrap; gap: 6px; }
+#jobs-summary { margin: 0 0 6px; }
+#jobs-list { max-height: 32vh; overflow-y: auto; overscroll-behavior: contain; padding-right: 2px; }
+#jobs-list .job-title { font-weight: 600; overflow-wrap: anywhere; }
 .job-time { margin-top: 2px; }
 .job-bar { height: 4px; border-radius: 99px; background: var(--line); margin-top: 4px; overflow: hidden; }
 .job-bar-fill { height: 100%; background: var(--accent); border-radius: 99px; transition: width .9s linear; }

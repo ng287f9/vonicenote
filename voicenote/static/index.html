@@ -51,8 +51,12 @@
   </section>
 
   <section class="block" id="jobs-block" hidden>
-    <h2>转录进度</h2>
-    <div id="jobs-list" class="list"></div>
+    <div class="block-title">
+      <h2><button class="fold" type="button" aria-expanded="true" aria-controls="jobs-list" aria-label="收起转录进度" title="收起"></button>转录进度 <span id="jobs-count" class="count"></span></h2>
+      <button id="btn-clear-jobs" class="ghost small-btn" type="button" disabled title="只清除已完成或失败的进度记录，不删除录音和转写稿">清除已结束</button>
+    </div>
+    <div id="jobs-summary" class="muted small" role="status" aria-live="polite"></div>
+    <div id="jobs-list" class="list" role="region" aria-label="转录任务进度" tabindex="0"></div>
   </section>
 
   <section class="block grow" id="done-block">

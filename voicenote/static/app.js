@@ -245,14 +245,17 @@ function renderPending() {
 }
 
 // ------------------------------------------------------------------ 删除、重命名「语音备忘录」里的录音
-// 待转录 / 已转录可以分别整体收起，把空间让给另一边；记住上次的状态
+// 待转录 / 转录进度 / 已转录可以分别整体收起；轮询只更新内容，不覆盖折叠状态。
 function setupFolds() {
-  for (const [id, key] of [["pending-block", "pending"], ["done-block", "done"]]) {
+  for (const [id, key] of [["pending-block", "pending"], ["jobs-block", "jobs"], ["done-block", "done"]]) {
     const block = document.getElementById(id), btn = block.querySelector(".fold");
     const apply = on => {
       block.classList.toggle("folded", on);
       btn.setAttribute("aria-expanded", String(!on));
-      btn.title = on ? "展开" : "收起";
+      const action = on ? "展开" : "收起";
+      const label = key === "jobs" ? "转录进度" : key === "pending" ? "待转录" : "已转录";
+      btn.title = action;
+      btn.setAttribute("aria-label", `${action}${label}`);
     };
     let saved = false;
     try { saved = localStorage.getItem("vn.fold." + key) === "1"; } catch (_) { /* 隐私模式 */ }
@@ -367,21 +370,55 @@ function jobTiming(j) {
 }
 
 function renderJobs() {
-  const jobs = S.jobs.slice(-8).reverse();
-  $("#jobs-block").hidden = jobs.length === 0;
+  const active = S.jobs.filter(j => j.status === "queued" || j.status === "running");
+  const finished = S.jobs.filter(j => j.status === "done" || j.status === "failed");
+  // 活跃任务全部保留，避免大批转录时前面的排队 / 运行项被最近完成的任务挤掉；历史只展示最近 8 条。
+  const jobs = [
+    ...active.filter(j => j.status === "running"),
+    ...active.filter(j => j.status === "queued"),
+    ...finished.slice(-8).reverse(),
+  ];
+  const block = $("#jobs-block");
+  block.hidden = jobs.length === 0;
+  const count = { running: 0, queued: 0, done: 0, failed: 0 };
+  for (const j of S.jobs) if (Object.prototype.hasOwnProperty.call(count, j.status)) count[j.status]++;
+  $("#jobs-count").textContent = active.length
+    ? `（运行 ${count.running} · 排队 ${count.queued}）`
+    : `（结束 ${finished.length}）`;
+  $("#jobs-summary").textContent = active.length
+    ? `运行 ${count.running} 条 · 排队 ${count.queued} 条 · 完成 ${count.done} 条 · 失败 ${count.failed} 条；显示全部活跃任务和最近 ${Math.min(8, finished.length)} 条结束记录。`
+    : `共 ${finished.length} 条已结束：完成 ${count.done} 条，失败 ${count.failed} 条。`;
+  $("#btn-clear-jobs").disabled = finished.length === 0;
   const box = $("#jobs-list");
+  const scrollTop = box.scrollTop;
   box.replaceChildren();
   for (const j of jobs) {
     const state = j.status === "done" ? "✔ 完成" : j.status === "failed" ? "✖ 失败" : j.status === "queued" ? "排队中" : j.stage;
     const timing = el("div", { class: "muted small job-time", "data-job": j.id });
     const bar = j.status === "running" ? el("div", { class: "job-bar", "data-job": j.id }, el("div", { class: "job-bar-fill" })) : null;
     box.append(el("div", { class: "job " + j.status },
-      el("div", { text: j.title }),
+      el("div", { class: "job-title", text: j.title }),
       el("div", { class: "muted small", text: state }),
       timing, bar,
       j.error ? el("div", { class: "err small", text: j.error }) : null));
   }
+  box.scrollTop = scrollTop;
   tickJobs();
+}
+
+async function clearFinishedJobs() {
+  const button = $("#btn-clear-jobs");
+  if (button.disabled) return;
+  button.disabled = true;
+  try {
+    const { cleared } = await api("DELETE", "/api/jobs/completed");
+    toast(cleared ? `已清除 ${cleared} 条结束进度记录` : "没有可清除的结束记录");
+    await pollJobs();
+  } catch (e) {
+    showError(e, "清除转录进度");
+  } finally {
+    button.disabled = !S.jobs.some(j => j.status === "done" || j.status === "failed");
+  }
 }
 
 // 每秒只改时间文字和进度条宽度，不重画整块（不会打断你在侧栏里的操作）
@@ -1759,6 +1796,7 @@ async function loadState() {
 function init() {
   $("#btn-sync").addEventListener("click", syncNow);
   $("#btn-transcribe").addEventListener("click", transcribeSelected);
+  $("#btn-clear-jobs").addEventListener("click", clearFinishedJobs);
   $("#btn-settings").addEventListener("click", openSettings);
   $("#btn-quit").addEventListener("click", quitVoiceNote);
   $("#btn-learn").addEventListener("click", openLearn);

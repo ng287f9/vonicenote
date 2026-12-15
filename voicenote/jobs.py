@@ -233,6 +233,13 @@ class JobManager:
             worker.join(timeout)
         return True
 
+    def clear_finished(self) -> int:
+        """只清除已完成 / 失败的进度记录；排队中和运行中的任务及实际转写文件不受影响。"""
+        with self._lock:
+            before = len(self._jobs)
+            self._jobs = [j for j in self._jobs if j["status"] not in ("done", "failed")]
+            return before - len(self._jobs)
+
     def snapshot(self, cfg=None) -> list:
         """所有任务。运行中和排队的带 est_secs（预计总用时）；queue_ahead_secs 是排在前面的任务预计还要多久"""
         with self._lock:

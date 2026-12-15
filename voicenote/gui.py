@@ -129,7 +129,7 @@ OP_LABELS = {
     "h_audio": "播放音频", "h_learning": "读取学习记录", "h_rules": "修改学习词条", "h_get_settings": "读取设置",
     "h_put_settings": "修改设置", "h_get_activity": "读取日志", "h_post_activity": "记录界面报错",
     "h_llm_test": "测试大模型连接", "h_export": "导出转写稿", "h_review_progress": "读取 AI 核对进度",
-    "h_delete_transcript": "删除转写稿",
+    "h_delete_transcript": "删除转写稿", "h_clear_jobs": "清除已结束进度记录",
 }
 KEY_OPS = {"h_sync", "h_upload", "h_transcribe", "h_llm_review", "h_generate", "h_reidentify", "h_identify_rest", "h_put_settings",
            "h_delete_transcript"}
@@ -231,6 +231,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         self._dispatch("PUT")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
 
     def _allowed(self, method) -> bool:
         port = self.server.server_address[1]
@@ -462,6 +465,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def h_jobs(self, q):
         self._json({"jobs": JOBS.snapshot(C.load_config()), "now": time.time()})
+
+    def h_clear_jobs(self, q):
+        """清除已结束的进度记录；不影响排队 / 运行中的任务，也不删除录音或转写稿。"""
+        cleared = JOBS.clear_finished()
+        self.log_msg = f"清除了 {cleared} 条已结束进度记录"
+        self._json({"cleared": cleared})
 
     # ---------------------------------------------------------------- 转写稿
     def h_transcripts(self, q):
@@ -723,6 +732,7 @@ ROUTES = [
     ("POST", r"/api/upload", Handler.h_upload),
     ("POST", r"/api/transcribe", Handler.h_transcribe),
     ("GET", r"/api/jobs", Handler.h_jobs),
+    ("DELETE", r"/api/jobs/completed", Handler.h_clear_jobs),
     ("GET", r"/api/transcripts", Handler.h_transcripts),
     ("GET", r"/api/transcripts/([^/]+)", Handler.h_transcript),
     ("PATCH", r"/api/transcripts/([^/]+)/speaker", Handler.h_speaker),

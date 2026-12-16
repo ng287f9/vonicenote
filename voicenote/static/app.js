@@ -1516,6 +1516,7 @@ async function copyNote(kind) {
 
 // ------------------------------------------------------------------ 设置
 const SETTINGS_UI = [
+  ["library_dir", "text", "共享资料库文件夹", "Windows 和 macOS 分别填写各自 OneDrive 中 voicenote_database 的本地路径。转写稿、上传音频、学习记录、声纹库、日志和备份都按同一套相对结构放在这里，两边只需改这一个路径。请两台电脑轮流使用：退出程序并等 OneDrive 同步完成后再换另一台，不要同时打开或同时编辑同一份稿件"],
   ["watch_dir", "text", "录音文件夹", () => (S.canSyncIcloud
     ? "留空 = 自动使用 macOS 语音备忘录文件夹"
     : "留空 = 只用「上传音频」。填一个放着录音的文件夹也能直接列出来转录")],

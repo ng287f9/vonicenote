@@ -10,7 +10,7 @@ from . import hardware, learning, llm, proofread, tidy
 from . import transcript as T
 from .audio import SR, load_wav, to_playback, to_wav
 from .backends import transcribe_assemblyai, transcribe_deepgram, transcribe_local
-from .library import find_transcript_dir, rec_id_for
+from .library import find_transcript_dir, rec_id_for, resolve_source, source_reference
 from .voiceprint import VoiceDB, identify
 
 _EMBEDDER = {}  # (model, device) -> Embedder（配置变化时正确失效）
@@ -44,7 +44,7 @@ def report_run_info(run_info: dict, progress) -> None:
 
 def out_dir_for(src: Path, cfg) -> Path:
     """同一个录音文件永远对应同一个目录（和修改时间无关），重新转写不会产生重复记录"""
-    rid = rec_id_for(src)
+    rid = rec_id_for(src, cfg)
     existing = find_transcript_dir(cfg, rid)
     if existing:
         return existing
@@ -65,7 +65,7 @@ def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg, clusters=N
     clusters = {k: v for k, v in clusters.items()
                 if k in data["speakers"] and not data["speakers"][k].get("confirmed")}
     confirmed_names = {m["name"] for m in data["speakers"].values() if m.get("confirmed") and m.get("name")}
-    profiles = {n: v for n, v in db.profiles(data["embedding_model"], exclude_source=str(Path(out_dir).resolve())).items()
+    profiles = {n: v for n, v in db.profiles(data["embedding_model"], exclude_source=source_reference(out_dir, cfg)).items()
                 if n not in confirmed_names}
     matched, best = identify(clusters, profiles, db.threshold(cfg))
     for spk in clusters:
@@ -79,8 +79,8 @@ def apply_identification(out_dir: Path, data: dict, db: VoiceDB, cfg, clusters=N
     return data
 
 
-def _audio_source(out_dir: Path, data: dict) -> Path:
-    src = next((c for c in (Path(data.get("source", "")), Path(out_dir) / data.get("audio", "audio.m4a")) if c.is_file()), None)
+def _audio_source(out_dir: Path, data: dict, cfg=None) -> Path:
+    src = next((c for c in (resolve_source(data.get("source", ""), cfg), Path(out_dir) / data.get("audio", "audio.m4a")) if c.is_file()), None)
     if src is None:
         raise FileNotFoundError("找不到这条录音的音频（原文件和播放副本都已经不在了），没法提取声纹")
     return src
@@ -96,7 +96,7 @@ def sentence_scores(out_dir: Path, data: dict, cfg, locked: set, progress=print)
     from .sentence_id import MIN_SECONDS
     from .voiceprint import score
     utts = data["utterances"]
-    src = _audio_source(out_dir, data)
+    src = _audio_source(out_dir, data, cfg)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "audio.wav"
         progress("转码音频…")
@@ -142,7 +142,7 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
     import copy
     from .voiceprint import extract_cluster_embeddings, score
     out_dir = Path(out_dir)
-    src = _audio_source(out_dir, data)
+    src = _audio_source(out_dir, data, cfg)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "audio.wav"
         progress("转码音频…")
@@ -153,7 +153,7 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
     if not clusters:
         raise ValueError("没有足够长的发言，提取不出声纹")
     model = cfg["embedding_model"]
-    key = str(out_dir.resolve())
+    key = source_reference(out_dir, cfg)
     probe = {"speakers": copy.deepcopy(data["speakers"]), "embedding_model": model}
     with VoiceDB(cfg["db_path"]) as db:     # Windows 上没关的连接会一直占着 db 文件：用完就关
         apply_identification(out_dir, probe, db, cfg, clusters=clusters)
@@ -182,7 +182,7 @@ def reidentify_current(out_dir: Path, data: dict, cfg, progress=print) -> dict:
 def apply_reidentification(out_dir: Path, plan: dict, cfg) -> None:
     """落实 reidentify_current 的计划：更新声纹库里已确认说话人的声纹，并保存新的 embeddings.npz"""
     out_dir = Path(out_dir)
-    key = str(out_dir.resolve())
+    key = source_reference(out_dir, cfg)
     with VoiceDB(cfg["db_path"]) as db:
         for spk, name in plan["refresh"].items():
             db.add(name, plan["clusters"][spk], plan["model"], key, spk)
@@ -274,7 +274,7 @@ def process(src, cfg, backend=None, language=None, num_speakers=None, min_speake
         if recorded is None:
             recorded = datetime.datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")
         data = {
-            "title": title or src.stem, "source": str(src), "rec_id": rec_id_for(src),
+            "title": title or src.stem, "source": source_reference(src, cfg), "rec_id": rec_id_for(src, cfg),
             "backend": backend, "language": lang, "languages": T.detect_languages(utts), "recorded": recorded, "rev": 0,
             "device": recorded_device(cfg, backend, run_info),
             "whisper_device": run_info.get("device", "-"),

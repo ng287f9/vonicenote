@@ -9,6 +9,7 @@ import numpy as np
 from . import transcript as T
 from .transcript import my_speech, sanitize_name, speakers_named  # noqa: F401
 from .audio import SR, load_wav, to_wav
+from .library import resolve_source
 
 
 def _write_wav(path: Path, samples: np.ndarray):
@@ -19,7 +20,7 @@ def _write_wav(path: Path, samples: np.ndarray):
         w.writeframes((np.clip(samples, -1, 1) * 32767).astype(np.int16).tobytes())
 
 
-def export_speaker_audio(out_dir: Path, data: dict, name: str, min_dur=1.0) -> dict:
+def export_speaker_audio(out_dir: Path, data: dict, name: str, min_dur=1.0, cfg=None) -> dict:
     """把某人的所有发言导出为单独的 wav 片段 + 一个合并文件，供发音评测或回听使用"""
     spks = set(speakers_named(data, name))
     if not spks:
@@ -28,7 +29,7 @@ def export_speaker_audio(out_dir: Path, data: dict, name: str, min_dur=1.0) -> d
     target.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         wav_path = Path(td) / "a.wav"
-        to_wav(data["source"], wav_path)
+        to_wav(resolve_source(data["source"], cfg), wav_path)
         wav = load_wav(wav_path)
     segs, parts = [], []
     for i, u in enumerate(u for u in data["utterances"] if u["speaker"] in spks):

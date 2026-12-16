@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 
 from . import history as H
-from . import activity, learning, llm, proofread, tidy
+from . import activity, learning, library, llm, proofread, tidy
 from . import transcript as T
 
 _LOCKS = {}
@@ -106,14 +106,14 @@ def get(cfg, tid: str) -> dict:
         T.ensure_ids(data)
         moved = T.merge_same_name_speakers(data)  # 旧版本或命令行标记留下的“两个同名的人”，打开时自动并成一个
         if moved:
-            key = str(d.resolve())
+            key = library.source_reference(d, cfg)
             for old, keep in moved.items():     # 声纹库里它们的声纹也改记到留下的那位名下，不留“幽灵”行
                 _db_rekey(cfg, key, old, keep)
             learning.log_event(cfg, "speakers_merged", transcript=d.name, moved=moved)
             T.save(d, data)
         data["history"] = H.status(d)
     data["id"] = d.name
-    data["has_audio"] = audio_path(d, data) is not None
+    data["has_audio"] = audio_path(d, data, cfg) is not None
     data.setdefault("languages", T.detect_languages(data["utterances"]))
     for s in data["speakers"]:
         data["speakers"][s]["display"] = T.display_name(data, s)
@@ -123,12 +123,13 @@ def get(cfg, tid: str) -> dict:
 BROWSER_AUDIO = {".m4a", ".mp3", ".wav", ".aac", ".mp4"}
 
 
-def audio_path(d: Path, data: dict):
+def audio_path(d: Path, data: dict, cfg=None):
     """网页播放用的音频：优先用转写时存下的压缩副本，其次用原文件（浏览器能播的格式）"""
     copy_ = d / data.get("audio", "audio.m4a")
     if copy_.is_file():
         return copy_
-    src = Path(data.get("source", ""))
+    from .library import resolve_source
+    src = resolve_source(data.get("source", ""), cfg)
     if src.is_file() and src.suffix.lower() in BROWSER_AUDIO:
         return src
     return None
@@ -150,7 +151,7 @@ def save_voiceprint(cfg, d: Path, data: dict, spk: str, name: str) -> bool:
             return False
         vecs = z[spk]
     with VoiceDB(cfg["db_path"]) as db:      # 用完就关：Windows 上没关的连接会一直占着 db 文件
-        db.add(name, vecs, data["embedding_model"], str(Path(d).resolve()), spk)
+        db.add(name, vecs, data["embedding_model"], library.source_reference(d, cfg), spk)
     return True
 
 
@@ -259,7 +260,7 @@ def rename_speaker(cfg, tid: str, spk: str, new_name: str, merge: bool = False) 
             new_name = T.display_name(data, other)   # 合并时沿用已有的写法（大小写、空格），声纹库里也不会多出一个“新”的人
         old_name = T.display_name(data, spk)
         before = H.snapshot(data)
-        key = str(d.resolve())
+        key = library.source_reference(d, cfg)
         pairs = [(key, spk)] + ([(key, other)] if other else [])
         db_before = _db_capture(cfg, pairs) if (d / "embeddings.npz").exists() or other else None
         stored = save_voiceprint(cfg, d, data, spk, new_name)
@@ -639,7 +640,7 @@ def reidentify(cfg, tid: str) -> dict:
         if data.get("rev", 0) != rev0:
             raise Stale("识别期间这份转写稿被改过了，结果已作废，请重试")
         before = H.snapshot(data)
-        key = str(d.resolve())
+        key = library.source_reference(d, cfg)
         db_before = _db_capture(cfg, [(key, s) for s in data["speakers"]])
         files_before = H.capture_files(d)
         try:
@@ -712,7 +713,7 @@ def delete_transcript(cfg, tid: str) -> dict:
             try:
                 from .voiceprint import VoiceDB
                 with VoiceDB(cfg["db_path"]) as db:
-                    voiceprints = db.remove_source(str(real))
+                    voiceprints = db.remove_source(library.source_reference(d, cfg))
             except ImportError:
                 pass   # 没装 numpy：声纹库本来也用不了
         title = T.load(d).get("title") or tid

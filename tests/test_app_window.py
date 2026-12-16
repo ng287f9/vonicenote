@@ -193,7 +193,7 @@ class LoadWatchdogTest(unittest.TestCase):
         hard_exit.assert_called_once_with(0)
 
     def test_watchdog_does_not_restart_twice(self):
-        """已经自动重启过一次还卡住，就只记日志：避免无限重启刷满屏幕。"""
+        """已经自动重启过一次还卡住，就改用浏览器界面，不再无限重启窗口进程。"""
         import os
         from unittest import mock
 
@@ -202,11 +202,53 @@ class LoadWatchdogTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {window.WINDOW_RETRY_ENV: "1"}), \
                 mock.patch.object(window, "_log_window_hang"), \
                 mock.patch.object(window, "_relaunch_window") as relaunch, \
+                mock.patch.object(window, "_fallback_browser_mode", return_value=True) as fallback, \
                 mock.patch("os._exit") as hard_exit:
             t = window._start_load_watchdog(self._fake_window(False), "http://127.0.0.1:1/", timeout=0.1)
             t.join(5)
         relaunch.assert_not_called()
-        hard_exit.assert_not_called()
+        fallback.assert_called_once()
+        hard_exit.assert_called_once_with(0)
+
+    def test_watchdog_falls_back_to_browser_when_relaunch_fails(self):
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch.object(window, "_log_window_hang") as log_hang, \
+                mock.patch.object(window, "_relaunch_window", return_value=False), \
+                mock.patch.object(window, "_fallback_browser_mode", return_value=True) as fallback, \
+                mock.patch("os._exit") as hard_exit:
+            t = window._start_load_watchdog(self._fake_window(False), "http://127.0.0.1:1/", timeout=0.1)
+            t.join(5)
+        self.assertEqual(log_hang.call_count, 2)
+        fallback.assert_called_once()
+        hard_exit.assert_called_once_with(0)
+
+    def test_browser_fallback_uses_server_mode_and_free_port(self):
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch.object(window, "_spawn_detached", return_value=True) as spawn, \
+                mock.patch.object(window, "free_port", return_value=54321):
+            self.assertTrue(window._fallback_browser_mode())
+        spawn.assert_called_once_with(["gui", "--server", "--port", "54321"])
+
+    def test_spawn_detached_clears_retry_marker_for_browser_fallback(self):
+        import os
+        from unittest import mock
+
+        from voicenote import window
+
+        with mock.patch("sys.argv", ["voicenote.exe"]), \
+                mock.patch("subprocess.Popen") as popen, \
+                mock.patch("voicenote.frozen.is_frozen", return_value=True), \
+                mock.patch("sys.executable", r"C:\app\VoiceNote.exe"), \
+                mock.patch.dict(os.environ, {window.WINDOW_RETRY_ENV: "1"}):
+            self.assertTrue(window._spawn_detached(["gui", "--server"], retry=False))
+        self.assertEqual(popen.call_args[0][0], [r"C:\app\VoiceNote.exe", "gui", "--server"])
+        self.assertNotIn(window.WINDOW_RETRY_ENV, popen.call_args[1]["env"])
 
     def test_relaunch_uses_the_right_entrypoint(self):
         """源码跑用 -m voicenote，打包后用 exe 自己，参数默认 gui。"""

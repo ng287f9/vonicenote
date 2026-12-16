@@ -20,6 +20,7 @@
   "assemblyai_speech_model": "",
 
   "match_threshold": 0.55,
+  "library_dir": "",
   "output_dir": "~/VoiceNotes/transcripts",
   "db_path": "~/VoiceNotes/voiceprints.sqlite",
   "learning_dir": "~/VoiceNotes/learning",

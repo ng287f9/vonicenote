@@ -26,7 +26,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-from .library import find_transcript_dir, rec_id_for
+from .library import find_transcript_dir, rec_id_for, source_reference
 
 _RID_SUFFIX = re.compile(r"^(?P<head>.*)_(?P<rid>[0-9a-f]{6,8})$")
 
@@ -394,7 +394,7 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
         old_rid = str(data.get("rec_id") or "")[:8] or d.name.rsplit("_", 1)[-1]
         old_source = _translate(data.get("source", ""), maps)
         found = audio_exists(old_source)
-        new_rid = rec_id_for(old_source) if found else old_rid
+        new_rid = rec_id_for(old_source, cfg) if found else old_rid
         if found:
             report["audio_linked"] += 1
         elif old_source and (d / "audio.m4a").is_file():
@@ -434,7 +434,7 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
                 say(f"  升级（补上了原录音）  {earlier.name}  →  {target.name}")
                 if not dry_run:
                     aliases = set(local.get("imported_aliases") or []) | {earlier.name}
-                    local.update(source=old_source, rec_id=new_rid, imported_aliases=sorted(aliases))
+                    local.update(source=source_reference(old_source, cfg), rec_id=new_rid, imported_aliases=sorted(aliases))
                     # 先原子保存到原目录。若改名失败，下次依然能按来源找到并完成改名。
                     _write_json(earlier / "transcript.json", local)
                     if target != earlier:
@@ -442,7 +442,7 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
             name_map[d.name] = target.name
             rid_map[old_rid] = new_rid if found else previous_rid
             for alias in {d.name, earlier.name, *local.get("imported_aliases", [])}:
-                path_map[alias] = str(target.resolve())
+                path_map[alias] = source_reference(target, cfg)
                 if alias != target.name:
                     local_renames[alias] = target.name
             history_dirs.append(target)
@@ -450,13 +450,14 @@ def migrate(cfg, source, dry_run=False, audio_maps=(), progress=print) -> dict:
         if mine is not None or dest.exists():
             report["warnings"].append(f"{new_name} 已在本机存在，保留本机那份，跳过关联")
             continue
-        path_map[d.name] = str(dest.resolve())
+        path_map[d.name] = source_reference(dest, cfg)
         if new_name != d.name:
             report["renamed"] += 1
         if dry_run:
             say(f"  {'改编号' if new_name != d.name else '原样'}  {d.name}  →  {new_name}")
             continue
-        data["source"], data["rec_id"] = old_source, new_rid
+        data["source"] = source_reference(old_source, cfg) if found else old_source
+        data["rec_id"] = new_rid
         data.setdefault("imported_from", str(d))
         out_root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=out_root, prefix=".import-") as staging:

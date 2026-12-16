@@ -37,7 +37,7 @@ STARTUP_WARNINGS = []   # 启动时发现的数据问题（数据放在程序目
 
 # 设置页可修改的项：{键: (类型, 可选值)}。secret 类的值不会发给浏览器，只告诉它“是否已设置”
 SETTINGS = {
-    "watch_dir": ("text", None), "backend": ("choice", BACKENDS), "language": ("text", None),
+    "library_dir": ("text", None), "watch_dir": ("text", None), "backend": ("choice", BACKENDS), "language": ("text", None),
     "self_name": ("text", None), "notes_language": ("choice", tuple(notes.LANGS)),
     "device": ("choice", ("auto", "cuda", "cpu", "mps")),
     "whisper_model": ("text", None), "whisper_batch_size": ("int", (0, 64)), "whisper_cpu_threads": ("int", (0, 64)),
@@ -105,8 +105,10 @@ def apply_settings(body: dict) -> None:
         value = value.strip()
         if kind == "choice" and value not in choices:
             raise ValueError(f"{key} 只能是：{', '.join(choices)}")
-        if key == "watch_dir" and value and not Path(value).expanduser().is_dir():
+        if key in ("watch_dir", "library_dir") and value and not Path(value).expanduser().is_dir():
             raise ValueError(f"文件夹不存在：{value}")
+        if key == "library_dir" and value:
+            value = str(Path(value).expanduser().resolve())
         if key == "language" and not LANG_RE.match(value):
             raise ValueError("语言只能是 auto / zh / en 这类代码")
         if key == "llm_base_url" and value and not re.match(r"^https?://", value):
@@ -615,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
     def h_audio(self, q, tid):
         cfg = C.load_config()
         d = store.resolve_dir(cfg, tid)
-        p = store.audio_path(d, T.load(d))
+        p = store.audio_path(d, T.load(d), cfg)
         if p is None:
             raise store.NotFound("没有可播放的音频")
         size = p.stat().st_size

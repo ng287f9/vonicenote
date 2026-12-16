@@ -60,5 +60,40 @@ class MemoTitleTest(unittest.TestCase):
         self.assertEqual((d / "CloudRecordings.db").read_bytes(), before)
 
 
+class RelativeLibraryPathTest(h.AppTestCase):
+    def test_shared_reference_resolves_on_each_local_root(self):
+        roots = [self.tmp / "onedrive-win" / "voicenote_database",
+                 self.tmp / "onedrive-mac" / "voicenote_database"]
+        audio = roots[0] / "uploads" / "meeting.m4a"
+        audio.parent.mkdir(parents=True)
+        audio.write_bytes(b"audio")
+        relative = library.source_reference(audio, {"library_dir": str(roots[0])})
+        self.assertEqual(relative, "uploads/meeting.m4a")
+        self.assertEqual(library.resolve_source(relative, {"library_dir": str(roots[1])}),
+                         roots[1] / "uploads" / "meeting.m4a")
+
+    def test_windows_separators_in_shared_reference_are_portable(self):
+        root = self.tmp / "shared"
+        expected = root / "transcripts" / "meeting" / "audio.m4a"
+        expected.parent.mkdir(parents=True)
+        expected.write_bytes(b"audio")
+        self.assertEqual(library.resolve_source(r"transcripts\meeting\audio.m4a", {"library_dir": str(root)}),
+                         expected)
+
+    def test_recording_id_uses_relative_library_path(self):
+        roots = [self.tmp / "onedrive-win", self.tmp / "onedrive-mac"]
+        paths = [root / "voicenote_database" / "uploads" / "meeting.m4a" for root in roots]
+        refs = [{"library_dir": str(path.parents[1])} for path in paths]
+        ids = [library.rec_id_for(path, cfg) for path, cfg in zip(paths, refs)]
+        self.assertEqual(ids[0], ids[1])
+
+    def test_audio_outside_shared_library_keeps_absolute_reference(self):
+        outside = self.tmp / "voice-memos" / "memo.m4a"
+        outside.parent.mkdir()
+        outside.write_bytes(b"audio")
+        self.assertEqual(library.source_reference(outside, {"library_dir": str(self.tmp / "shared")}),
+                         str(outside.resolve()))
+
+
 if __name__ == "__main__":
     unittest.main()

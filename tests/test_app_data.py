@@ -27,6 +27,9 @@ class LocationTest(h.AppTestCase):
 
     def test_defaults_are_outside_program(self):
         for key in datastore.DATA_KEYS:
+            if key == "library_dir":
+                self.assertEqual(C.DEFAULTS[key], "")   # 可选：留空表示不启用共享资料库
+                continue
             self.assertTrue(C.DEFAULTS[key].startswith("~/"), key)
 
 
@@ -40,6 +43,9 @@ class VersionTest(unittest.TestCase):
     def test_example_config_keeps_data_outside_program(self):
         ex = json.loads((Path(__file__).resolve().parents[1] / "config.example.json").read_text(encoding="utf-8"))
         for key in datastore.DATA_KEYS:
+            if key == "library_dir":
+                self.assertEqual(ex[key], "")   # 可选：留空表示不启用共享资料库
+                continue
             self.assertTrue(ex[key].startswith("~/"), key)
 
 

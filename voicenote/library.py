@@ -7,13 +7,14 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import config as C
 
@@ -33,9 +34,50 @@ class LibraryError(RuntimeError):
     """录音文件夹不可用（不存在、没权限等）。界面里作为提示显示，不当作崩溃。"""
 
 
-def rec_id_for(path) -> str:
-    """录音的稳定编号：按文件路径计算，和修改时间无关（iCloud 重新写文件不会产生重复记录）"""
-    return hashlib.sha1(str(Path(path).expanduser().resolve()).encode()).hexdigest()[:8]
+def source_reference(path, cfg=None) -> str:
+    """共享资料库内的录音存相对路径；资料库外的录音保留绝对路径以兼容旧用法。"""
+    p = Path(path).expanduser().resolve()
+    root = Path(cfg["library_dir"]).expanduser().resolve() if cfg and cfg.get("library_dir") else None
+    if root:
+        try:
+            return p.relative_to(root).as_posix()
+        except ValueError:
+            pass
+    return str(p)
+
+
+def resolve_source(source, cfg=None) -> Path:
+    """解析共享库的相对来源路径，并兼容 Windows/macOS 上既有的绝对路径。"""
+    text = str(source or "")
+    if not text:
+        return Path()
+    # 跨系统读旧稿时，pathlib 会把另一操作系统的绝对路径误判为相对路径。
+    if Path(text).is_absolute() or text.startswith(("/", "\\\\")) or re.match(r"^[A-Za-z]:[\\/]", text):
+        return Path(text).expanduser()
+    if cfg and cfg.get("library_dir"):
+        root = Path(cfg["library_dir"]).expanduser().resolve()
+        parts = PurePosixPath(text.replace("\\", "/")).parts
+        candidate = (root.joinpath(*parts)).resolve()
+        try:
+            candidate.relative_to(root)
+            return candidate
+        except ValueError:
+            return Path()
+    return Path(text).expanduser()
+
+
+def rec_id_for(path, cfg=None) -> str:
+    """录音稳定编号。共享资料库内按 POSIX 相对路径哈希，跨 Windows/macOS 不变；其余仍按绝对路径。"""
+    p = Path(path).expanduser().resolve()
+    root = Path(cfg["library_dir"]).expanduser().resolve() if cfg and cfg.get("library_dir") else None
+    if root:
+        try:
+            key = "library:" + p.relative_to(root).as_posix()
+        except ValueError:
+            key = str(p)
+    else:
+        key = str(p)
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
 
 
 def find_memo_dir(cfg):
@@ -205,7 +247,7 @@ def scan(cfg, download=False, mark_seen=False) -> dict:
             if st.st_size == 0:
                 continue
             m = meta.get(p.name, {}) if origin == "icloud" else {}
-            rid = rec_id_for(p)
+            rid = rec_id_for(p, cfg)
             tdir = find_transcript_dir(cfg, rid)
             items.append({
                 "id": rid, "path": str(p), "name": p.name, "title": m.get("title") or p.stem,

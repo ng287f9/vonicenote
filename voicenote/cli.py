@@ -5,7 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import transcript as T
+from . import library, transcript as T
 from .audio import play_clip
 from .config import CONFIG_PATH, load_config
 from .voiceprint import VoiceDB, calibrate
@@ -46,7 +46,7 @@ def _assign(out_dir: Path, data: dict, spk: str, name: str, db: VoiceDB, merge=N
     npz = out_dir / "embeddings.npz"
     clusters = dict(np.load(npz)) if npz.exists() else {}
     if spk in clusters:
-        db.add(name, clusters[spk], data["embedding_model"], str(Path(out_dir).resolve()), spk)
+        db.add(name, clusters[spk], data["embedding_model"], library.source_reference(out_dir, cfg), spk)
     else:
         print(f"  ⚠ {spk} 没有声纹数据（发言太短），只修改名字，不存入声纹库")
     m = data["speakers"].setdefault(spk, {})
@@ -100,7 +100,7 @@ def _label_loop(cfg, out_dir: Path, db):
                 if utts:
                     u = utts[clip_i % len(utts)]
                     clip_i += 1
-                    play_clip(data["source"], u["start"], u["end"])
+                    play_clip(library.resolve_source(data["source"], cfg), u["start"], u["end"])
                 continue
             if ans == "q":
                 T.save(out_dir, data)
@@ -246,7 +246,7 @@ def cmd_mine(cfg, a):
 def cmd_export_audio(cfg, a):
     from .speech import export_speaker_audio
     d = _dirs(cfg, a.target)[0]
-    m = export_speaker_audio(d, T.load(d), a.name or cfg["self_name"])
+    m = export_speaker_audio(d, T.load(d), a.name or cfg["self_name"], cfg=cfg)
     print(f"导出 {len(m['segments'])} 段 → {Path(m['merged']).parent}")
 
 

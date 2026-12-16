@@ -23,6 +23,7 @@ DEFAULTS = {
     "deepgram_zh_model": "nova-2",
     "assemblyai_speech_model": "",
     "match_threshold": 0.55,
+    "library_dir": "",                 # OneDrive 共享资料库根；每台电脑本地设置自己的挂载路径
     "output_dir": "~/VoiceNotes/transcripts",
     "db_path": "~/VoiceNotes/voiceprints.sqlite",
     "learning_dir": "~/VoiceNotes/learning",   # 你的修改记录与学到的词条
@@ -63,7 +64,7 @@ ENV_KEYS = {
 LLM_ENV_FALLBACK = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 
 SECRET_KEYS = ("assemblyai_api_key", "deepgram_api_key", "hf_token", "llm_api_key")
-PATH_KEYS = ("output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir", "log_dir", "backup_dir")
+PATH_KEYS = ("library_dir", "output_dir", "db_path", "learning_dir", "upload_dir", "watch_dir", "log_dir", "backup_dir")
 
 
 def load_config() -> dict:
@@ -80,6 +81,13 @@ def load_config() -> dict:
     for key in (*PATH_KEYS, "live_dir"):   # 旧配置里的历史会话目录仍用于检查数据位置
         if cfg.get(key):
             cfg[key] = str(Path(cfg[key]).expanduser())
+    if cfg.get("library_dir"):
+        root = Path(cfg["library_dir"]).resolve()
+        cfg["library_dir"] = str(root)
+        # 共享资料目录统一按资料库根派生；相同相对结构可在 Windows 与 macOS 间复用。
+        cfg["output_dir"] = str(root / "transcripts")
+        cfg["upload_dir"] = str(root / "uploads")
+        cfg["learning_dir"] = str(root / "learning")
     return cfg
 
 

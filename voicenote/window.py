@@ -19,10 +19,9 @@ from . import config as C
 CLOSE_ASK_TIMEOUT = 2.0
 
 # 窗口在这段时间内还没收到 pywebview 的 loaded 事件，就认为 WebView2 这条链路卡住了。
-# 实测 WebView2 158 + pywebview 6.2.1 偶尔会在导航完成时卡住 ExecuteScriptAsync
-# （注入 window.pywebview 的那一步）：窗口留下一片空白并且不再响应，重启一次进程通常就好了。
-# 正常启动 loaded 在 1~2 秒内就触发，这里给足余量，冷机首次启动也不会误判。
-WINDOW_LOAD_TIMEOUT = 25.0
+# 实测 WebView2 偶尔会在导航完成时卡住 ExecuteScriptAsync（注入 window.pywebview 的那一步）：
+# 窗口留下一片空白并且不再响应。正常启动 loaded 在 1~2 秒内就触发，这里给足余量。
+WINDOW_LOAD_TIMEOUT = 15.0
 
 # 自动重启只做一次：重启出来的进程带着这个环境变量，再卡住就只记日志，避免无限重启。
 WINDOW_RETRY_ENV = "VOICENOTE_WINDOW_RETRY"
@@ -121,24 +120,25 @@ def _log_window_hang(url: str, timeout: float, note: str = "") -> None:
         pass
 
 
-def _relaunch_window() -> bool:
-    """重新拉起一个窗口进程（成功返回 True）。调用方随后用 os._exit 结束当前进程。
+def _spawn_detached(args: list, retry: bool = False) -> bool:
+    """用独立进程拉起一个新入口（成功返回 True）。调用方随后用 os._exit 结束当前进程。
 
-    用独立进程重启，而不是在当前进程里重试：卡住的是 WebView2 的 UI 线程，
-    这个进程已经不可信；实测新进程几乎总能正常加载。"""
+    卡住的是 WebView2 的 UI 线程，当前进程已经不可信，所以不在本进程里重试。"""
     import os
     import subprocess
 
     from . import frozen
 
-    args = list(sys.argv[1:]) or ["gui"]
     if frozen.is_frozen():
         cmd = [sys.executable] + args
     else:
         cmd = [sys.executable, "-m", "voicenote"] + args
 
     env = dict(os.environ)
-    env[WINDOW_RETRY_ENV] = "1"
+    if retry:
+        env[WINDOW_RETRY_ENV] = "1"
+    else:
+        env.pop(WINDOW_RETRY_ENV, None)
     try:
         subprocess.Popen(
             cmd,
@@ -152,8 +152,21 @@ def _relaunch_window() -> bool:
         return False
 
 
+def _relaunch_window() -> bool:
+    """重新拉起一个窗口进程（自动重启只做一次）"""
+    args = list(sys.argv[1:]) or ["gui"]
+    return _spawn_detached(args, retry=True)
+
+
+def _fallback_browser_mode() -> bool:
+    """窗口进程连续两次都卡在 WebView2：改用浏览器界面，至少别把空白窗口留给用户。
+
+    用一个新的空闲端口起纯服务进程；原窗口进程退出后它会继续提供完整功能。"""
+    return _spawn_detached(["gui", "--server", "--port", str(free_port())])
+
+
 def _start_load_watchdog(window, url: str, timeout: float = WINDOW_LOAD_TIMEOUT) -> threading.Thread:
-    """盯着页面加载：loaded 事件超时未触发就重启一次进程，不把空白窗口丢给用户。
+    """盯着页面加载：loaded 事件超时未触发就重启一次进程；重启后仍卡住就退回浏览器界面。
 
     页面正常时这个线程在 loaded 触发后立刻退出，不影响默认的原生窗口行为。
     """
@@ -167,11 +180,18 @@ def _start_load_watchdog(window, url: str, timeout: float = WINDOW_LOAD_TIMEOUT)
         import os
 
         if os.environ.get(WINDOW_RETRY_ENV):
-            _log_window_hang(url, timeout, "已自动重启过一次，不再重试。")
+            _log_window_hang(url, timeout, "自动重启后仍未完成加载，改用系统浏览器打开界面。")
+            if _fallback_browser_mode():
+                os._exit(0)
+                return
             return
         _log_window_hang(url, timeout, "准备自动重启一次窗口进程。")
         if _relaunch_window():
             os._exit(0)                     # 当前进程的 WebView2 已经卡死，直接结束
+            return
+        _log_window_hang(url, timeout, "自动重启失败，改用系统浏览器打开界面。")
+        if _fallback_browser_mode():
+            os._exit(0)
 
     t = threading.Thread(target=watch, name="voicenote-load-watchdog", daemon=True)
     t.start()

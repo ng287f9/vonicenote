@@ -389,31 +389,8 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.server.shutdown()    # HTTP 请求线程可以结束主线程的 serve_forever()
 
-    def h_hide_recordings(self, q):
-        from . import editing
-        body = self._body_json()
-        res = editing.hide_recordings(C.load_config(), body.get("ids", []),
-                                      confirm=body.get("confirm"), restore=body.get("restore") is True)
-        self._json(res)
-
-    def h_editing(self, q, tid, operation):
-        from . import editing
-        cfg, body = C.load_config(), self._body_json()
-        if operation == "delete-selected":
-            result = editing.delete_selected(cfg, tid, body.get("ids"), body.get("rev"), body.get("confirm"))
-        elif operation == "replace-preview":
-            result = editing.replace_preview(cfg, tid, body.get("find"), body.get("replacement"),
-                                             body.get("match_case", False))
-        elif operation == "retranscribe-preview":
-            if any(j["status"] in ("running", "queued") for j in JOBS.snapshot(cfg)):
-                raise ValueError("普通转录任务正在运行或排队，请完成后再重新转录")
-            result = editing.retranscribe_preview(cfg, tid, body.get("ids"))
-        else:
-            result = editing.apply_plan(cfg, tid, body.get("token"), body.get("confirm"))
-        self._json(result)
-
     def h_recordings(self, q):
-        self._json(library.scan(C.load_config(), download=q.get("download") == ["1"]))
+        self._json(library.scan(C.load_config()))
 
     def h_sync(self, q):
         cfg = C.load_config()
@@ -752,8 +729,6 @@ ROUTES = [
     ("GET", r"/api/state", Handler.h_state),
     ("GET", r"/api/hardware", Handler.h_hardware),
     ("POST", r"/api/quit", Handler.h_quit),
-    ("POST", r"/api/recordings/hide", Handler.h_hide_recordings),
-    ("POST", r"/api/transcripts/([^/]+)/(delete-selected|replace-preview|retranscribe-preview|apply-preview)", Handler.h_editing),
     ("GET", r"/api/recordings", Handler.h_recordings),
     ("POST", r"/api/sync", Handler.h_sync),
     ("POST", r"/api/upload", Handler.h_upload),

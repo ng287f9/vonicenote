@@ -259,17 +259,13 @@ def scan(cfg, download=False, mark_seen=False) -> dict:
                 "is_new": rid not in seen, "transcript_id": tdir.name if tdir else None,
             })
         for p in stubs:
-            rid = rec_id_for(p, cfg)
+            rid = rec_id_for(p)
             items.append({
                 "id": rid, "path": str(p), "name": p.name, "title": p.stem, "recorded": "", "duration": None,
                 "size": 0, "origin": origin, "state": "icloud", "is_new": rid not in seen, "transcript_id": None,
             })
     items.sort(key=lambda i: i["recorded"], reverse=True)
-    from .editing import ignored_ids
-    hidden = ignored_ids()
-    ignored_count = sum(1 for i in items if i["id"] in hidden and not i["transcript_id"])
-    items = [i for i in items if i["id"] not in hidden or i["transcript_id"]]
-    result = {"items": items, "warnings": warnings, "ignored_count": ignored_count,
+    result = {"items": items, "warnings": warnings,
               "new_count": sum(1 for i in items if i["is_new"] and not i["transcript_id"])}
     if mark_seen and items:
         seen.update({i["id"]: datetime.datetime.now().isoformat(timespec="seconds") for i in items if i["id"] not in seen})

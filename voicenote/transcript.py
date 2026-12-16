@@ -59,6 +59,13 @@ _FILE_LOCKS_GUARD = threading.Lock()
 
 def file_lock(path) -> FileLock:
     key = str(Path(path).resolve())
+    if os.name == "nt":
+        # 并发创建父目录时，Windows 可能解析出带或不带扩展前缀的同一路径。
+        if key[:8].lower() == "\\\\?\\unc\\":
+            key = "\\\\" + key[8:]
+        elif key.startswith("\\\\?\\") and key[5:7] == ":\\":
+            key = key[4:]
+        key = os.path.normcase(key)
     with _FILE_LOCKS_GUARD:
         return _FILE_LOCKS.setdefault(key, FileLock(path))
 

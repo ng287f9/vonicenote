@@ -1,5 +1,6 @@
 """学习记录：把 AI 的改动改回去不能学成错写法（审查记录 H3）、否决记录、日志滚动与尾部读取（M6）、并发写（L5）"""
 import json
+import os
 import threading
 import unittest
 from pathlib import Path
@@ -165,6 +166,16 @@ class LogTest(h.AppTestCase):
         self.assertIn("DSG", g["terms"])
         self.assertEqual(p.read_text(encoding="utf-8"), original)   # 原件没被当成损坏移走
         self.assertFalse(list(p.parent.glob("glossary.damaged-*.json")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows 扩展路径")
+    def test_windows_extended_path_reuses_the_same_lock(self):
+        from unittest.mock import patch
+
+        path = Path(self.cfg["learning_dir"]) / ".lock"
+        regular = Path("C:/isolated-test") / self.tmp.name / ".lock"
+        extended = Path("\\\\?\\" + str(regular))
+        with patch.object(Path, "resolve", side_effect=[regular, extended]):
+            self.assertIs(learning.file_lock(path), learning.file_lock(path))
 
     def test_concurrent_writers_do_not_lose_updates(self):   # L5
         errors = []

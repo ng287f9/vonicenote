@@ -380,7 +380,10 @@ def merge_with_previous(cfg, tid: str, uid: int, prev=None) -> dict:
         a_text, b_text = a["text"], b["text"]
         speaker_changed = a["speaker"] != b["speaker"]
         a["text"] = T.join_text(a_text, b_text)
+        a["start"] = min(a["start"], b["start"])
         a["end"] = max(a["end"], b["end"])
+        # 句子级时间范围已改变；旧逐词对齐不能再作为单句的边界。
+        a.pop("words", None)
         a["aliases"] = sorted(set(a.get("aliases", [])) | set(b.get("aliases", [])) | {b["id"]})
         if a.get("asr") or b.get("asr"):  # 保留“识别原文”，供对照
             a["asr"] = T.join_text(a.get("asr", a_text), b.get("asr", b_text))
@@ -655,11 +658,13 @@ def reidentify(cfg, tid: str) -> dict:
     return {"data": get(cfg, tid), "changes": plan["changes"], "warnings": plan["warnings"]}
 
 
-def _step(cfg, tid: str, src: str, dst: str) -> dict:
+def _step(cfg, tid: str, src: str, dst: str, expected_seq=None) -> dict:
     """撤销（src=undo, dst=redo）或重做（src=redo, dst=undo）"""
     with _tlock(tid):
         d = resolve_dir(cfg, tid)
         top = H.peek(d, src)
+        if expected_seq is not None and (top is None or top[0] != expected_seq):
+            raise Stale("这一步已不在撤销栈顶，请打开原稿查看最新修改")
         if top is None:
             raise ValueError("没有可以撤销的操作" if src == "undo" else "没有可以重做的操作")
         seq, entry = top
@@ -690,8 +695,8 @@ def _step(cfg, tid: str, src: str, dst: str) -> dict:
     return {"data": get(cfg, tid), "label": entry["label"]}
 
 
-def undo(cfg, tid: str) -> dict:
-    return _step(cfg, tid, "undo", "redo")
+def undo(cfg, tid: str, expected_seq=None) -> dict:
+    return _step(cfg, tid, "undo", "redo", expected_seq)
 
 
 def redo(cfg, tid: str) -> dict:

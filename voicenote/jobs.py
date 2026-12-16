@@ -187,6 +187,17 @@ class JobManager:
         self._keep = keep
         self._seq = 0
         self._closed = False     # close() 之后不再接新任务、不再开始排队的任务
+        self._retranscribing = False
+
+    def reserve_retranscription(self):
+        with self._lock:
+            if self._closed or self._retranscribing or any(j["status"] in ("queued", "running") for j in self._jobs):
+                raise ValueError("已有转录任务正在运行或排队，请完成后再重新转录")
+            self._retranscribing = True
+
+    def release_retranscription(self):
+        with self._lock:
+            self._retranscribing = False
 
     def submit(self, items: list, backend="", language="", num_speakers=None) -> list:
         """items: library.scan 返回的录音条目。已在排队或进行中的录音会被跳过。返回新建的任务。"""
@@ -194,6 +205,8 @@ class JobManager:
         with self._lock:
             if self._closed:
                 return created
+            if items and self._retranscribing:
+                raise ValueError("正在重新转录，请完成后再提交普通转录")
             active = {j["rec_id"] for j in self._jobs if j["status"] in ("queued", "running")}
             for it in items:
                 if it["id"] in active:

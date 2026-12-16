@@ -45,8 +45,9 @@ class GuiTest(h.AppTestCase):
         self.assertEqual(self.call("GET", "/api/state", host="evil.example:80")[0], 403)
 
     def test_write_needs_custom_header_and_local_origin(self):
-        self.assertEqual(self.call("POST", "/api/transcripts/t/undo", {}, headers={"X-Requested-With": "x"})[0], 403)
-        self.assertEqual(self.call("POST", "/api/transcripts/t/undo", {}, headers={"Origin": "http://evil.example"})[0], 403)
+        # 权限拒绝会在读取请求体前关闭连接。空请求体避免 Windows 用 RST 丢掉 403。
+        self.assertEqual(self.call("POST", "/api/transcripts/t/undo", headers={"X-Requested-With": "x"})[0], 403)
+        self.assertEqual(self.call("POST", "/api/transcripts/t/undo", headers={"Origin": "http://evil.example"})[0], 403)
 
     def test_path_traversal(self):
         self.assertEqual(self.call("GET", "/api/transcripts/..%2F..%2Fetc")[0], 404)
@@ -91,8 +92,8 @@ class GuiTest(h.AppTestCase):
     def test_quit_requires_a_confirmed_local_post(self):
         path = "/api/quit"
         self.assertEqual(self.call("GET", path)[0], 404)
-        self.assertEqual(self.call("POST", path, {"confirm": True}, headers={"X-Requested-With": ""})[0], 403)
-        self.assertEqual(self.call("POST", path, {"confirm": True}, headers={"Origin": "http://evil.example"})[0], 403)
+        self.assertEqual(self.call("POST", path, headers={"X-Requested-With": ""})[0], 403)
+        self.assertEqual(self.call("POST", path, headers={"Origin": "http://evil.example"})[0], 403)
         self.assertEqual(self.call("POST", path, {"confirm": "true"})[0], 400)
         self.assertEqual(self.call("GET", "/api/state")[0], 200)
         with patch.object(gui, "JOBS", self.job_manager()):

@@ -380,7 +380,10 @@ def merge_with_previous(cfg, tid: str, uid: int, prev=None) -> dict:
         a_text, b_text = a["text"], b["text"]
         speaker_changed = a["speaker"] != b["speaker"]
         a["text"] = T.join_text(a_text, b_text)
+        a["start"] = min(a["start"], b["start"])
         a["end"] = max(a["end"], b["end"])
+        # 句子级时间范围已改变；旧逐词对齐不能再作为单句的边界。
+        a.pop("words", None)
         a["aliases"] = sorted(set(a.get("aliases", [])) | set(b.get("aliases", [])) | {b["id"]})
         if a.get("asr") or b.get("asr"):  # 保留“识别原文”，供对照
             a["asr"] = T.join_text(a.get("asr", a_text), b.get("asr", b_text))

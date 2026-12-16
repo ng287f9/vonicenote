@@ -527,3 +527,15 @@ label.upload:focus-within { outline: 2px solid var(--accent); outline-offset: 2p
 /* 应用内确认框：换行按原文显示，多行说明不会挤成一行 */
 .confirm-text { white-space: pre-wrap; line-height: 1.65; margin: 0; font-size: 13px; }
 #dlg-confirm { width: min(520px, 92vw); }
+
+
+/* 校核工具：待转录清除、句子多选、倍速播放 */
+#pending-block .block-title { gap: 8px; }
+#pending-list .item .clear-recording { margin-left: auto; flex-shrink: 0; }
+#pending-block > .small-btn { margin-top: 6px; }
+.utt .no.with-select { display: flex; align-items: center; gap: 4px; min-width: 46px; justify-content: flex-end; }
+.utt .no .utt-select { margin: 0; flex-shrink: 0; }
+#review-speed-label { display: inline-flex; align-items: center; gap: 6px; margin-left: 8px; }
+#review-tools .toggle { white-space: nowrap; }
+#dlg-text-replace .dlg-body { display: flex; flex-direction: column; gap: 10px; }
+#dlg-edit-preview .dlg-body p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
